@@ -1,12 +1,12 @@
 # Umbra — Rules
 
-These rules govern how Umbra is designed and built. Read MEMORY.md and docs/ARCHITECTURE.md alongside this file before making changes.
+These rules govern how Umbra is designed and built. Read docs/PLAN.md and docs/ARCHITECTURE.md alongside this file before making changes.
 
 ## Process rules
 1. **Design before code.** Architecture, plan, dependencies, DSL, and CLI contracts are documented first; code must match them. Update the docs in the same change when a design decision changes.
-2. **Phase discipline.** Do not start a later phase's features while the current phase's acceptance criteria in docs/PLAN.md are unmet. Record deviations in MEMORY.md.
+2. **Phase discipline.** Do not start a later phase's features while the current phase's acceptance criteria in docs/PLAN.md are unmet. Record deviations in docs/PLAN.md.
 3. **Verify every change.** Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` before declaring work done. Render smoke tests must produce a real, inspectable image.
-4. **Update MEMORY.md** when a confirmed decision, constraint, or project state changes.
+4. **Update docs/PLAN.md** when a confirmed decision, constraint, or project state changes.
 
 ## Architecture rules
 5. **Pure headless (D11).** No crate in any phase may depend on GUI/windowing crates or a display server; there is no editor/UI in Umbra.
