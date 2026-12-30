@@ -1,0 +1,12 @@
+[package]
+name = "umbra_io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image.workspace = true
+serde_json.workspace = true
+umbra_math = { path = "../umbra_math" }
+umbra_dsl = { path = "../umbra_dsl" }
+umbra_scene = { path = "../umbra_scene" }

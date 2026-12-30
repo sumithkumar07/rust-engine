@@ -1,0 +1,19 @@
+[package]
+name = "umbra_py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "umbra"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+umbra_math = { path = "../umbra_math" }
+umbra_dsl = { path = "../umbra_dsl" }
+umbra_geom = { path = "../umbra_geom" }
+umbra_scene = { path = "../umbra_scene" }
+umbra_io = { path = "../umbra_io" }
+umbra_render = { path = "../umbra_render" }
+umbra_gpu = { path = "../umbra_gpu" }
+pyo3 = { version = "0.23", features = ["generate-import-lib"] }
