@@ -18,37 +18,43 @@ umbra = { git = "https://github.com/sumithkumar07/rust-engine" }
 
 ```rust
 let scene = std::fs::read_to_string("scene.umbra")?;
+let opts = umbra::SceneOptions::default();
+
+// 0. Live DSL/CLI spec, generated from the parser tables (<900 tokens).
+let spec = umbra::spec();
 
 // 1. Check first. Never render a scene you have not checked.
-let report = umbra::check(&scene);
-if !report.ok() {
-    for d in &report.diagnostics {
-        // d.code (stable, e.g. "SCN001"), d.span.line/column,
-        // d.message, d.hint (often lists the valid choices)
-        eprintln!("{}[{}] {}:{} {}", d.severity, d.code, d.span.line, d.span.column, d.message);
+//    Err carries structured diagnostics; Ok carries diagnostics + spatial audit.
+let report = match umbra::check(&scene, &opts) {
+    Ok(r) => r,
+    Err(e) => {
+        for d in e.diagnostics() {
+            // d.code (stable, e.g. "SCN001"), d.span.line/column,
+            // d.message, d.hint (often lists the valid choices)
+            eprintln!("{}[{}] {}:{} {}", d.severity, d.code, d.span.line, d.span.column, d.message);
+        }
+        std::process::exit(e.exit_code()); // fix the script using the hints, then check again
     }
-    // Fix the script using the hints, then check again.
-}
+};
+let _audit = &report.audit; // per-part coverage/visibility, penetration warnings
 
 // 2. Render a preview for visual inspection (denoised; raw previews are noisy).
-let render = umbra::render(
-    &scene,
-    std::path::Path::new("preview.png"),
-    &umbra::Options::preview(),
-);
-assert!(render.report.ok());
+let render_opts = umbra::RenderOptions { denoise: true, ..umbra::RenderOptions::preview() };
+let render = umbra::render(&scene, &opts, &render_opts).map_err(|e| e.message())?;
+let _quality = &render.quality; // luminance/coverage oracle; strict mode gates on it
 
 // 3. Export for other tools (Blender, UE5, web viewers).
-let export = umbra::export(
-    &scene,
-    umbra::ExportFormat::Glb,
-    std::path::Path::new("scene.glb"),
-    &umbra::Options::default(),
-);
-assert!(export.report.ok());
+let export = umbra::export(&scene, &opts, umbra::ExportFormat::Glb, std::path::Path::new("scene.glb"))
+    .map_err(|e| e.message())?;
+println!("{} bytes, sha256 {}", export.bytes, export.sha256);
 ```
 
-File-based variants (`check_file`, `render_file`, `export_file`) resolve
+All fallible calls return `Result<_, umbra::UmbraError>`; the error carries
+`diagnostics()`, `exit_code()`, and `message()` (it does not implement
+`std::error::Error`, so map it explicitly as above). `SceneOptions { strict: true, .. }` turns
+spatial-audit and render-quality findings into errors. File-based variants
+(`check_file`, `render_file`, `render_to_png`, `render_frames`, `export_file`,
+`pack`) resolve
 relative asset paths against the scene file's directory, sandboxed so paths
 cannot escape it.
 
@@ -61,6 +67,9 @@ cargo run --release --bin umbra -- export scene.umbra --format glb -o scene.glb 
 cargo run --release --bin umbra -- info   scene.umbra --json
 cargo run --release --bin umbra -- pack   scene.umbra -o scene.upkg --json
 cargo run --release --bin umbra -- batch  a.umbra b.umbra -o out_dir --json
+cargo run --release --bin umbra -- spec   --json
+cargo run --release --bin umbra -- mcp    # stdio MCP server: umbra_spec/check/render/export
+cargo run --release --bin umbra -- worker # persistent worker, keeps GPU state warm
 ```
 
 With `--json`, stdout is exactly one JSON object (`umbra/report/v1`), nothing
@@ -75,14 +84,14 @@ full schema and [docs/DSL.md](docs/DSL.md) for the scene language.
   `SCN*` scene/references, `GEO*` geometry, `MAT*` materials, `IO*` files,
   `RND*` render). Spans point at the exact line/column; hints often list the
   valid names (e.g. available materials). Use them to self-correct.
-- **Exit codes / `Report::exit_code` are hard signals:** 0 ok, 1 validation,
+- **Exit codes / `UmbraError::exit_code` are hard signals:** 0 ok, 1 validation,
   2 parse, 3 I/O, 4 render, 5 invalid usage.
 - **Determinism:** with a fixed `seed`, identical scripts produce
   byte-identical PNGs and exports across runs on the same backend (CPU
   backend verified byte-identical across Windows/Linux for the Cornell
-  example; GPU uses a different RNG and feature subset, so do not expect
-  CPU/GPU byte parity). Compare `output_sha256` to verify nothing changed.
-- **Preview first:** `--preview` / `Options::preview()` is 480x270 at
+  example; do not expect CPU/GPU byte parity). Compare `output_sha256` to
+  verify nothing changed.
+- **Preview first:** `--preview` / `RenderOptions::preview()` is 480x270 at
   16 samples. Always denoise previews. Raise samples/resolution only for
   final renders.
 - **Backends:** `cpu` (deterministic path tracer, default), `raster` (fast
