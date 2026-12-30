@@ -1,0 +1,31 @@
+scene "Flanged Bearing Assembly" {
+    render { width 640; height 480; samples 32; seed 7; tonemap "agx"; output "mechanical.png"; }
+
+    camera main { pos [2.2, 1.8, 3.0]; target [0.0, 0.35, 0.0]; up [0, 1, 0]; fov 38; }
+
+    material studio    { base [0.35, 0.36, 0.38]; roughness 0.85; }
+    material steel     { base [0.76, 0.78, 0.82]; metallic 1.0; roughness 0.22; }
+    material brass     { base [0.92, 0.72, 0.28]; metallic 1.0; roughness 0.18; }
+    material anodized  { base [0.10, 0.28, 0.58]; metallic 0.85; roughness 0.28; }
+    material rubber    { base [0.06, 0.06, 0.07]; roughness 0.65; }
+
+    part "table" { mesh plane 12; material studio; }
+
+    group "bearing_assembly" {
+        pos [0, 0, 0];
+        part "base_plate" { mesh box 1.8 0.12 1.2; material anodized; pos [0, 0.06, 0]; }
+        part "collar"     { mesh cylinder 0.52 0.24; material steel; pos [0, 0.24, 0]; }
+        part "seal_ring"  { mesh torus 0.34 0.055; material rubber; pos [0, 0.36, 0]; }
+        part "shaft"      { mesh cylinder 0.22 0.95; material steel; pos [0, 0.50, 0]; }
+        part "cap_cone"   { mesh cone 0.24 0.14; material brass; pos [0, 1.04, 0]; }
+
+        part "bolt" { mesh cylinder 0.055 0.16; material brass; pos [-0.70, 0.14, -0.42]; }
+        instance "bolt" { pos [ 0.70, 0.14, -0.42]; }
+        instance "bolt" { pos [-0.70, 0.14,  0.42]; }
+        instance "bolt" { pos [ 0.70, 0.14,  0.42]; }
+    }
+
+    light key  { type area; shape rect [2.8, 2.8]; pos [2.6, 4.4, 2.8]; rot [-55, 35, 0]; color [1.0, 0.96, 0.90]; power 220; }
+    light fill { type directional; direction [-1.0, -0.8, -0.5]; angle 8.0; color [0.75, 0.85, 1.0]; power 1.8; }
+    environment { color [0.06, 0.07, 0.09]; strength 1.0; }
+}

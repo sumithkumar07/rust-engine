@@ -1,0 +1,10 @@
+[package]
+name = "umbra_scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+umbra_math = { path = "../umbra_math" }
+umbra_dsl = { path = "../umbra_dsl" }
+umbra_geom = { path = "../umbra_geom" }

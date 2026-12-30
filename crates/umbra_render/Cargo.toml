@@ -1,0 +1,18 @@
+[package]
+name = "umbra_render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+umbra_math = { path = "../umbra_math" }
+umbra_scene = { path = "../umbra_scene" }
+rayon.workspace = true
+
+[dev-dependencies]
+umbra_dsl = { path = "../umbra_dsl" }
+criterion = { version = "0.5", default-features = false }
+
+[[bench]]
+name = "render_bench"
+harness = false

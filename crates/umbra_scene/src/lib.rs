@@ -1,0 +1,2908 @@
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+
+pub mod material_nodes;
+pub mod rigging;
+
+use material_nodes::{ColorStop, MaterialGraph, NodeSlot, NoiseKind, ShaderNodeOp};
+use rigging::{
+    compute_auto_skin_weights, deform_skinned_morph_mesh, Bone, MorphTarget, Skeleton, SkinWeights,
+};
+use umbra_dsl::{Diagnostic, Document, Entry, Severity, Span, Statement, StatementKind, Value};
+pub use umbra_geom::Triangle;
+use umbra_geom::{
+    csg::{csg_op, CsgOp},
+    make_primitive,
+    modeling::{
+        array_linear, array_radial, bevel_mesh, extrude_polygon, mirror_mesh, revolve_profile,
+    },
+    repair::{repair_mesh, validate_mesh_extended, weld_vertices},
+    validate_mesh, Blas, Bvh, Mesh, Primitive, Tlas, TlasInstance,
+};
+use umbra_math::{Aabb, Mat4, Quat, Vec2, Vec3};
+
+#[derive(Clone, Debug)]
+pub struct Texture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<[f32; 4]>,
+}
+
+impl Texture {
+    pub fn sample(&self, uv: Vec2) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return [1.0, 1.0, 1.0, 1.0];
+        }
+        let u = uv.x.rem_euclid(1.0);
+        let v = (1.0 - uv.y).rem_euclid(1.0);
+        let fx = u * self.width as f32 - 0.5;
+        let fy = v * self.height as f32 - 0.5;
+        let x0 = fx.floor() as isize;
+        let y0 = fy.floor() as isize;
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let w = self.width as isize;
+        let h = self.height as isize;
+        let at = |x: isize, y: isize| -> [f32; 4] {
+            let ix = x.rem_euclid(w) as usize;
+            let iy = y.rem_euclid(h) as usize;
+            self.pixels[iy * (self.width as usize) + ix]
+        };
+        let c00 = at(x0, y0);
+        let c10 = at(x0 + 1, y0);
+        let c01 = at(x0, y0 + 1);
+        let c11 = at(x0 + 1, y0 + 1);
+        let mut out = [0.0f32; 4];
+        for i in 0..4 {
+            let top = c00[i] + (c10[i] - c00[i]) * tx;
+            let bot = c01[i] + (c11[i] - c01[i]) * tx;
+            out[i] = top + (bot - top) * ty;
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Material {
+    pub name: String,
+    pub base: Vec3,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emission: Vec3,
+    pub emission_strength: f32,
+    pub opacity: f32,
+    pub ior: f32,
+    pub transmission: f32,
+    pub dispersion: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
+    pub base_texture: Option<usize>,
+    pub roughness_texture: Option<usize>,
+    pub metallic_texture: Option<usize>,
+    pub normal_texture: Option<usize>,
+    pub emission_texture: Option<usize>,
+    pub graph: Option<MaterialGraph>,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            name: "default".into(),
+            base: Vec3::splat(0.8),
+            metallic: 0.0,
+            roughness: 0.5,
+            emission: Vec3::ZERO,
+            emission_strength: 1.0,
+            opacity: 1.0,
+            ior: 1.5,
+            transmission: 0.0,
+            dispersion: 0.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.03,
+            base_texture: None,
+            roughness_texture: None,
+            metallic_texture: None,
+            normal_texture: None,
+            emission_texture: None,
+            graph: None,
+        }
+    }
+}
+
+impl Material {
+    pub fn radiance(&self) -> Vec3 {
+        self.emission * self.emission_strength
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AreaShape {
+    Rect {
+        u: Vec3,
+        v: Vec3,
+        area: f32,
+    },
+    Disk {
+        u: Vec3,
+        v: Vec3,
+        area: f32,
+    },
+    Triangle {
+        v0: Vec3,
+        e1: Vec3,
+        e2: Vec3,
+        area: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum LightKind {
+    Area { shape: AreaShape, normal: Vec3 },
+    Directional { direction: Vec3, angle: f32 },
+    Point { radius: f32 },
+}
+
+#[derive(Clone, Debug)]
+pub struct Light {
+    pub name: String,
+    pub position: Vec3,
+    pub kind: LightKind,
+    pub color: Vec3,
+    pub power: f32,
+    pub radiance: Vec3,
+}
+
+impl Light {
+    pub fn source_area(&self) -> f32 {
+        match self.kind {
+            LightKind::Area { shape, .. } => match shape {
+                AreaShape::Rect { area, .. }
+                | AreaShape::Disk { area, .. }
+                | AreaShape::Triangle { area, .. } => area,
+            },
+            LightKind::Point { radius } => 4.0 * std::f32::consts::PI * radius * radius,
+            LightKind::Directional { .. } => 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub pos: Vec3,
+    pub target: Vec3,
+    pub hint_up: Vec3,
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub fov_y: f32,
+    pub orthographic_size: Option<f32>,
+    pub aperture: f32,
+    pub focus_distance: f32,
+}
+
+impl Camera {
+    pub fn look_at(
+        pos: Vec3,
+        target: Vec3,
+        up: Vec3,
+        fov_y: f32,
+        orthographic_size: Option<f32>,
+    ) -> Option<Self> {
+        let forward = (target - pos).normalize();
+        if forward.length_squared() < 1e-8 {
+            return None;
+        }
+        let hint_up = up.normalize_or(Vec3::Y);
+        let world_up = if forward.dot(hint_up).abs() > 0.999 {
+            if forward.dot(Vec3::Y).abs() > 0.999 {
+                Vec3::Z
+            } else {
+                Vec3::Y
+            }
+        } else {
+            hint_up
+        };
+        let right = forward.cross(world_up).normalize();
+        let up = right.cross(forward).normalize();
+        let focus_distance = (target - pos).length().max(0.01);
+        Some(Self {
+            pos,
+            target,
+            hint_up,
+            forward,
+            right,
+            up,
+            fov_y,
+            orthographic_size,
+            aperture: 0.0,
+            focus_distance,
+        })
+    }
+
+    pub fn ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> umbra_math::Ray {
+        match self.orthographic_size {
+            Some(size) => {
+                let half_h = size * 0.5;
+                let half_w = half_h * aspect;
+                let origin = self.pos + self.right * (ndc_x * half_w) + self.up * (ndc_y * half_h);
+                umbra_math::Ray::new(origin, self.forward)
+            }
+            None => {
+                let half_h = (self.fov_y.to_radians() * 0.5).tan();
+                let dir = (self.forward
+                    + self.right * (ndc_x * half_h * aspect)
+                    + self.up * (ndc_y * half_h))
+                    .normalize();
+                umbra_math::Ray::new(self.pos, dir)
+            }
+        }
+    }
+
+    pub fn ray_with_lens(
+        &self,
+        ndc_x: f32,
+        ndc_y: f32,
+        aspect: f32,
+        u1: f32,
+        u2: f32,
+    ) -> umbra_math::Ray {
+        let base = self.ray(ndc_x, ndc_y, aspect);
+        if self.aperture <= 1e-6 || self.orthographic_size.is_some() {
+            return base;
+        }
+        let r = u1.sqrt() * self.aperture;
+        let phi = 2.0 * std::f32::consts::PI * u2;
+        let offset = self.right * (r * phi.cos()) + self.up * (r * phi.sin());
+        let cos_plane = base.dir.dot(self.forward).max(1e-4);
+        let focus_t = self.focus_distance / cos_plane;
+        let focus_point = base.origin + base.dir * focus_t;
+        let origin = base.origin + offset;
+        umbra_math::Ray::new(origin, (focus_point - origin).normalize())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tonemap {
+    Agx,
+    Aces,
+    None,
+}
+
+impl Tonemap {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "agx" => Some(Self::Agx),
+            "aces" => Some(Self::Aces),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderSettings {
+    pub width: u32,
+    pub height: u32,
+    pub samples: u32,
+    pub seed: u64,
+    pub tonemap: Tonemap,
+    pub max_bounces: u32,
+    pub output: Option<String>,
+    pub backend: String,
+    pub denoise: bool,
+    pub restir: bool,
+}
+
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 480,
+            samples: 32,
+            seed: 42,
+            tonemap: Tonemap::Agx,
+            max_bounces: 8,
+            output: None,
+            backend: "cpu".into(),
+            denoise: false,
+            restir: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Environment {
+    pub color: Vec3,
+    pub strength: f32,
+    pub hdri: Option<usize>,
+    pub sky: bool,
+    pub sun_direction: Vec3,
+    pub turbidity: f32,
+    pub fog_density: f32,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            color: Vec3::new(0.02, 0.02, 0.025),
+            strength: 1.0,
+            hdri: None,
+            sky: false,
+            sun_direction: Vec3::new(0.4, 0.6, 0.3).normalize(),
+            turbidity: 2.5,
+            fog_density: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Trs {
+    pub translation: Vec3,
+    pub rotation_deg: Vec3,
+    pub rotation_quat: Option<Quat>,
+    pub scale: Vec3,
+}
+
+impl Default for Trs {
+    fn default() -> Self {
+        Self {
+            translation: Vec3::ZERO,
+            rotation_deg: Vec3::ZERO,
+            rotation_quat: None,
+            scale: Vec3::ONE,
+        }
+    }
+}
+
+impl Trs {
+    pub fn to_mat4(self) -> Mat4 {
+        let rot = self
+            .rotation_quat
+            .map(Quat::to_mat4)
+            .unwrap_or_else(|| Mat4::from_euler_xyz_deg(self.rotation_deg));
+        Mat4::from_translation(self.translation) * rot * Mat4::from_scale(self.scale)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Interpolation {
+    #[default]
+    Linear,
+    Step,
+}
+
+#[derive(Clone, Debug)]
+pub struct NodeAnimation {
+    pub target: String,
+    pub interpolation: Interpolation,
+    pub pos: Vec<(f32, Vec3)>,
+    pub rot: Vec<(f32, Vec3)>,
+    pub scale: Vec<(f32, Vec3)>,
+    pub cam_target: Vec<(f32, Vec3)>,
+    pub fov: Vec<(f32, f32)>,
+    pub morphs: HashMap<String, Vec<(f32, f32)>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum NodeKind {
+    Mesh(usize, u32),
+    Light(Light),
+    Camera(Camera),
+    Group,
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub base_trs: Trs,
+    pub local_trs: Trs,
+    pub transform: Mat4,
+    pub base_camera: Option<Camera>,
+    pub base_mesh: Option<Mesh>,
+    pub skin: Option<SkinWeights>,
+    pub morphs: Vec<MorphTarget>,
+    pub kind: NodeKind,
+    pub material_ref: Option<(String, Span)>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SceneGraph {
+    pub title: Option<String>,
+    pub meshes: Vec<Mesh>,
+    pub nodes: Vec<Node>,
+    pub materials: Vec<Material>,
+    pub textures: Vec<Texture>,
+    pub skeletons: Vec<Skeleton>,
+    pub animations: Vec<NodeAnimation>,
+    pub environment: Environment,
+    pub render: RenderSettings,
+    pub active_camera: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledNode {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub local_trs: Trs,
+    pub mesh_id: Option<usize>,
+    pub material_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SceneStats {
+    pub nodes: usize,
+    pub triangles: usize,
+    pub materials: usize,
+    pub lights: usize,
+    pub bvh_nodes: usize,
+    pub blas_count: usize,
+    pub tlas_instances: usize,
+    pub tlas_nodes: usize,
+    pub bounds: Option<([f32; 3], [f32; 3])>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledScene {
+    pub triangles: Vec<Triangle>,
+    pub tri_light_ids: Vec<i32>,
+    pub bvh: Bvh,
+    pub blases: Vec<Blas>,
+    pub tlas: Tlas,
+    pub use_tlas: bool,
+    pub meshes: Vec<Mesh>,
+    pub instances: Vec<CompiledNode>,
+    pub materials: Vec<Material>,
+    pub textures: Vec<Texture>,
+    pub lights: Vec<Light>,
+    pub environment: Environment,
+    pub camera: Camera,
+    pub render: RenderSettings,
+    pub bounds: Aabb,
+    pub stats: SceneStats,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportedPart {
+    pub name: String,
+    pub mesh: Mesh,
+    pub material: Material,
+}
+
+pub trait AssetLoader {
+    fn load(&self, path: &str, span: Span) -> Result<Vec<ImportedPart>, Diagnostic>;
+    fn load_texture(&self, path: &str, _srgb: bool, span: Span) -> Result<Texture, Diagnostic> {
+        Err(Diagnostic::error(
+            "IO001",
+            format!("texture '{path}' requires an asset loader"),
+            span,
+        ))
+    }
+}
+
+#[derive(Default)]
+struct NodeAssets {
+    templates: HashMap<String, (usize, Option<String>)>,
+    part_transforms: HashMap<String, (usize, Mat4)>,
+    imported: HashMap<String, Vec<(usize, u32)>>,
+}
+
+pub fn build_from_document(doc: &Document) -> (SceneGraph, Vec<Diagnostic>) {
+    build_from_document_with_loader(doc, None)
+}
+
+pub fn build_from_document_with_loader(
+    doc: &Document,
+    loader: Option<&dyn AssetLoader>,
+) -> (SceneGraph, Vec<Diagnostic>) {
+    let mut graph = SceneGraph {
+        title: doc.title.clone(),
+        ..Default::default()
+    };
+    let mut errors = Vec::new();
+    let mut material_ids: HashMap<String, u32> = HashMap::new();
+    let mut tex_cache: HashMap<(String, bool), usize> = HashMap::new();
+    let mut assets = NodeAssets::default();
+    graph.materials.push(Material::default());
+    material_ids.insert("default".into(), 0);
+
+    for stmt in &doc.statements {
+        match stmt.kind {
+            StatementKind::Import => {
+                let path = stmt
+                    .entries
+                    .first()
+                    .and_then(|e| e.value.as_str())
+                    .unwrap_or("");
+                let Some(loader) = loader else {
+                    errors.push(
+                        Diagnostic::error(
+                            "IO001",
+                            format!("asset import '{path}' requires an asset loader"),
+                            stmt.span,
+                        )
+                        .with_hint(
+                            "use the umbra CLI or pass an AssetLoader to build_from_document_with_loader",
+                        ),
+                    );
+                    continue;
+                };
+                let alias = stmt.name.clone().unwrap_or_else(|| {
+                    std::path::Path::new(path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("asset")
+                        .to_string()
+                });
+                match loader.load(path, stmt.span) {
+                    Ok(parts) => {
+                        let mut loaded = Vec::with_capacity(parts.len());
+                        for part in parts {
+                            errors.extend(validate_mesh(&part.mesh, &part.name, stmt.span, false));
+                            let mesh_id = graph.meshes.len();
+                            graph.meshes.push(part.mesh);
+                            let mat_id = graph.materials.len() as u32;
+                            graph.materials.push(part.material);
+                            loaded.push((mesh_id, mat_id));
+                        }
+                        assets.imported.insert(alias, loaded);
+                    }
+                    Err(d) => errors.push(d),
+                }
+            }
+            StatementKind::Render => {
+                read_render(stmt, &mut graph.render, &mut errors);
+            }
+            StatementKind::Environment => {
+                let has_explicit_color = stmt.entries.iter().any(|e| e.key == "color");
+                for e in &stmt.entries {
+                    match e.key.as_str() {
+                        "color" => {
+                            if let Some(v) = e.value.as_vec3() {
+                                graph.environment.color = Vec3::new(v[0], v[1], v[2]);
+                            } else {
+                                bad_value(e, "vec3 [r, g, b]", &mut errors);
+                            }
+                        }
+                        "strength" => {
+                            if let Some(n) = e.value.as_number() {
+                                graph.environment.strength = n.max(0.0);
+                            } else {
+                                bad_value(e, "number", &mut errors);
+                            }
+                        }
+                        "hdri" => {
+                            let Some(path) = e.value.as_str() else {
+                                bad_value(e, "quoted HDRI path string", &mut errors);
+                                continue;
+                            };
+                            let tex_id = load_material_texture(
+                                path,
+                                true,
+                                e.span,
+                                loader,
+                                &mut graph.textures,
+                                &mut tex_cache,
+                                &mut errors,
+                            );
+                            graph.environment.hdri = tex_id;
+                            if !has_explicit_color {
+                                graph.environment.color = Vec3::ONE;
+                            }
+                        }
+                        "sky" => {
+                            if let Some(b) = e.value.as_bool() {
+                                graph.environment.sky = b;
+                                if b && !has_explicit_color {
+                                    graph.environment.color = Vec3::ONE;
+                                }
+                            } else {
+                                bad_value(e, "true or false", &mut errors);
+                            }
+                        }
+                        "sun_direction" => {
+                            if let Some(v) = e.value.as_vec3() {
+                                graph.environment.sun_direction =
+                                    Vec3::new(v[0], v[1], v[2]).normalize_or(Vec3::Y);
+                            } else {
+                                bad_value(e, "vec3 [x, y, z]", &mut errors);
+                            }
+                        }
+                        "turbidity" => {
+                            if let Some(n) = e.value.as_number() {
+                                graph.environment.turbidity = n.clamp(1.0, 10.0);
+                            } else {
+                                bad_value(e, "number in 1..10", &mut errors);
+                            }
+                        }
+                        "fog_density" => {
+                            if let Some(n) = e.value.as_number() {
+                                graph.environment.fog_density = n.max(0.0);
+                            } else {
+                                bad_value(e, "non-negative number", &mut errors);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            StatementKind::Material => {
+                let name = stmt.name.clone().unwrap_or_default();
+                let mat = read_material(
+                    stmt,
+                    name.clone(),
+                    loader,
+                    &mut graph.textures,
+                    &mut tex_cache,
+                    &mut errors,
+                );
+                let id = graph.materials.len() as u32;
+                graph.materials.push(mat);
+                material_ids.insert(name.clone(), id);
+            }
+            StatementKind::Camera => {
+                let name = stmt.name.clone().unwrap_or_default();
+                if let Some(cam) = read_camera(stmt, &mut errors) {
+                    let id = graph.nodes.len();
+                    graph.nodes.push(Node {
+                        name: name.clone(),
+                        parent: None,
+                        base_trs: Trs::default(),
+                        local_trs: Trs::default(),
+                        transform: Mat4::IDENTITY,
+                        base_camera: Some(cam),
+                        base_mesh: None,
+                        skin: None,
+                        morphs: Vec::new(),
+                        kind: NodeKind::Camera(cam),
+                        material_ref: None,
+                        span: stmt.span,
+                    });
+                    if graph.active_camera.is_none() {
+                        graph.active_camera = Some(id);
+                    }
+                }
+            }
+            StatementKind::Light => {
+                let name = stmt.name.clone().unwrap_or_default();
+                if let Some(light) = read_light(stmt, Mat4::IDENTITY, &mut errors) {
+                    graph.nodes.push(Node {
+                        name,
+                        parent: None,
+                        base_trs: Trs::default(),
+                        local_trs: Trs::default(),
+                        transform: Mat4::IDENTITY,
+                        base_camera: None,
+                        base_mesh: None,
+                        skin: None,
+                        morphs: Vec::new(),
+                        kind: NodeKind::Light(light),
+                        material_ref: None,
+                        span: stmt.span,
+                    });
+                }
+            }
+            StatementKind::Skeleton => {
+                let skel = read_skeleton(stmt, &mut errors);
+                graph.skeletons.push(skel);
+            }
+            StatementKind::Part | StatementKind::Group | StatementKind::Instance => {
+                build_node(
+                    stmt,
+                    None,
+                    Mat4::IDENTITY,
+                    &mut assets,
+                    &mut graph,
+                    &mut errors,
+                );
+            }
+            StatementKind::Animate => {
+                if let Some(anim) = read_animation(stmt, &mut errors) {
+                    graph.animations.push(anim);
+                }
+            }
+            StatementKind::Scene => {}
+        }
+    }
+
+    for anim in &graph.animations {
+        let is_bone = anim.target.split_once('.').is_some_and(|(s, b)| {
+            graph
+                .skeletons
+                .iter()
+                .any(|sk| sk.name == s && sk.bones.iter().any(|bn| bn.name == b))
+        });
+        if !is_bone && !graph.nodes.iter().any(|n| n.name == anim.target) {
+            errors.push(
+                Diagnostic::error(
+                    "SCN001",
+                    format!("undefined animation target '{}'", anim.target),
+                    anim.span,
+                )
+                .with_hint(
+                    "animate must name an existing part, group, instance, camera, or skeleton.bone",
+                ),
+            );
+        }
+    }
+
+    // Sort so diagnostic hints are byte-identical across runs (HashMap
+    // iteration order is randomized per process).
+    let mut available: Vec<String> = material_ids.keys().cloned().collect();
+    available.sort_unstable();
+    for node in &mut graph.nodes {
+        if let Some((mat_name, span)) = &node.material_ref {
+            if let Some(&id) = material_ids.get(mat_name) {
+                if let NodeKind::Mesh(_, mat_id) = &mut node.kind {
+                    *mat_id = id;
+                }
+            } else {
+                errors.push(
+                    Diagnostic::error("SCN001", format!("undefined material '{mat_name}'"), *span)
+                        .with_hint(format!("available materials: {}", available.join(", "))),
+                );
+            }
+        }
+    }
+
+    (graph, errors)
+}
+
+fn build_node(
+    stmt: &Statement,
+    parent_idx: Option<usize>,
+    parent_mat: Mat4,
+    assets: &mut NodeAssets,
+    graph: &mut SceneGraph,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let local_trs = read_trs(stmt, errors);
+    let transform = parent_mat * local_trs.to_mat4();
+    let name = stmt.name.clone().unwrap_or_default();
+    if let Some(scale) = scale_of(&transform) {
+        if scale.x <= 0.0 || scale.y <= 0.0 || scale.z <= 0.0 {
+            errors.push(
+                Diagnostic::error(
+                    "SCN004",
+                    format!("non-positive scale on '{name}'"),
+                    stmt.span,
+                )
+                .with_hint("all scale components must be > 0"),
+            );
+        }
+    } else {
+        errors.push(Diagnostic::error(
+            "SCN004",
+            format!("singular transform on '{name}'"),
+            stmt.span,
+        ));
+    }
+
+    match stmt.kind {
+        StatementKind::Group => {
+            let group_idx = graph.nodes.len();
+            graph.nodes.push(Node {
+                name,
+                parent: parent_idx,
+                base_trs: local_trs,
+                local_trs,
+                transform,
+                base_camera: None,
+                base_mesh: None,
+                skin: None,
+                morphs: Vec::new(),
+                kind: NodeKind::Group,
+                material_ref: None,
+                span: stmt.span,
+            });
+            for child in &stmt.children {
+                build_node(child, Some(group_idx), transform, assets, graph, errors);
+            }
+        }
+        StatementKind::Part | StatementKind::Instance => {
+            let mesh_entry = stmt.entries.iter().find(|e| e.key == "mesh");
+            let explicit_mat = stmt
+                .entries
+                .iter()
+                .find(|e| e.key == "material")
+                .and_then(|e| e.value.as_str().map(|s| (s.to_string(), e.span)));
+
+            if mesh_entry.is_none() && stmt.kind == StatementKind::Instance {
+                if let Some(imported_parts) = assets.imported.get(&name).cloned() {
+                    if imported_parts.len() == 1 {
+                        let (mesh_id, default_mat_id) = imported_parts[0];
+                        graph.nodes.push(Node {
+                            name,
+                            parent: parent_idx,
+                            base_trs: local_trs,
+                            local_trs,
+                            transform,
+                            base_camera: None,
+                            base_mesh: None,
+                            skin: None,
+                            morphs: Vec::new(),
+                            kind: NodeKind::Mesh(mesh_id, default_mat_id),
+                            material_ref: explicit_mat,
+                            span: stmt.span,
+                        });
+                    } else {
+                        let group_idx = graph.nodes.len();
+                        graph.nodes.push(Node {
+                            name: name.clone(),
+                            parent: parent_idx,
+                            base_trs: local_trs,
+                            local_trs,
+                            transform,
+                            base_camera: None,
+                            base_mesh: None,
+                            skin: None,
+                            morphs: Vec::new(),
+                            kind: NodeKind::Group,
+                            material_ref: None,
+                            span: stmt.span,
+                        });
+                        for (idx, (mesh_id, default_mat_id)) in
+                            imported_parts.into_iter().enumerate()
+                        {
+                            graph.nodes.push(Node {
+                                name: format!("{name}_{idx}"),
+                                parent: Some(group_idx),
+                                base_trs: Trs::default(),
+                                local_trs: Trs::default(),
+                                transform,
+                                base_camera: None,
+                                base_mesh: None,
+                                skin: None,
+                                morphs: Vec::new(),
+                                kind: NodeKind::Mesh(mesh_id, default_mat_id),
+                                material_ref: explicit_mat.clone(),
+                                span: stmt.span,
+                            });
+                        }
+                    }
+                    return;
+                }
+            }
+
+            let visible = stmt
+                .entries
+                .iter()
+                .find(|e| e.key == "visible")
+                .and_then(|e| e.value.as_bool())
+                .unwrap_or(true);
+            let mut inherited_mat: Option<(String, Span)> = None;
+            let mesh_id = match mesh_entry {
+                Some(e) => {
+                    let mut m = build_mesh_entry(e, errors);
+                    let prim_name = e
+                        .value
+                        .as_list()
+                        .and_then(|l| l.first())
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if stmt.kind == StatementKind::Part {
+                        apply_part_modifiers(stmt, transform, &mut m, assets, graph, errors);
+                    }
+                    let require_manifold = stmt
+                        .entries
+                        .iter()
+                        .find(|en| en.key == "manifold")
+                        .and_then(|en| en.value.as_bool())
+                        .unwrap_or(!matches!(prim_name, "plane" | "disk"));
+                    let check_self_intersection = stmt
+                        .entries
+                        .iter()
+                        .find(|en| en.key == "check_self_intersection")
+                        .and_then(|en| en.value.as_bool())
+                        .unwrap_or(false);
+                    let min_wall = stmt
+                        .entries
+                        .iter()
+                        .find(|en| en.key == "min_wall_thickness")
+                        .and_then(|en| en.value.as_number());
+                    errors.extend(validate_mesh_extended(
+                        &m,
+                        &name,
+                        stmt.span,
+                        require_manifold,
+                        check_self_intersection,
+                        min_wall,
+                    ));
+                    let id = graph.meshes.len();
+                    graph.meshes.push(m);
+                    if stmt.kind == StatementKind::Part && !name.is_empty() {
+                        assets.templates.insert(
+                            name.clone(),
+                            (id, explicit_mat.as_ref().map(|(s, _)| s.clone())),
+                        );
+                        assets.part_transforms.insert(name.clone(), (id, transform));
+                    }
+                    id
+                }
+                None if stmt.kind == StatementKind::Instance => {
+                    if let Some((tmpl_id, tmpl_mat)) = assets.templates.get(&name) {
+                        if explicit_mat.is_none() {
+                            inherited_mat = tmpl_mat.as_ref().map(|s| (s.clone(), stmt.span));
+                        }
+                        *tmpl_id
+                    } else {
+                        let mut available: Vec<String> = assets.templates.keys().cloned().collect();
+                        available.extend(assets.imported.keys().cloned());
+                        // Sort (and dedup templates vs imports) so the hint is
+                        // byte-identical across runs.
+                        available.sort_unstable();
+                        available.dedup();
+                        let hint = if available.is_empty() {
+                            "define a 'part' or 'import' before instancing it, or add 'mesh ...;'"
+                                .to_string()
+                        } else {
+                            format!("available parts/imports: {}", available.join(", "))
+                        };
+                        errors.push(
+                            Diagnostic::error(
+                                "SCN001",
+                                format!("undefined part or asset '{name}' for instance"),
+                                stmt.span,
+                            )
+                            .with_hint(hint),
+                        );
+                        let id = graph.meshes.len();
+                        graph.meshes.push(Mesh::default());
+                        id
+                    }
+                }
+                None => {
+                    errors.push(
+                        Diagnostic::error(
+                            "DSL003",
+                            format!("part '{name}' is missing a mesh statement"),
+                            stmt.span,
+                        )
+                        .with_hint("add e.g. 'mesh sphere 0.5;'"),
+                    );
+                    let id = graph.meshes.len();
+                    graph.meshes.push(Mesh::default());
+                    id
+                }
+            };
+            if !visible {
+                return;
+            }
+            let mut node_skin = None;
+            let mut node_morphs = Vec::new();
+            let mut node_base_mesh = None;
+            if stmt.kind == StatementKind::Part {
+                let (sk, ms) = build_part_rig_and_morphs(
+                    stmt,
+                    &graph.meshes[mesh_id],
+                    &graph.skeletons,
+                    errors,
+                );
+                if sk.is_some() || !ms.is_empty() {
+                    node_base_mesh = Some(graph.meshes[mesh_id].clone());
+                }
+                node_skin = sk;
+                node_morphs = ms;
+            }
+            let material_ref = explicit_mat.or(inherited_mat);
+            graph.nodes.push(Node {
+                name,
+                parent: parent_idx,
+                base_trs: local_trs,
+                local_trs,
+                transform,
+                base_camera: None,
+                base_mesh: node_base_mesh,
+                skin: node_skin,
+                morphs: node_morphs,
+                kind: NodeKind::Mesh(mesh_id, 0),
+                material_ref,
+                span: stmt.span,
+            });
+        }
+        StatementKind::Light => {
+            if let Some(light) = read_light(stmt, transform, errors) {
+                graph.nodes.push(Node {
+                    name,
+                    parent: parent_idx,
+                    base_trs: local_trs,
+                    local_trs,
+                    transform: Mat4::IDENTITY,
+                    base_camera: None,
+                    base_mesh: None,
+                    skin: None,
+                    morphs: Vec::new(),
+                    kind: NodeKind::Light(light),
+                    material_ref: None,
+                    span: stmt.span,
+                });
+            }
+        }
+        StatementKind::Camera => {
+            if let Some(mut cam) = read_camera(stmt, errors) {
+                let base_cam = cam;
+                cam.pos = transform.transform_point(cam.pos);
+                cam.forward = transform.transform_vec(cam.forward).normalize();
+                cam.right = transform.transform_vec(cam.right).normalize();
+                cam.up = transform.transform_vec(cam.up).normalize();
+                graph.nodes.push(Node {
+                    name,
+                    parent: parent_idx,
+                    base_trs: local_trs,
+                    local_trs,
+                    transform: Mat4::IDENTITY,
+                    base_camera: Some(base_cam),
+                    base_mesh: None,
+                    skin: None,
+                    morphs: Vec::new(),
+                    kind: NodeKind::Camera(cam),
+                    material_ref: None,
+                    span: stmt.span,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_mesh_entry(e: &Entry, errors: &mut Vec<Diagnostic>) -> Mesh {
+    let items = match &e.value {
+        Value::List(items) => items.as_slice(),
+        _ => {
+            errors.push(Diagnostic::error(
+                "DSL004",
+                "mesh expects '<primitive> <args...>'",
+                e.span,
+            ));
+            return Mesh::default();
+        }
+    };
+    let name = items.first().and_then(|v| v.as_str()).unwrap_or("");
+    if name == "extrude" {
+        return build_extrude_mesh(items, e.span, errors);
+    }
+    if name == "lathe" || name == "revolve" {
+        return build_lathe_mesh(items, e.span, errors);
+    }
+    let Some(prim) = Primitive::from_name(name) else {
+        errors.push(
+            Diagnostic::error("DSL004", format!("unknown primitive '{name}'"), e.span).with_hint(
+                "valid primitives: plane, box, sphere, cylinder, cone, torus, disk, extrude, lathe",
+            ),
+        );
+        return Mesh::default();
+    };
+    let args: Vec<f32> = items.iter().skip(1).filter_map(|v| v.as_number()).collect();
+    if args.len() != items.len() - 1 {
+        errors.push(Diagnostic::error(
+            "DSL004",
+            "primitive arguments must be numbers",
+            e.span,
+        ));
+    }
+    match make_primitive(prim, &args, e.span) {
+        Ok(m) => m,
+        Err(d) => {
+            errors.push(d);
+            Mesh::default()
+        }
+    }
+}
+
+fn parse_points_2d(items: &[Value], start_idx: usize) -> Option<Vec<Vec2>> {
+    let coords: Vec<f32> = if items.len() == start_idx + 1 {
+        items[start_idx]
+            .as_list()?
+            .iter()
+            .filter_map(|v| v.as_number())
+            .collect()
+    } else {
+        items[start_idx..]
+            .iter()
+            .filter_map(|v| v.as_number())
+            .collect()
+    };
+    if coords.len() < 4 || coords.len() % 2 != 0 {
+        return None;
+    }
+    Some(
+        coords
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| Vec2::new(c[0], c[1]))
+            .collect(),
+    )
+}
+
+fn build_extrude_mesh(items: &[Value], span: Span, errors: &mut Vec<Diagnostic>) -> Mesh {
+    let Some(depth) = items.get(1).and_then(|v| v.as_number()) else {
+        errors.push(Diagnostic::error(
+            "DSL004",
+            "extrude expects '<depth> [x0, y0, ...]'",
+            span,
+        ));
+        return Mesh::default();
+    };
+    let Some(pts) = parse_points_2d(items, 2) else {
+        errors.push(Diagnostic::error(
+            "DSL004",
+            "extrude profile requires >= 3 2D points [x0, y0, x1, y1, ...]",
+            span,
+        ));
+        return Mesh::default();
+    };
+    if pts.len() < 3 || depth.abs() <= 1e-6 {
+        errors.push(Diagnostic::error(
+            "DSL004",
+            "extrude requires >= 3 points and non-zero depth",
+            span,
+        ));
+        return Mesh::default();
+    }
+    extrude_polygon(&pts, depth)
+}
+
+fn build_lathe_mesh(items: &[Value], span: Span, errors: &mut Vec<Diagnostic>) -> Mesh {
+    let Some(segs_f) = items.get(1).and_then(|v| v.as_number()) else {
+        errors.push(Diagnostic::error(
+            "DSL004",
+            "lathe expects '<segments> [r0, y0, r1, y1, ...]' (or optional angle)",
+            span,
+        ));
+        return Mesh::default();
+    };
+    let (angle, prof_idx) =
+        if items.len() >= 4 && items[2].as_number().is_some() && items[3].as_list().is_some() {
+            (items[2].as_number().unwrap_or(360.0), 3usize)
+        } else {
+            (360.0, 2usize)
+        };
+    let Some(pts) = parse_points_2d(items, prof_idx) else {
+        errors.push(Diagnostic::error(
+            "DSL004",
+            "lathe profile requires >= 2 2D points [r0, y0, r1, y1, ...]",
+            span,
+        ));
+        return Mesh::default();
+    };
+    revolve_profile(&pts, (segs_f.round() as i32).max(3) as u32, angle)
+}
+
+fn apply_part_modifiers(
+    stmt: &Statement,
+    self_world: Mat4,
+    mesh: &mut Mesh,
+    assets: &NodeAssets,
+    graph: &SceneGraph,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let inv_self = self_world.inverse().unwrap_or(Mat4::IDENTITY);
+    for e in &stmt.entries {
+        match e.key.as_str() {
+            "bevel" => {
+                if let Some(amt) = e.value.as_number() {
+                    if amt > 0.0 {
+                        *mesh = bevel_mesh(mesh, amt);
+                    }
+                } else {
+                    bad_value(e, "bevel amount > 0", errors);
+                }
+            }
+            "array" => {
+                if let Some(items) = e.value.as_list() {
+                    if items.len() >= 2 {
+                        let count = items[0].as_number().unwrap_or(1.0).round().max(1.0) as u32;
+                        if let Some(v) = items[1].as_vec3() {
+                            *mesh = array_linear(mesh, count, Vec3::new(v[0], v[1], v[2]));
+                            continue;
+                        }
+                    }
+                }
+                bad_value(e, "<count> [dx, dy, dz]", errors);
+            }
+            "radial_array" => {
+                if let Some(items) = e.value.as_list() {
+                    if items.len() >= 3 {
+                        let count = items[0].as_number().unwrap_or(1.0).round().max(1.0) as u32;
+                        let angle = items[1].as_number().unwrap_or(360.0);
+                        if let Some(v) = items[2].as_vec3() {
+                            *mesh = array_radial(mesh, count, Vec3::new(v[0], v[1], v[2]), angle);
+                            continue;
+                        }
+                    }
+                }
+                bad_value(e, "<count> <angle_deg> [ax, ay, az]", errors);
+            }
+            "mirror" => {
+                if let Some(v) = e.value.as_vec3() {
+                    *mesh = mirror_mesh(mesh, Vec3::new(v[0], v[1], v[2]));
+                } else {
+                    bad_value(e, "plane normal [nx, ny, nz]", errors);
+                }
+            }
+            "weld" => {
+                let tol = e.value.as_number().unwrap_or(1e-4).max(1e-7);
+                *mesh = weld_vertices(mesh, tol);
+            }
+            "repair" => {
+                if e.value.as_bool() == Some(true) {
+                    *mesh = repair_mesh(mesh, 1e-4);
+                }
+            }
+            "union" | "subtract" | "intersect" => {
+                let Some(other_name) = e.value.as_str() else {
+                    bad_value(e, "referenced part name", errors);
+                    continue;
+                };
+                let Some(&(other_id, other_world)) = assets.part_transforms.get(other_name) else {
+                    errors.push(
+                        Diagnostic::error(
+                            "SCN001",
+                            format!(
+                                "CSG target part '{other_name}' is not defined before '{}'",
+                                stmt.name.as_deref().unwrap_or("")
+                            ),
+                            e.span,
+                        )
+                        .with_hint("define the referenced part earlier in the script"),
+                    );
+                    continue;
+                };
+                let Some(mut other) = graph.meshes.get(other_id).cloned() else {
+                    continue;
+                };
+                let rel = inv_self * other_world;
+                other.apply_transform(rel, rel.normal_matrix());
+                let op = CsgOp::from_name(&e.key).unwrap_or(CsgOp::Union);
+                *mesh = csg_op(mesh, &other, op);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_trs(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Trs {
+    Trs {
+        translation: key_vec3(stmt, "pos", Vec3::ZERO, errors),
+        rotation_deg: key_vec3(stmt, "rot", Vec3::ZERO, errors),
+        rotation_quat: None,
+        scale: key_vec3(stmt, "scale", Vec3::ONE, errors),
+    }
+}
+
+fn read_skeleton(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Skeleton {
+    let mut skel = Skeleton {
+        name: stmt.name.clone().unwrap_or_default(),
+        bones: Vec::new(),
+    };
+    for e in &stmt.entries {
+        if e.key != "bone" {
+            continue;
+        }
+        let Some(items) = e.value.as_list() else {
+            bad_value(e, "<name> <parent|none> [px,py,pz] [rx,ry,rz]", errors);
+            continue;
+        };
+        if items.len() < 2 {
+            bad_value(e, "<name> <parent|none> [px,py,pz] [rx,ry,rz]", errors);
+            continue;
+        }
+        let bname = items[0].as_str().unwrap_or("bone").to_string();
+        let pname = items[1].as_str().unwrap_or("none");
+        let parent = if pname == "none" {
+            None
+        } else {
+            skel.bones.iter().position(|b| b.name == pname)
+        };
+        let pos = items
+            .get(2)
+            .and_then(|v| v.as_vec3())
+            .map(|v| Vec3::new(v[0], v[1], v[2]))
+            .unwrap_or(Vec3::ZERO);
+        let rot = items
+            .get(3)
+            .and_then(|v| v.as_vec3())
+            .map(|v| Vec3::new(v[0], v[1], v[2]))
+            .unwrap_or(Vec3::ZERO);
+        skel.bones.push(Bone {
+            name: bname,
+            parent,
+            rest_pos: pos,
+            rest_rot_deg: rot,
+            inv_bind: Mat4::IDENTITY,
+            local_pos: pos,
+            local_rot_deg: rot,
+            local_rot_quat: None,
+            global_pos: Vec3::ZERO,
+        });
+    }
+    skel.recompute_bind_poses();
+    skel
+}
+
+fn build_part_rig_and_morphs(
+    stmt: &Statement,
+    mesh: &Mesh,
+    skeletons: &[Skeleton],
+    errors: &mut Vec<Diagnostic>,
+) -> (Option<SkinWeights>, Vec<MorphTarget>) {
+    let mut skel_ref = None;
+    let mut want_auto_skin = false;
+    let mut morphs = Vec::new();
+    let bounds = mesh.bounds();
+    let min_y = bounds.min.y;
+    let span_y = (bounds.max.y - min_y).max(1e-4);
+
+    for e in &stmt.entries {
+        match e.key.as_str() {
+            "skeleton" => {
+                if let Some(sname) = e.value.as_str() {
+                    if let Some(idx) = skeletons.iter().position(|s| s.name == sname) {
+                        skel_ref = Some(idx);
+                    } else {
+                        errors.push(Diagnostic::error(
+                            "SCN001",
+                            format!("undefined skeleton '{sname}'"),
+                            e.span,
+                        ));
+                    }
+                }
+            }
+            "skin" => {
+                want_auto_skin = true;
+            }
+            "morph" => {
+                if let Some(items) = e.value.as_list() {
+                    if items.len() >= 2 {
+                        let mname = items[0].as_str().unwrap_or("morph").to_string();
+                        let (base_w, dir_idx) =
+                            if items.len() >= 3 && items[1].as_number().is_some() {
+                                (items[1].as_number().unwrap_or(0.0), 2usize)
+                            } else {
+                                (0.0, 1usize)
+                            };
+                        if let Some(d) = items.get(dir_idx).and_then(|v| v.as_vec3()) {
+                            let delta = Vec3::new(d[0], d[1], d[2]);
+                            let deltas = mesh
+                                .positions
+                                .iter()
+                                .map(|p| delta * ((p.y - min_y) / span_y).clamp(0.0, 1.0))
+                                .collect();
+                            morphs.push(MorphTarget {
+                                name: mname,
+                                deltas,
+                                base_weight: base_w,
+                                anim_weight: base_w,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                bad_value(e, "<name> [dx, dy, dz]", errors);
+            }
+            _ => {}
+        }
+    }
+
+    let skin = if let Some(sidx) = skel_ref {
+        let _ = want_auto_skin;
+        Some(compute_auto_skin_weights(mesh, &skeletons[sidx], sidx))
+    } else {
+        None
+    };
+    (skin, morphs)
+}
+
+fn read_animation(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Option<NodeAnimation> {
+    let target = stmt.name.clone().unwrap_or_default();
+    let mut anim = NodeAnimation {
+        target,
+        interpolation: Interpolation::Linear,
+        pos: Vec::new(),
+        rot: Vec::new(),
+        scale: Vec::new(),
+        cam_target: Vec::new(),
+        fov: Vec::new(),
+        morphs: HashMap::new(),
+        span: stmt.span,
+    };
+    for e in &stmt.entries {
+        match e.key.as_str() {
+            "interpolation" => match e.value.as_str() {
+                Some("linear") => anim.interpolation = Interpolation::Linear,
+                Some("step") => anim.interpolation = Interpolation::Step,
+                _ => bad_value(e, "linear or step", errors),
+            },
+            "pos" | "rot" | "scale" | "target" => {
+                let Some(items) = e.value.as_list() else {
+                    bad_value(e, "<frame> [x, y, z]", errors);
+                    continue;
+                };
+                if items.len() != 2 {
+                    bad_value(e, "<frame> [x, y, z]", errors);
+                    continue;
+                }
+                let (Some(frame), Some(v)) = (items[0].as_number(), items[1].as_vec3()) else {
+                    bad_value(e, "<frame> [x, y, z]", errors);
+                    continue;
+                };
+                let vec = Vec3::new(v[0], v[1], v[2]);
+                match e.key.as_str() {
+                    "pos" => anim.pos.push((frame, vec)),
+                    "rot" => anim.rot.push((frame, vec)),
+                    "scale" => anim.scale.push((frame, vec)),
+                    _ => anim.cam_target.push((frame, vec)),
+                }
+            }
+            "fov" => {
+                let Some(items) = e.value.as_list() else {
+                    bad_value(e, "<frame> <fov_deg>", errors);
+                    continue;
+                };
+                if items.len() != 2 {
+                    bad_value(e, "<frame> <fov_deg>", errors);
+                    continue;
+                }
+                let (Some(frame), Some(deg)) = (items[0].as_number(), items[1].as_number()) else {
+                    bad_value(e, "<frame> <fov_deg>", errors);
+                    continue;
+                };
+                anim.fov.push((frame, deg.clamp(1.0, 170.0)));
+            }
+            "morph" => {
+                let Some(items) = e.value.as_list() else {
+                    bad_value(e, "<morph_name> <frame> <weight>", errors);
+                    continue;
+                };
+                if items.len() != 3 {
+                    bad_value(e, "<morph_name> <frame> <weight>", errors);
+                    continue;
+                }
+                if let (Some(mname), Some(frame), Some(weight)) = (
+                    items[0].as_str(),
+                    items[1].as_number(),
+                    items[2].as_number(),
+                ) {
+                    anim.morphs
+                        .entry(mname.to_string())
+                        .or_default()
+                        .push((frame, weight));
+                } else {
+                    bad_value(e, "<morph_name> <frame> <weight>", errors);
+                }
+            }
+            _ => {}
+        }
+    }
+    anim.pos.sort_by(|a, b| a.0.total_cmp(&b.0));
+    anim.rot.sort_by(|a, b| a.0.total_cmp(&b.0));
+    anim.scale.sort_by(|a, b| a.0.total_cmp(&b.0));
+    anim.cam_target.sort_by(|a, b| a.0.total_cmp(&b.0));
+    anim.fov.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for keys in anim.morphs.values_mut() {
+        keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    Some(anim)
+}
+
+pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
+    for skel in &mut graph.skeletons {
+        skel.reset_to_rest();
+    }
+    for node in &mut graph.nodes {
+        node.local_trs = node.base_trs;
+        for m in &mut node.morphs {
+            m.anim_weight = m.base_weight;
+        }
+        if let Some(base_cam) = node.base_camera {
+            if let NodeKind::Camera(cam) = &mut node.kind {
+                *cam = base_cam;
+            }
+        }
+    }
+    for anim in &graph.animations {
+        if let Some((skel_name, bone_name)) = anim.target.split_once('.') {
+            for skel in &mut graph.skeletons {
+                if skel.name != skel_name {
+                    continue;
+                }
+                for bone in &mut skel.bones {
+                    if bone.name != bone_name {
+                        continue;
+                    }
+                    bone.local_pos =
+                        sample_vec3_track(&anim.pos, frame, anim.interpolation, bone.local_pos);
+                    if !anim.rot.is_empty() {
+                        let (deg, q) = sample_rot_track(&anim.rot, frame, anim.interpolation);
+                        bone.local_rot_deg = deg;
+                        bone.local_rot_quat = Some(q);
+                    }
+                }
+            }
+            continue;
+        }
+        for node in &mut graph.nodes {
+            if node.name != anim.target {
+                continue;
+            }
+            for (mname, keys) in &anim.morphs {
+                if let Some(mt) = node.morphs.iter_mut().find(|m| &m.name == mname) {
+                    mt.anim_weight =
+                        sample_f32_track(keys, frame, anim.interpolation, mt.anim_weight);
+                }
+            }
+            if let NodeKind::Camera(cam) = &mut node.kind {
+                let new_pos = sample_vec3_track(&anim.pos, frame, anim.interpolation, cam.pos);
+                let new_target =
+                    sample_vec3_track(&anim.cam_target, frame, anim.interpolation, cam.target);
+                let new_fov = sample_f32_track(&anim.fov, frame, anim.interpolation, cam.fov_y);
+                if let Some(mut updated) = Camera::look_at(
+                    new_pos,
+                    new_target,
+                    cam.hint_up,
+                    new_fov,
+                    cam.orthographic_size,
+                ) {
+                    updated.aperture = cam.aperture;
+                    updated.focus_distance = cam.focus_distance;
+                    *cam = updated;
+                }
+            } else {
+                node.local_trs.translation = sample_vec3_track(
+                    &anim.pos,
+                    frame,
+                    anim.interpolation,
+                    node.local_trs.translation,
+                );
+                if !anim.rot.is_empty() {
+                    let (deg, q) = sample_rot_track(&anim.rot, frame, anim.interpolation);
+                    node.local_trs.rotation_deg = deg;
+                    node.local_trs.rotation_quat = Some(q);
+                }
+                node.local_trs.scale =
+                    sample_vec3_track(&anim.scale, frame, anim.interpolation, node.local_trs.scale);
+            }
+        }
+    }
+    for node in &graph.nodes {
+        if let (Some(base), NodeKind::Mesh(mesh_id, _)) = (&node.base_mesh, &node.kind) {
+            if *mesh_id < graph.meshes.len() {
+                graph.meshes[*mesh_id] = deform_skinned_morph_mesh(
+                    base,
+                    &node.morphs,
+                    node.skin.as_ref(),
+                    &graph.skeletons,
+                );
+            }
+        }
+    }
+    for i in 0..graph.nodes.len() {
+        let local = graph.nodes[i].local_trs.to_mat4();
+        let parent_world = match graph.nodes[i].parent {
+            Some(p) if p < i => graph.nodes[p].transform,
+            _ => Mat4::IDENTITY,
+        };
+        let world = parent_world * local;
+        graph.nodes[i].transform = world;
+        let has_parent = graph.nodes[i].parent.is_some();
+        if has_parent {
+            if let NodeKind::Camera(cam) = &mut graph.nodes[i].kind {
+                let local_cam = *cam;
+                cam.pos = world.transform_point(local_cam.pos);
+                cam.forward = world.transform_vec(local_cam.forward).normalize();
+                cam.right = world.transform_vec(local_cam.right).normalize();
+                cam.up = world.transform_vec(local_cam.up).normalize();
+            }
+        }
+    }
+}
+
+fn sample_vec3_track(
+    keys: &[(f32, Vec3)],
+    frame: f32,
+    interp: Interpolation,
+    default: Vec3,
+) -> Vec3 {
+    if keys.is_empty() {
+        return default;
+    }
+    if frame <= keys[0].0 || keys.len() == 1 {
+        return keys[0].1;
+    }
+    let last = keys.len() - 1;
+    if frame >= keys[last].0 {
+        return keys[last].1;
+    }
+    for w in keys.windows(2) {
+        let (f0, v0) = w[0];
+        let (f1, v1) = w[1];
+        if frame >= f0 && frame <= f1 {
+            if interp == Interpolation::Step || (f1 - f0).abs() < 1e-6 {
+                return v0;
+            }
+            let t = ((frame - f0) / (f1 - f0)).clamp(0.0, 1.0);
+            return v0 + (v1 - v0) * t;
+        }
+    }
+    keys[last].1
+}
+
+fn sample_f32_track(keys: &[(f32, f32)], frame: f32, interp: Interpolation, default: f32) -> f32 {
+    if keys.is_empty() {
+        return default;
+    }
+    if frame <= keys[0].0 || keys.len() == 1 {
+        return keys[0].1;
+    }
+    let last = keys.len() - 1;
+    if frame >= keys[last].0 {
+        return keys[last].1;
+    }
+    for w in keys.windows(2) {
+        let (f0, v0) = w[0];
+        let (f1, v1) = w[1];
+        if frame >= f0 && frame <= f1 {
+            if interp == Interpolation::Step || (f1 - f0).abs() < 1e-6 {
+                return v0;
+            }
+            let t = ((frame - f0) / (f1 - f0)).clamp(0.0, 1.0);
+            return v0 + (v1 - v0) * t;
+        }
+    }
+    keys[last].1
+}
+
+fn sample_rot_track(keys: &[(f32, Vec3)], frame: f32, interp: Interpolation) -> (Vec3, Quat) {
+    if frame <= keys[0].0 || keys.len() == 1 {
+        return (keys[0].1, Quat::from_euler_xyz_deg(keys[0].1));
+    }
+    let last = keys.len() - 1;
+    if frame >= keys[last].0 {
+        return (keys[last].1, Quat::from_euler_xyz_deg(keys[last].1));
+    }
+    for w in keys.windows(2) {
+        let (f0, v0) = w[0];
+        let (f1, v1) = w[1];
+        if frame >= f0 && frame <= f1 {
+            if interp == Interpolation::Step || (f1 - f0).abs() < 1e-6 {
+                return (v0, Quat::from_euler_xyz_deg(v0));
+            }
+            let t = ((frame - f0) / (f1 - f0)).clamp(0.0, 1.0);
+            let q = Quat::from_euler_xyz_deg(v0).slerp(Quat::from_euler_xyz_deg(v1), t);
+            return (v0 + (v1 - v0) * t, q);
+        }
+    }
+    (keys[last].1, Quat::from_euler_xyz_deg(keys[last].1))
+}
+
+fn scale_of(m: &Mat4) -> Option<Vec3> {
+    let sx = Vec3::new(m.m[0], m.m[1], m.m[2]).length();
+    let sy = Vec3::new(m.m[4], m.m[5], m.m[6]).length();
+    let sz = Vec3::new(m.m[8], m.m[9], m.m[10]).length();
+    if sx.is_finite() && sy.is_finite() && sz.is_finite() {
+        Some(Vec3::new(sx, sy, sz))
+    } else {
+        None
+    }
+}
+
+fn key_vec3(stmt: &Statement, key: &str, default: Vec3, errors: &mut Vec<Diagnostic>) -> Vec3 {
+    match stmt.entries.iter().find(|e| e.key == key) {
+        Some(e) => match e.value.as_vec3() {
+            Some(v) => Vec3::new(v[0], v[1], v[2]),
+            None => {
+                bad_value(e, "vec3 [x, y, z]", errors);
+                default
+            }
+        },
+        None => default,
+    }
+}
+
+fn key_number(stmt: &Statement, key: &str, default: f32, errors: &mut Vec<Diagnostic>) -> f32 {
+    match stmt.entries.iter().find(|e| e.key == key) {
+        Some(e) => match e.value.as_number() {
+            Some(v) => v,
+            None => {
+                bad_value(e, "number", errors);
+                default
+            }
+        },
+        None => default,
+    }
+}
+
+fn bad_value(e: &Entry, expected: &str, errors: &mut Vec<Diagnostic>) {
+    errors.push(
+        Diagnostic::error("DSL004", format!("invalid value for '{}'", e.key), e.span)
+            .with_hint(format!("expected {expected}")),
+    );
+}
+
+fn read_render(stmt: &Statement, settings: &mut RenderSettings, errors: &mut Vec<Diagnostic>) {
+    for e in &stmt.entries {
+        match e.key.as_str() {
+            "width" | "height" | "samples" | "max_bounces" => {
+                let Some(v) = e.value.as_number() else {
+                    bad_value(e, "positive integer", errors);
+                    continue;
+                };
+                if v < 1.0 || v.fract() != 0.0 {
+                    errors.push(Diagnostic::error(
+                        "SCN005",
+                        format!("'{}' must be a positive integer", e.key),
+                        e.span,
+                    ));
+                    continue;
+                }
+                match e.key.as_str() {
+                    "width" => settings.width = v as u32,
+                    "height" => settings.height = v as u32,
+                    "samples" => settings.samples = v as u32,
+                    _ => settings.max_bounces = v as u32,
+                }
+            }
+            "seed" => {
+                if let Some(v) = e.value.as_number() {
+                    if v < 0.0 {
+                        errors.push(Diagnostic::error("SCN005", "'seed' must be >= 0", e.span));
+                    } else {
+                        settings.seed = v as u64;
+                    }
+                } else {
+                    bad_value(e, "non-negative integer", errors);
+                }
+            }
+            "tonemap" => {
+                let name = e.value.as_str().unwrap_or("");
+                if let Some(t) = Tonemap::from_name(name) {
+                    settings.tonemap = t;
+                } else {
+                    errors.push(
+                        Diagnostic::error("SCN005", format!("unknown tonemap '{name}'"), e.span)
+                            .with_hint("valid: agx, aces, none"),
+                    );
+                }
+            }
+            "output" => settings.output = e.value.as_str().map(|s| s.to_string()),
+            "backend" => settings.backend = e.value.as_str().unwrap_or("cpu").to_string(),
+            "denoise" => {
+                if let Some(b) = e.value.as_bool() {
+                    settings.denoise = b;
+                } else {
+                    bad_value(e, "true or false", errors);
+                }
+            }
+            "restir" => {
+                if let Some(b) = e.value.as_bool() {
+                    settings.restir = b;
+                } else {
+                    bad_value(e, "true or false", errors);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_material(
+    stmt: &Statement,
+    name: String,
+    loader: Option<&dyn AssetLoader>,
+    textures: &mut Vec<Texture>,
+    tex_cache: &mut HashMap<(String, bool), usize>,
+    errors: &mut Vec<Diagnostic>,
+) -> Material {
+    let mut m = Material {
+        name,
+        ..Default::default()
+    };
+    let has_explicit_opacity = stmt.entries.iter().any(|e| e.key == "opacity");
+    let has_explicit_base = stmt.entries.iter().any(|e| e.key == "base");
+    let has_explicit_roughness = stmt.entries.iter().any(|e| e.key == "roughness");
+    let has_explicit_metallic = stmt.entries.iter().any(|e| e.key == "metallic");
+    let has_explicit_emission = stmt.entries.iter().any(|e| e.key == "emission");
+
+    for e in &stmt.entries {
+        match e.key.as_str() {
+            "base" => {
+                if let Some(v) = e.value.as_vec3() {
+                    m.base = Vec3::new(v[0], v[1], v[2]);
+                } else if let Some(v) = e.value.as_vec4() {
+                    m.base = Vec3::new(v[0], v[1], v[2]);
+                    if !has_explicit_opacity {
+                        m.opacity = v[3].clamp(0.0, 1.0);
+                    }
+                } else {
+                    bad_value(e, "vec3 [r, g, b] or vec4 [r, g, b, a]", errors);
+                }
+            }
+            "emission" => {
+                if let Some(v) = e.value.as_vec3() {
+                    m.emission = Vec3::new(v[0], v[1], v[2]);
+                } else {
+                    bad_value(e, "vec3 [r, g, b]", errors);
+                }
+            }
+            "metallic"
+            | "roughness"
+            | "emission_strength"
+            | "opacity"
+            | "ior"
+            | "transmission"
+            | "dispersion"
+            | "clearcoat"
+            | "clearcoat_roughness" => {
+                let Some(v) = e.value.as_number() else {
+                    bad_value(e, "number", errors);
+                    continue;
+                };
+                if !(0.0..=1.0).contains(&v) && e.key != "ior" && e.key != "emission_strength" {
+                    errors.push(Diagnostic::error(
+                        "MAT001",
+                        format!("'{}' must be in 0..1", e.key),
+                        e.span,
+                    ));
+                    continue;
+                }
+                match e.key.as_str() {
+                    "metallic" => m.metallic = v,
+                    "roughness" => m.roughness = v,
+                    "emission_strength" => m.emission_strength = v.max(0.0),
+                    "opacity" => m.opacity = v,
+                    "transmission" => m.transmission = v,
+                    "dispersion" => m.dispersion = v,
+                    "clearcoat" => m.clearcoat = v,
+                    "clearcoat_roughness" => m.clearcoat_roughness = v,
+                    _ => m.ior = v.max(1.0),
+                }
+            }
+            "base_texture" | "roughness_texture" | "metallic_texture" | "normal_texture"
+            | "emission_texture" => {
+                let Some(path) = e.value.as_str() else {
+                    bad_value(e, "quoted texture path string", errors);
+                    continue;
+                };
+                let srgb = matches!(e.key.as_str(), "base_texture" | "emission_texture");
+                let tex_id =
+                    load_material_texture(path, srgb, e.span, loader, textures, tex_cache, errors);
+                match e.key.as_str() {
+                    "base_texture" => {
+                        m.base_texture = tex_id;
+                        if !has_explicit_base {
+                            m.base = Vec3::ONE;
+                        }
+                    }
+                    "roughness_texture" => {
+                        m.roughness_texture = tex_id;
+                        if !has_explicit_roughness {
+                            m.roughness = 1.0;
+                        }
+                    }
+                    "metallic_texture" => {
+                        m.metallic_texture = tex_id;
+                        if !has_explicit_metallic {
+                            m.metallic = 1.0;
+                        }
+                    }
+                    "normal_texture" => m.normal_texture = tex_id,
+                    _ => {
+                        m.emission_texture = tex_id;
+                        if !has_explicit_emission {
+                            m.emission = Vec3::ONE;
+                        }
+                    }
+                }
+            }
+            "node" => parse_material_node(e, &mut m, errors),
+            _ => {}
+        }
+    }
+    if (m.base.min_elem() < 0.0) || (m.emission.min_elem() < 0.0) {
+        errors.push(Diagnostic::error(
+            "MAT001",
+            "color components must be >= 0",
+            stmt.span,
+        ));
+    }
+    m
+}
+
+fn parse_material_node(e: &Entry, m: &mut Material, errors: &mut Vec<Diagnostic>) {
+    let Some(items) = e.value.as_list() else {
+        bad_value(e, "<slot> <kind> <args...>", errors);
+        return;
+    };
+    if items.len() < 3 {
+        bad_value(e, "<slot> <kind> <args...>", errors);
+        return;
+    }
+    let Some(slot) = items[0].as_str().and_then(NodeSlot::from_name) else {
+        errors.push(
+            Diagnostic::error("MAT001", "unknown material node slot", e.span)
+                .with_hint("valid slots: base, roughness, metallic, emission, bump"),
+        );
+        return;
+    };
+    let kind_str = items[1].as_str().unwrap_or("");
+    let op = match kind_str {
+        "checker" | "noise" | "fbm" | "marble" | "wave" | "voronoi" | "cell" => {
+            let nk = NoiseKind::from_name(kind_str).unwrap();
+            let scale = items[2].as_number().unwrap_or(4.0);
+            if slot == NodeSlot::Bump {
+                let strength = items.get(3).and_then(|v| v.as_number()).unwrap_or(0.05);
+                let octaves = items
+                    .get(4)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as u32)
+                    .unwrap_or(4);
+                ShaderNodeOp::BumpNoise {
+                    kind: nk,
+                    scale,
+                    octaves,
+                    strength,
+                }
+            } else if items.len() >= 5
+                && items[3].as_vec3().is_some()
+                && items[4].as_vec3().is_some()
+            {
+                let a = items[3].as_vec3().unwrap();
+                let b = items[4].as_vec3().unwrap();
+                let octaves = items
+                    .get(5)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as u32)
+                    .unwrap_or(4);
+                let distortion = items.get(6).and_then(|v| v.as_number()).unwrap_or(2.0);
+                ShaderNodeOp::Pattern {
+                    kind: nk,
+                    scale,
+                    octaves,
+                    distortion,
+                    color_a: Vec3::new(a[0], a[1], a[2]),
+                    color_b: Vec3::new(b[0], b[1], b[2]),
+                }
+            } else if items.len() >= 5
+                && items[3].as_number().is_some()
+                && items[4].as_number().is_some()
+            {
+                let min_v = items[3].as_number().unwrap();
+                let max_v = items[4].as_number().unwrap();
+                let octaves = items
+                    .get(5)
+                    .and_then(|v| v.as_number())
+                    .map(|n| n as u32)
+                    .unwrap_or(4);
+                ShaderNodeOp::ScalarPattern {
+                    kind: nk,
+                    scale,
+                    octaves,
+                    min_v,
+                    max_v,
+                }
+            } else {
+                bad_value(e, "<slot> <kind> <scale> <val_a> <val_b>", errors);
+                return;
+            }
+        }
+        "fresnel" => {
+            if items.len() >= 5 {
+                let ior = items[2].as_number().unwrap_or(1.5).max(1.0);
+                if let (Some(a), Some(b)) = (items[3].as_vec3(), items[4].as_vec3()) {
+                    ShaderNodeOp::FresnelMix {
+                        ior,
+                        a: Vec3::new(a[0], a[1], a[2]),
+                        b: Vec3::new(b[0], b[1], b[2]),
+                    }
+                } else {
+                    bad_value(e, "fresnel <ior> [r,g,b] [r,g,b]", errors);
+                    return;
+                }
+            } else {
+                bad_value(e, "fresnel <ior> [r,g,b] [r,g,b]", errors);
+                return;
+            }
+        }
+        "ramp" => {
+            let scale = items[2].as_number().unwrap_or(4.0);
+            let mut stops = Vec::new();
+            let mut idx = 3usize;
+            while idx + 1 < items.len() {
+                if let (Some(t), Some(c)) = (items[idx].as_number(), items[idx + 1].as_vec3()) {
+                    stops.push(ColorStop {
+                        t,
+                        color: Vec3::new(c[0], c[1], c[2]),
+                    });
+                }
+                idx += 2;
+            }
+            if stops.is_empty() {
+                bad_value(e, "ramp <scale> <t0> [r,g,b] <t1> [r,g,b] ...", errors);
+                return;
+            }
+            stops.sort_by(|a, b| a.t.total_cmp(&b.t));
+            ShaderNodeOp::ColorRamp {
+                scale,
+                octaves: 4,
+                stops,
+            }
+        }
+        _ => {
+            errors.push(
+                Diagnostic::error(
+                    "MAT001",
+                    format!("unknown material node kind '{kind_str}'"),
+                    e.span,
+                )
+                .with_hint("valid kinds: checker, noise, marble, voronoi, fresnel, ramp"),
+            );
+            return;
+        }
+    };
+    m.graph
+        .get_or_insert_with(MaterialGraph::default)
+        .nodes
+        .push((slot, op));
+}
+
+fn load_material_texture(
+    path: &str,
+    srgb: bool,
+    span: Span,
+    loader: Option<&dyn AssetLoader>,
+    textures: &mut Vec<Texture>,
+    tex_cache: &mut HashMap<(String, bool), usize>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<usize> {
+    let key = (path.to_string(), srgb);
+    if let Some(&id) = tex_cache.get(&key) {
+        return Some(id);
+    }
+    let Some(loader) = loader else {
+        errors.push(
+            Diagnostic::error(
+                "IO001",
+                format!("texture '{path}' requires an asset loader"),
+                span,
+            )
+            .with_hint("use the umbra CLI or pass an AssetLoader"),
+        );
+        return None;
+    };
+    match loader.load_texture(path, srgb, span) {
+        Ok(tex) => {
+            let id = textures.len();
+            textures.push(tex);
+            tex_cache.insert(key, id);
+            Some(id)
+        }
+        Err(d) => {
+            errors.push(d);
+            None
+        }
+    }
+}
+
+fn read_camera(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Option<Camera> {
+    let pos = key_vec3(stmt, "pos", Vec3::ZERO, errors);
+    let target = key_vec3(stmt, "target", Vec3::ZERO, errors);
+    let up = key_vec3(stmt, "up", Vec3::Y, errors);
+    let fov = key_number(stmt, "fov", 45.0, errors).clamp(1.0, 170.0);
+    let size = stmt
+        .entries
+        .iter()
+        .find(|e| e.key == "size")
+        .and_then(|e| e.value.as_number());
+    let kind = stmt
+        .entries
+        .iter()
+        .find(|e| e.key == "type")
+        .and_then(|e| e.value.as_str())
+        .unwrap_or("perspective");
+    let orthographic_size = if kind == "orthographic" {
+        Some(size.unwrap_or(2.0).max(0.01))
+    } else {
+        None
+    };
+    let aperture = key_number(stmt, "aperture", 0.0, errors).max(0.0);
+    let default_focus = (target - pos).length().max(0.01);
+    let focus_distance = key_number(stmt, "focus_distance", default_focus, errors).max(0.01);
+    match Camera::look_at(pos, target, up, fov, orthographic_size) {
+        Some(mut c) => {
+            c.aperture = aperture;
+            c.focus_distance = focus_distance;
+            Some(c)
+        }
+        None => {
+            errors.push(
+                Diagnostic::error(
+                    "SCN002",
+                    "camera position and target cannot be equal",
+                    stmt.span,
+                )
+                .with_hint("set 'target' to a different point"),
+            );
+            None
+        }
+    }
+}
+
+fn read_light(stmt: &Statement, transform: Mat4, errors: &mut Vec<Diagnostic>) -> Option<Light> {
+    let kind_name = stmt
+        .entries
+        .iter()
+        .find(|e| e.key == "type")
+        .and_then(|e| e.value.as_str())
+        .unwrap_or("area");
+    let color = key_vec3(stmt, "color", Vec3::ONE, errors);
+    let power = key_number(stmt, "power", 60.0, errors).max(0.0);
+    let position = transform.transform_point(Vec3::ZERO);
+    let rot = transform.normal_matrix();
+
+    let kind = match kind_name {
+        "area" => {
+            let shape_entry = stmt.entries.iter().find(|e| e.key == "shape");
+            let shape = match shape_entry {
+                Some(e) => match e.value.as_list() {
+                    Some(items) if items.len() >= 2 => {
+                        let name = items[0].as_str().unwrap_or("rect");
+                        match name {
+                            "rect" => {
+                                let dims = match items[1].as_list() {
+                                    Some(l) if l.len() >= 2 => [
+                                        l[0].as_number().unwrap_or(1.0).max(0.001),
+                                        l[1].as_number().unwrap_or(1.0).max(0.001),
+                                    ],
+                                    _ => [1.0, 1.0],
+                                };
+                                let u = rot.transform_vec(Vec3::X) * dims[0];
+                                let v = rot.transform_vec(Vec3::Y) * dims[1];
+                                AreaShape::Rect {
+                                    u,
+                                    v,
+                                    area: (u.cross(v)).length(),
+                                }
+                            }
+                            "disk" => {
+                                let r = items[1].as_number().unwrap_or(0.5).max(0.001);
+                                let u = rot.transform_vec(Vec3::X) * r;
+                                let v = rot.transform_vec(Vec3::Y) * r;
+                                AreaShape::Disk {
+                                    u,
+                                    v,
+                                    area: std::f32::consts::PI * r * r,
+                                }
+                            }
+                            "sphere" => {
+                                let r = items[1].as_number().unwrap_or(0.25).max(0.001);
+                                let kind = LightKind::Point { radius: r };
+                                let source_area = 4.0 * std::f32::consts::PI * r * r;
+                                let radiance =
+                                    color * power / (source_area * std::f32::consts::PI).max(1e-5);
+                                return Some(Light {
+                                    name: stmt.name.clone().unwrap_or_default(),
+                                    position,
+                                    kind,
+                                    color,
+                                    power,
+                                    radiance,
+                                });
+                            }
+                            _ => {
+                                errors.push(
+                                    Diagnostic::error(
+                                        "DSL004",
+                                        format!("unknown light shape '{name}'"),
+                                        e.span,
+                                    )
+                                    .with_hint("valid shapes: rect, disk, sphere"),
+                                );
+                                return None;
+                            }
+                        }
+                    }
+                    _ => {
+                        let u = rot.transform_vec(Vec3::X);
+                        let v = rot.transform_vec(Vec3::Y);
+                        AreaShape::Rect { u, v, area: 1.0 }
+                    }
+                },
+                None => {
+                    let u = rot.transform_vec(Vec3::X);
+                    let v = rot.transform_vec(Vec3::Y);
+                    AreaShape::Rect { u, v, area: 1.0 }
+                }
+            };
+            let normal = rot.transform_vec(-Vec3::Z).normalize_or(-Vec3::Z);
+            LightKind::Area { shape, normal }
+        }
+        "directional" => {
+            let direction = key_vec3(stmt, "direction", Vec3::new(0.0, -1.0, 0.0), errors)
+                .normalize_or(-Vec3::Y);
+            let angle = key_number(stmt, "angle", 0.0, errors).max(0.0);
+            LightKind::Directional { direction, angle }
+        }
+        "point" => {
+            let radius = key_number(stmt, "radius", 0.1, errors).max(0.001);
+            LightKind::Point { radius }
+        }
+        _ => {
+            errors.push(
+                Diagnostic::error(
+                    "DSL004",
+                    format!("unknown light type '{kind_name}'"),
+                    stmt.span,
+                )
+                .with_hint("valid types: area, directional, point"),
+            );
+            return None;
+        }
+    };
+
+    let source_area = Light {
+        name: String::new(),
+        position,
+        kind,
+        color,
+        power,
+        radiance: Vec3::ZERO,
+    }
+    .source_area();
+    let radiance = match kind_name {
+        "directional" => color * power,
+        _ => color * power / (source_area * std::f32::consts::PI).max(1e-5),
+    };
+
+    Some(Light {
+        name: stmt.name.clone().unwrap_or_default(),
+        position,
+        kind,
+        color,
+        power,
+        radiance,
+    })
+}
+
+pub fn validate(graph: &SceneGraph) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if graph.active_camera.is_none()
+        || !graph
+            .nodes
+            .iter()
+            .any(|n| matches!(n.kind, NodeKind::Camera(_)))
+    {
+        out.push(
+            Diagnostic::error("SCN002", "scene has no camera", Span::default())
+                .with_hint("add: camera main { pos [0, 1, 4]; target [0, 1, 0]; fov 40; }"),
+        );
+    }
+    if graph.render.width == 0
+        || graph.render.height == 0
+        || graph.render.width > 8192
+        || graph.render.height > 8192
+    {
+        out.push(Diagnostic::error(
+            "SCN005",
+            "render dimensions must be in 1..=8192",
+            Span::default(),
+        ));
+    }
+    if graph.render.samples == 0 || graph.render.samples > 4096 {
+        out.push(Diagnostic::error(
+            "SCN005",
+            "render samples must be in 1..=4096",
+            Span::default(),
+        ));
+    }
+    let has_lights = graph.environment.hdri.is_some()
+        || graph.environment.sky
+        || graph.nodes.iter().any(|n| match n.kind {
+            NodeKind::Light(_) => true,
+            NodeKind::Mesh(_, mat_id) => graph
+                .materials
+                .get(mat_id as usize)
+                .is_some_and(|m| m.radiance().max_elem() > 1e-4),
+            _ => false,
+        });
+    if !has_lights && graph.environment.color.max_elem() * graph.environment.strength < 1e-4 {
+        out.push(
+            Diagnostic::error(
+                "SCN003",
+                "scene has no lights and a black environment",
+                Span::default(),
+            )
+            .with_hint("add a light block or set environment color"),
+        );
+    }
+    let total_tris: usize = graph
+        .nodes
+        .iter()
+        .filter_map(|n| match n.kind {
+            NodeKind::Mesh(mesh_id, _) => graph.meshes.get(mesh_id).map(|m| m.triangle_count()),
+            _ => None,
+        })
+        .sum();
+    if total_tris > 10_000_000 {
+        out.push(Diagnostic::error(
+            "GEO007",
+            format!("scene triangle count {total_tris} exceeds limit of 10000000"),
+            Span::default(),
+        ));
+    }
+    if !graph
+        .nodes
+        .iter()
+        .any(|n| matches!(n.kind, NodeKind::Mesh(_, _)))
+    {
+        out.push(Diagnostic {
+            code: "SCN006",
+            severity: Severity::Warning,
+            message: "scene has no geometry".into(),
+            span: Span::default(),
+            hint: None,
+        });
+    }
+    out
+}
+
+pub fn compile(graph: &SceneGraph) -> Result<CompiledScene, Vec<Diagnostic>> {
+    let mut mesh_uses = vec![0usize; graph.meshes.len()];
+    let mut total_logical_tris = 0usize;
+    for node in &graph.nodes {
+        if let NodeKind::Mesh(mesh_id, _) = node.kind {
+            if let Some(m) = graph.meshes.get(mesh_id) {
+                mesh_uses[mesh_id] += 1;
+                total_logical_tris += m.triangle_count();
+            }
+        }
+    }
+    let has_instancing = mesh_uses.iter().any(|&c| c > 1);
+    let use_tlas = has_instancing || total_logical_tris > 100_000;
+    let blases: Vec<Blas> = graph.meshes.iter().map(Blas::from_mesh).collect();
+
+    let mut triangles = Vec::new();
+    let mut tri_light_ids = Vec::new();
+    let mut tlas_instances = Vec::new();
+    let mut lights = Vec::new();
+    let mut bounds = Aabb::empty();
+    let mut instances = Vec::new();
+    let mut node_map: Vec<Option<usize>> = vec![None; graph.nodes.len()];
+
+    for (node_idx, node) in graph.nodes.iter().enumerate() {
+        match &node.kind {
+            NodeKind::Group => {
+                let parent = node.parent.and_then(|p| node_map[p]);
+                let out_idx = instances.len();
+                node_map[node_idx] = Some(out_idx);
+                instances.push(CompiledNode {
+                    name: node.name.clone(),
+                    parent,
+                    local_trs: node.local_trs,
+                    mesh_id: None,
+                    material_id: None,
+                });
+            }
+            NodeKind::Mesh(mesh_id, mat_id) => {
+                let parent = node.parent.and_then(|p| node_map[p]);
+                let out_idx = instances.len();
+                node_map[node_idx] = Some(out_idx);
+                instances.push(CompiledNode {
+                    name: node.name.clone(),
+                    parent,
+                    local_trs: node.local_trs,
+                    mesh_id: Some(*mesh_id),
+                    material_id: Some(*mat_id),
+                });
+                let Some(mesh) = graph.meshes.get(*mesh_id) else {
+                    continue;
+                };
+                let blas = &blases[*mesh_id];
+                let mat = &graph.materials[*mat_id as usize];
+                let radiance = mat.radiance();
+                let emissive = radiance.max_elem() > 1e-4;
+                let mut tlas_inst = TlasInstance::new(
+                    *mesh_id as u32,
+                    *mat_id,
+                    node.transform,
+                    blas.bounds,
+                    emissive,
+                );
+
+                if use_tlas {
+                    if !tlas_inst.singular {
+                        bounds = bounds.union(tlas_inst.world_bounds);
+                        if emissive {
+                            tlas_inst.emissive_tri_light_ids.reserve(blas.tris.len());
+                            for local_tri in &blas.tris {
+                                let p0 = node.transform.transform_point(local_tri.v0);
+                                let e1 = node.transform.transform_vec(local_tri.e1);
+                                let e2 = node.transform.transform_vec(local_tri.e2);
+                                let p1 = p0 + e1;
+                                let p2 = p0 + e2;
+                                let area = 0.5 * e1.cross(e2).length();
+                                if area < 1e-12 {
+                                    tlas_inst.emissive_tri_light_ids.push(-1);
+                                    continue;
+                                }
+                                let idx = lights.len() as i32;
+                                lights.push(Light {
+                                    name: format!("{}:emitter", node.name),
+                                    position: (p0 + p1 + p2) * (1.0 / 3.0),
+                                    kind: LightKind::Area {
+                                        shape: AreaShape::Triangle {
+                                            v0: p0,
+                                            e1,
+                                            e2,
+                                            area,
+                                        },
+                                        normal: e1.cross(e2).normalize_or(Vec3::Y),
+                                    },
+                                    color: Vec3::ONE,
+                                    power: 1.0,
+                                    radiance,
+                                });
+                                tlas_inst.emissive_tri_light_ids.push(idx);
+                            }
+                        }
+                    }
+                } else {
+                    let normal_m = node.transform.normal_matrix();
+                    for tri in mesh.indices.as_chunks::<3>().0 {
+                        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                        let p0 = node.transform.transform_point(mesh.positions[ia]);
+                        let p1 = node.transform.transform_point(mesh.positions[ib]);
+                        let p2 = node.transform.transform_point(mesh.positions[ic]);
+                        let n0 = normal_m
+                            .transform_vec(mesh.normals[ia])
+                            .normalize_or(Vec3::Y);
+                        let n1 = normal_m
+                            .transform_vec(mesh.normals[ib])
+                            .normalize_or(Vec3::Y);
+                        let n2 = normal_m
+                            .transform_vec(mesh.normals[ic])
+                            .normalize_or(Vec3::Y);
+                        let uv0 = mesh.uvs.get(ia).copied().unwrap_or(Vec2::new(0.0, 0.0));
+                        let uv1 = mesh.uvs.get(ib).copied().unwrap_or(Vec2::new(0.0, 0.0));
+                        let uv2 = mesh.uvs.get(ic).copied().unwrap_or(Vec2::new(0.0, 0.0));
+                        let e1 = p1 - p0;
+                        let e2 = p2 - p0;
+                        let area = 0.5 * e1.cross(e2).length();
+                        if area < 1e-12 {
+                            continue;
+                        }
+                        bounds = bounds.expand_point(p0).expand_point(p1).expand_point(p2);
+                        let light_id = if emissive {
+                            let idx = lights.len() as i32;
+                            lights.push(Light {
+                                name: format!("{}:emitter", node.name),
+                                position: (p0 + p1 + p2) * (1.0 / 3.0),
+                                kind: LightKind::Area {
+                                    shape: AreaShape::Triangle {
+                                        v0: p0,
+                                        e1,
+                                        e2,
+                                        area,
+                                    },
+                                    normal: e1.cross(e2).normalize_or(Vec3::Y),
+                                },
+                                color: Vec3::ONE,
+                                power: 1.0,
+                                radiance,
+                            });
+                            tlas_inst.emissive_tri_light_ids.push(idx);
+                            idx
+                        } else {
+                            -1
+                        };
+                        tri_light_ids.push(light_id);
+                        triangles.push(Triangle {
+                            v0: p0,
+                            e1,
+                            e2,
+                            n0,
+                            n1,
+                            n2,
+                            uv0,
+                            uv1,
+                            uv2,
+                            material_id: *mat_id,
+                            area,
+                            emissive,
+                        });
+                    }
+                }
+                tlas_instances.push(tlas_inst);
+            }
+            NodeKind::Light(light) => lights.push(light.clone()),
+            _ => {}
+        }
+    }
+
+    let camera = graph
+        .active_camera
+        .and_then(|i| graph.nodes.get(i))
+        .and_then(|n| match &n.kind {
+            NodeKind::Camera(c) => Some(*c),
+            _ => None,
+        })
+        .or_else(|| {
+            graph.nodes.iter().find_map(|n| match &n.kind {
+                NodeKind::Camera(c) => Some(*c),
+                _ => None,
+            })
+        });
+
+    let Some(camera) = camera else {
+        return Err(vec![Diagnostic::error(
+            "SCN002",
+            "scene has no camera",
+            Span::default(),
+        )]);
+    };
+
+    let bvh = if use_tlas {
+        Bvh::build(&[])
+    } else {
+        Bvh::build(&triangles)
+    };
+    let tlas = Tlas::build(tlas_instances);
+    let logical_tris = if use_tlas {
+        total_logical_tris
+    } else {
+        triangles.len()
+    };
+    let bvh_nodes = if use_tlas {
+        tlas.node_count() + blases.iter().map(|b| b.node_count()).sum::<usize>()
+    } else {
+        bvh.node_count()
+    };
+    let stats = SceneStats {
+        nodes: graph.nodes.len(),
+        triangles: logical_tris,
+        materials: graph.materials.len(),
+        lights: lights.len(),
+        bvh_nodes,
+        blas_count: blases.iter().filter(|b| b.triangle_count() > 0).count(),
+        tlas_instances: tlas.instances.len(),
+        tlas_nodes: tlas.node_count(),
+        bounds: Some((bounds.min.to_array(), bounds.max.to_array())),
+    };
+
+    Ok(CompiledScene {
+        triangles,
+        tri_light_ids,
+        bvh,
+        blases,
+        tlas,
+        use_tlas,
+        meshes: graph.meshes.clone(),
+        instances,
+        materials: graph.materials.clone(),
+        textures: graph.textures.clone(),
+        lights,
+        environment: graph.environment.clone(),
+        camera,
+        render: graph.render.clone(),
+        bounds,
+        stats,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SRC: &str = r#"
+        scene "Test" {
+            render { width 320; height 240; samples 8; seed 42; tonemap "agx"; }
+            camera main { pos [0, 1, 3]; target [0, 1, 0]; fov 42; }
+            material white { base [0.8, 0.8, 0.8]; roughness 0.9; }
+            material lamp { emission [10.0, 9.0, 8.0]; }
+            part "floor" { mesh plane 6; material white; }
+            part "bulb" { mesh box 1.0 0.05 1.0; material lamp; pos [0, 2.9, 0]; }
+            environment { color [0.02, 0.02, 0.025]; strength 1.0; }
+        }
+    "#;
+
+    #[test]
+    fn builds_validates_and_compiles() {
+        let doc = umbra_dsl::parse(SRC).unwrap();
+        let (graph, mut diags) = build_from_document(&doc);
+        diags.extend(validate(&graph));
+        assert!(
+            diags.iter().all(|d| d.severity != Severity::Error),
+            "{diags:?}"
+        );
+        let scene = compile(&graph).unwrap();
+        assert_eq!(scene.stats.nodes, 3);
+        assert!(scene.stats.materials >= 2);
+        assert!(scene.stats.triangles > 0);
+        assert_eq!(scene.stats.lights, 12);
+        assert!(scene.lights.iter().all(|l| l.radiance.max_elem() > 0.0));
+        assert_eq!(scene.render.width, 320);
+        assert_eq!(scene.render.samples, 8);
+    }
+
+    #[test]
+    fn missing_material_is_reported() {
+        let src = r#"
+            camera main { pos [0, 1, 3]; target [0, 1, 0]; }
+            material white { base [0.8, 0.8, 0.8]; }
+            part "floor" { mesh plane 6; material missing; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (graph, mut diags) = build_from_document(&doc);
+        diags.extend(validate(&graph));
+        assert!(diags.iter().any(|d| d.code == "SCN001"));
+    }
+
+    #[test]
+    fn undefined_reference_hints_are_sorted() {
+        // Materials are defined out of alphabetical order on purpose; the
+        // SCN001 hint must list them sorted (plus the implicit "default"),
+        // not in HashMap iteration order.
+        let src = r#"
+            camera main { pos [0, 1, 3]; target [0, 1, 0]; }
+            material zeta { base [0.8, 0.8, 0.8]; }
+            material alpha { base [0.2, 0.2, 0.2]; }
+            part "floor" { mesh plane 6; material missing; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (_graph, diags) = build_from_document(&doc);
+        let hint = diags
+            .iter()
+            .find(|d| d.code == "SCN001")
+            .and_then(|d| d.hint.as_deref())
+            .expect("SCN001 diagnostic with hint");
+        assert_eq!(hint, "available materials: alpha, default, zeta");
+
+        // Same for the undefined-instance hint over part templates.
+        let src = r#"
+            camera main { pos [0, 1, 3]; target [0, 1, 0]; }
+            part "zeta" { mesh box 1; }
+            part "alpha" { mesh box 1; }
+            instance "ghost" { pos [1, 0, 0]; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (_graph, diags) = build_from_document(&doc);
+        let hint = diags
+            .iter()
+            .find(|d| d.code == "SCN001")
+            .and_then(|d| d.hint.as_deref())
+            .expect("SCN001 diagnostic with hint");
+        assert_eq!(hint, "available parts/imports: alpha, zeta");
+    }
+
+    #[test]
+    fn cornell_bounds_and_visibility_are_valid() {
+        let src = include_str!("../../../examples/cornell.umbra");
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (graph, diags) = build_from_document(&doc);
+        assert!(diags.is_empty(), "{diags:?}");
+        let scene = compile(&graph).unwrap();
+        assert!(
+            scene.bounds.min.y >= -1e-5,
+            "unexpected negative y bound: {:?}",
+            scene.bounds
+        );
+        let cam = &scene.camera;
+        for (nx, ny, expected_mat) in [
+            (-0.18f32, -0.2f32, 1u32), // tallbox (white)
+            (0.0, 0.0, 1),             // back wall (white)
+            (0.17, -0.25, 4),          // sphere (gold)
+            (-0.65, 0.0, 2),           // left wall (red)
+            (0.65, 0.0, 3),            // right wall (green)
+        ] {
+            let ray = cam.ray(nx, ny, 480.0 / 270.0);
+            let hit = scene
+                .bvh
+                .intersect(&scene.triangles, ray, f32::MAX)
+                .unwrap_or_else(|| panic!("expected hit at ({nx}, {ny})"));
+            assert_eq!(
+                scene.triangles[hit.tri_id as usize].material_id, expected_mat,
+                "wrong material hit at ({nx}, {ny})"
+            );
+        }
+        let up_hit = scene
+            .bvh
+            .intersect(
+                &scene.triangles,
+                umbra_math::Ray::new(Vec3::new(0.0, 1.0, 0.0), Vec3::Y),
+                f32::MAX,
+            )
+            .expect("expected upward ray to hit ceiling bulb");
+        assert_eq!(scene.triangles[up_hit.tri_id as usize].material_id, 5);
+    }
+
+    #[test]
+    fn instance_camera_up_and_rgba_base_work() {
+        let src = r#"
+            camera main { pos [0, 1, 4]; target [0, 1, 0]; up [1, 0, 0]; fov 40; }
+            material glass { base [0.2, 0.6, 0.9, 0.4]; roughness 0.1; }
+            part "bolt" { mesh cylinder 0.1 0.4; material glass; pos [-1, 0.2, 0]; }
+            instance "bolt" { pos [1, 0.2, 0]; }
+            light sun { type directional; direction [0, -1, 0]; power 2.0; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (graph, diags) = build_from_document(&doc);
+        assert!(diags.is_empty(), "{diags:?}");
+        let scene = compile(&graph).unwrap();
+        assert!((scene.camera.up - Vec3::X).length() < 1e-5);
+        assert!((scene.materials[1].opacity - 0.4).abs() < 1e-5);
+        assert_eq!(scene.stats.nodes, 4);
+        assert!(scene.stats.triangles > 100);
+    }
+
+    #[test]
+    fn animation_evaluates_pos_slerp_step_camera_and_is_idempotent() {
+        let src = r#"
+            camera main { pos [0, 1, 5]; target [0, 0, 0]; fov 40; }
+            part "spinner" { mesh box 1; pos [0, 0, 0]; rot [0, 0, 0]; }
+            part "stepper" { mesh box 1; pos [0, 0, 0]; scale [1, 1, 1]; }
+            animate "spinner" {
+                interpolation linear;
+                pos 0 [0, 0, 0];
+                pos 10 [10, 0, 0];
+                rot 0 [0, -170, 0];
+                rot 10 [0, 170, 0];
+            }
+            animate "stepper" {
+                interpolation step;
+                scale 0 [1, 1, 1];
+                scale 10 [3, 3, 3];
+            }
+            animate main {
+                interpolation linear;
+                pos 0 [0, 1, 5];
+                pos 10 [2, 3, 5];
+                target 0 [0, 0, 0];
+                target 10 [1, 1, 0];
+                fov 0 40;
+                fov 10 60;
+            }
+            light sun { type directional; direction [0, -1, 0]; power 2; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (mut graph, diags) = build_from_document(&doc);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert!(validate(&graph).is_empty());
+
+        // Out-of-order evaluation checks idempotence from base TRS/camera.
+        evaluate_at_frame(&mut graph, 10.0);
+        evaluate_at_frame(&mut graph, 5.0);
+        let spinner = graph.nodes.iter().find(|n| n.name == "spinner").unwrap();
+        assert!((spinner.local_trs.translation - Vec3::new(5.0, 0.0, 0.0)).length() < 1e-4);
+        // SLERP between -170 and +170 deg around Y goes through +/-180 deg at midpoint.
+        let forward = spinner.transform.transform_vec(Vec3::Z).normalize();
+        assert!(
+            (forward - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-3,
+            "SLERP should take shortest path across +/-180 deg, got {forward:?}"
+        );
+
+        let stepper = graph.nodes.iter().find(|n| n.name == "stepper").unwrap();
+        assert!((stepper.local_trs.scale - Vec3::ONE).length() < 1e-5);
+        evaluate_at_frame(&mut graph, 10.0);
+        let stepper = graph.nodes.iter().find(|n| n.name == "stepper").unwrap();
+        assert!((stepper.local_trs.scale - Vec3::splat(3.0)).length() < 1e-5);
+
+        evaluate_at_frame(&mut graph, 5.0);
+        let cam = match graph.nodes[graph.active_camera.unwrap()].kind {
+            NodeKind::Camera(c) => c,
+            _ => unreachable!(),
+        };
+        assert!((cam.pos - Vec3::new(1.0, 2.0, 5.0)).length() < 1e-4);
+        assert!((cam.fov_y - 50.0).abs() < 1e-4);
+
+        // Returning to frame 0 restores exact base values.
+        evaluate_at_frame(&mut graph, 0.0);
+        let spinner = graph.nodes.iter().find(|n| n.name == "spinner").unwrap();
+        assert!(spinner.local_trs.translation.length() < 1e-5);
+    }
+
+    #[test]
+    fn animation_undefined_target_emits_scn001() {
+        let src = r#"
+            camera main { pos [0, 1, 5]; target [0, 0, 0]; }
+            part "floor" { mesh plane 4; }
+            animate "ghost" { pos 0 [0, 0, 0]; pos 10 [1, 0, 0]; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (graph, mut diags) = build_from_document(&doc);
+        diags.extend(validate(&graph));
+        assert!(diags.iter().any(|d| d.code == "SCN001"));
+    }
+
+    #[test]
+    fn phase2_modeling_csg_and_material_nodes_compile_cleanly() {
+        let src = r#"
+            camera main { pos [0, 2.2, 4.5]; target [0, 0.5, 0]; }
+            material marble {
+                roughness 0.35;
+                node base marble 4.0 [0.9, 0.88, 0.85] [0.2, 0.25, 0.3];
+                node roughness noise 6.0 0.15 0.65;
+                node bump noise 8.0 0.04;
+            }
+            part "cutter" {
+                mesh box 0.8 2.0 0.8;
+                pos [0.25, 0.5, 0.25];
+                visible false;
+            }
+            part "bracket" {
+                mesh extrude 0.8 [0, 0, 1.5, 0, 1.5, 0.5, 0.5, 0.5, 0.5, 1.5, 0, 1.5];
+                subtract "cutter";
+                weld 0.0002;
+                manifold true;
+                material marble;
+                pos [-0.5, 0.0, 0.0];
+            }
+            part "knob" {
+                mesh lathe 16 [0.2, 0.0, 0.4, 0.15, 0.3, 0.5, 0.15, 0.7];
+                material marble;
+                pos [1.8, 0.0, 0.0];
+            }
+            part "chamfer" {
+                mesh box 0.8 0.8 0.8;
+                bevel 0.08;
+                material marble;
+                pos [-1.8, 0.4, 0.0];
+            }
+            light sun { type directional; direction [-0.4, -1.0, -0.3]; power 3.0; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (graph, mut diags) = build_from_document(&doc);
+        diags.extend(validate(&graph));
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let compiled = compile(&graph).unwrap();
+        assert!(compiled.stats.triangles > 60);
+        assert!(compiled.materials[1].graph.is_some());
+    }
+
+    #[test]
+    fn skeletal_rigging_and_morph_targets_animate_cleanly() {
+        let src = r#"
+            camera main { pos [0, 1.5, 4]; target [0, 1.0, 0]; }
+            skeleton arm {
+                bone root none [0, 0, 0] [0, 0, 0];
+                bone upper root [0, 1.0, 0] [0, 0, 0];
+            }
+            part "limb" {
+                mesh box 0.4 2.0 0.4;
+                pos [0, 1.0, 0];
+                skeleton arm;
+                skin auto;
+                morph swell [0.5, 0.0, 0.0];
+            }
+            animate "arm.upper" {
+                interpolation linear;
+                rot 0 [0, 0, 0];
+                rot 10 [0, 0, 90];
+            }
+            animate "limb" {
+                morph swell 0 0.0;
+                morph swell 10 1.0;
+            }
+            light sun { type directional; direction [0, -1, 0]; power 2; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (mut graph, diags) = build_from_document(&doc);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert!(validate(&graph).is_empty());
+
+        evaluate_at_frame(&mut graph, 0.0);
+        let b0 = compile(&graph).unwrap().bounds;
+        evaluate_at_frame(&mut graph, 10.0);
+        let b10 = compile(&graph).unwrap().bounds;
+        assert!(
+            (b0.max - b10.max).length() > 0.25,
+            "skeletal bend + morph should deform mesh bounds between frame 0 and 10"
+        );
+    }
+}
