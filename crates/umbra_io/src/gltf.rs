@@ -29,10 +29,36 @@ pub struct ImportedMaterial {
     pub emission: Vec3,
 }
 
+#[derive(Clone, Debug)]
+pub enum ImportedLightKind {
+    Area {
+        width: f32,
+        height: f32,
+        direction: Vec3,
+    },
+    Directional {
+        direction: Vec3,
+        angle: f32,
+    },
+    Point {
+        radius: f32,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportedLight {
+    pub name: String,
+    pub kind: ImportedLightKind,
+    pub position: Vec3,
+    pub color: Vec3,
+    pub power: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ImportedAsset {
     pub meshes: Vec<ImportedMesh>,
     pub materials: Vec<ImportedMaterial>,
+    pub lights: Vec<ImportedLight>,
 }
 
 struct MeshAccessors {
@@ -462,9 +488,17 @@ pub fn import_gltf(path: &str) -> Result<ImportedAsset, IoError> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let punctual_lights = doc
+        .get("extensions")
+        .and_then(|e| e.get("KHR_lights_punctual"))
+        .and_then(|k| k.get("lights"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let mut out = ImportedAsset {
         meshes: Vec::new(),
         materials,
+        lights: Vec::new(),
     };
 
     let roots: Vec<u32> = doc
@@ -482,6 +516,7 @@ pub fn import_gltf(path: &str) -> Result<ImportedAsset, IoError> {
     let ctx = GltfCtx {
         nodes: &nodes,
         meshes: &meshes,
+        punctual_lights: &punctual_lights,
         doc: &doc,
         buffers: &buffers,
     };
@@ -495,6 +530,7 @@ pub fn import_gltf(path: &str) -> Result<ImportedAsset, IoError> {
 struct GltfCtx<'a> {
     nodes: &'a [Value],
     meshes: &'a [Value],
+    punctual_lights: &'a [Value],
     doc: &'a Value,
     buffers: &'a [Vec<u8>],
 }
@@ -586,6 +622,58 @@ fn visit_node(
             }
         }
     }
+    if let Some(light_idx) = node
+        .get("extensions")
+        .and_then(|e| e.get("KHR_lights_punctual"))
+        .and_then(|k| k.get("light"))
+        .and_then(Value::as_u64)
+    {
+        if let Some(ld) = ctx.punctual_lights.get(light_idx as usize) {
+            let lname = ld
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| node.get("name").and_then(Value::as_str))
+                .unwrap_or("light")
+                .to_string();
+            let c = ld
+                .get("color")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    Vec3::new(
+                        a.first().and_then(as_f32).unwrap_or(1.0),
+                        a.get(1).and_then(as_f32).unwrap_or(1.0),
+                        a.get(2).and_then(as_f32).unwrap_or(1.0),
+                    )
+                })
+                .unwrap_or(Vec3::ONE);
+            let intensity = ld.get("intensity").and_then(as_f32).unwrap_or(1.0).max(0.0);
+            let ltype = ld.get("type").and_then(Value::as_str).unwrap_or("point");
+            let position = world.transform_point(Vec3::ZERO);
+            let (kind, power) = if ltype == "directional" {
+                let dir = world.transform_vec(-Vec3::Z).normalize_or(-Vec3::Y);
+                (
+                    ImportedLightKind::Directional {
+                        direction: dir,
+                        angle: 0.0,
+                    },
+                    intensity,
+                )
+            } else {
+                (
+                    ImportedLightKind::Point { radius: 0.1 },
+                    intensity * (4.0 * std::f32::consts::PI),
+                )
+            };
+            out.lights.push(ImportedLight {
+                name: lname,
+                kind,
+                position,
+                color: c,
+                power,
+            });
+        }
+    }
+
     if let Some(children) = node.get("children").and_then(Value::as_array) {
         for c in children {
             if let Some(id) = c.as_u64() {
@@ -1092,6 +1180,28 @@ mod tests {
         let err = import_gltf(path.to_str().unwrap()).unwrap_err();
         assert!(err.0.contains("unsafe glTF buffer URI"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gltf_rejects_truncated_glb_and_oob_buffer_view() {
+        let truncated = std::env::temp_dir().join("umbra_gltf_trunc.glb");
+        std::fs::write(&truncated, b"glTF\x02\x00\x00\x00\x14\x00\x00\x00").unwrap();
+        assert!(import_gltf(truncated.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_file(&truncated);
+
+        let oob_doc = json!({
+            "asset": { "version": "2.0" },
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "mode": 4 }] }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 64 }],
+            "buffers": [{ "byteLength": 12, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAA" }]
+        });
+        let oob_path = std::env::temp_dir().join("umbra_gltf_oob.gltf");
+        std::fs::write(&oob_path, serde_json::to_vec(&oob_doc).unwrap()).unwrap();
+        assert!(import_gltf(oob_path.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_file(&oob_path);
     }
 
     fn encode_base64(bytes: &[u8]) -> String {

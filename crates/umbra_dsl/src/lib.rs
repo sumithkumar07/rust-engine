@@ -76,6 +76,13 @@ pub enum TokenKind {
     RBrace,
     LBracket,
     RBracket,
+    LParen,
+    RParen,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Equal,
     Semicolon,
     Comma,
     Eof,
@@ -148,6 +155,13 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 &mut col,
             ),
             b',' => push(&mut tokens, TokenKind::Comma, ",", span, &mut i, &mut col),
+            b'(' => push(&mut tokens, TokenKind::LParen, "(", span, &mut i, &mut col),
+            b')' => push(&mut tokens, TokenKind::RParen, ")", span, &mut i, &mut col),
+            b'+' => push(&mut tokens, TokenKind::Plus, "+", span, &mut i, &mut col),
+            b'-' => push(&mut tokens, TokenKind::Minus, "-", span, &mut i, &mut col),
+            b'*' => push(&mut tokens, TokenKind::Star, "*", span, &mut i, &mut col),
+            b'/' => push(&mut tokens, TokenKind::Slash, "/", span, &mut i, &mut col),
+            b'=' => push(&mut tokens, TokenKind::Equal, "=", span, &mut i, &mut col),
             b'"' => {
                 i += 1;
                 col += 1;
@@ -200,13 +214,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                     });
                 }
             }
-            b'0'..=b'9' | b'-' | b'+' | b'.' => {
+            b'0'..=b'9' | b'.' => {
                 let start = i;
-                if c == b'-' || c == b'+' {
-                    i += 1;
-                    col += 1;
-                }
-                let mut has_digit = i > start && bytes[start].is_ascii_digit();
+                let mut has_digit = false;
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                     if bytes[i].is_ascii_digit() {
                         has_digit = true;
@@ -385,22 +395,40 @@ pub enum StatementKind {
 }
 
 impl StatementKind {
-    pub fn from_keyword(kw: &str) -> Option<Self> {
-        match kw {
-            "scene" => Some(Self::Scene),
-            "render" => Some(Self::Render),
-            "camera" => Some(Self::Camera),
-            "material" => Some(Self::Material),
-            "part" => Some(Self::Part),
-            "group" => Some(Self::Group),
-            "instance" => Some(Self::Instance),
-            "light" => Some(Self::Light),
-            "environment" => Some(Self::Environment),
-            "import" => Some(Self::Import),
-            "animate" => Some(Self::Animate),
-            "skeleton" => Some(Self::Skeleton),
-            _ => None,
+    pub const ALL: &'static [Self] = &[
+        Self::Scene,
+        Self::Render,
+        Self::Camera,
+        Self::Material,
+        Self::Part,
+        Self::Group,
+        Self::Instance,
+        Self::Light,
+        Self::Environment,
+        Self::Import,
+        Self::Animate,
+        Self::Skeleton,
+    ];
+
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Scene => "scene",
+            Self::Render => "render",
+            Self::Camera => "camera",
+            Self::Material => "material",
+            Self::Part => "part",
+            Self::Group => "group",
+            Self::Instance => "instance",
+            Self::Light => "light",
+            Self::Environment => "environment",
+            Self::Import => "import",
+            Self::Animate => "animate",
+            Self::Skeleton => "skeleton",
         }
+    }
+
+    pub fn from_keyword(kw: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|k| k.keyword() == kw)
     }
 
     pub fn allowed_keys(self) -> &'static [&'static str] {
@@ -412,6 +440,7 @@ impl StatementKind {
                 "samples",
                 "seed",
                 "tonemap",
+                "exposure",
                 "max_bounces",
                 "output",
                 "backend",
@@ -427,6 +456,7 @@ impl StatementKind {
                 "size",
                 "aperture",
                 "focus_distance",
+                "exposure",
             ],
             Self::Material => &[
                 "base",
@@ -453,6 +483,8 @@ impl StatementKind {
                 "pos",
                 "rot",
                 "scale",
+                "on",
+                "ground",
                 "bevel",
                 "array",
                 "radial_array",
@@ -470,8 +502,10 @@ impl StatementKind {
                 "skin",
                 "morph",
             ],
-            Self::Instance => &["mesh", "material", "pos", "rot", "scale", "visible"],
-            Self::Group => &["pos", "rot", "scale"],
+            Self::Instance => &[
+                "mesh", "material", "pos", "rot", "scale", "on", "ground", "visible",
+            ],
+            Self::Group => &["pos", "rot", "scale", "on", "ground"],
             Self::Light => &[
                 "type",
                 "shape",
@@ -543,6 +577,7 @@ pub fn parse(src: &str) -> Result<Document, Vec<Diagnostic>> {
         tokens,
         pos: 0,
         errors: Vec::new(),
+        vars: std::collections::HashMap::new(),
     };
     let doc = p.parse_document();
     validate(&doc, &mut p.errors);
@@ -557,6 +592,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     errors: Vec<Diagnostic>,
+    vars: std::collections::HashMap<String, Value>,
 }
 
 impl Parser {
@@ -575,6 +611,10 @@ impl Parser {
     fn parse_document(&mut self) -> Document {
         let mut doc = Document::default();
         while self.peek().kind != TokenKind::Eof {
+            if self.peek().kind == TokenKind::Ident && self.peek().text == "let" {
+                self.parse_let();
+                continue;
+            }
             match self.parse_statement(true, 0) {
                 Some(Statement {
                     kind: StatementKind::Scene,
@@ -695,6 +735,13 @@ impl Parser {
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
             if matches!(kind, StatementKind::Scene | StatementKind::Group)
                 && self.peek().kind == TokenKind::Ident
+                && self.peek().text == "let"
+            {
+                self.parse_let();
+                continue;
+            }
+            if matches!(kind, StatementKind::Scene | StatementKind::Group)
+                && self.peek().kind == TokenKind::Ident
                 && StatementKind::from_keyword(&self.peek().text).is_some()
             {
                 if let Some(child) = self.parse_statement(false, depth + 1) {
@@ -769,18 +816,84 @@ impl Parser {
         })
     }
 
+    fn parse_let(&mut self) {
+        let kw = self.advance();
+        let name = self.peek().clone();
+        if name.kind != TokenKind::Ident {
+            self.errors.push(Diagnostic::error(
+                "DSL002",
+                "expected variable name after 'let'",
+                name.span,
+            ));
+            while !matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof) {
+                self.advance();
+            }
+            self.skip_semicolon();
+            return;
+        }
+        self.advance();
+        if self.peek().kind != TokenKind::Equal {
+            self.errors.push(Diagnostic::error(
+                "DSL002",
+                format!("expected '=' after 'let {}'", name.text),
+                self.peek().span,
+            ));
+            while !matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof) {
+                self.advance();
+            }
+            self.skip_semicolon();
+            return;
+        }
+        self.advance();
+        let mut values = Vec::new();
+        while !matches!(
+            self.peek().kind,
+            TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Eof
+        ) {
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+                continue;
+            }
+            match self.parse_value() {
+                Some(v) => values.push(v),
+                None => break,
+            }
+        }
+        if self.peek().kind == TokenKind::Semicolon {
+            self.advance();
+        } else {
+            self.errors.push(Diagnostic::error(
+                "DSL002",
+                "expected ';' after let binding",
+                kw.span,
+            ));
+        }
+        let val = if values.len() == 1 {
+            values.pop().unwrap()
+        } else {
+            Value::List(values)
+        };
+        self.vars.insert(name.text, val);
+    }
+
     fn parse_value(&mut self) -> Option<Value> {
         let t = self.peek().clone();
         match t.kind {
-            TokenKind::Number => {
-                self.advance();
-                Some(Value::Number(t.text.parse().unwrap_or(0.0)))
+            TokenKind::Number | TokenKind::LParen | TokenKind::Plus | TokenKind::Minus => {
+                self.parse_expr().map(Value::Number)
             }
             TokenKind::String => {
                 self.advance();
                 Some(Value::String(t.text))
             }
             TokenKind::Ident => {
+                if let Some(bound) = self.vars.get(&t.text).cloned() {
+                    if let Value::Number(_) = bound {
+                        return self.parse_expr().map(Value::Number);
+                    }
+                    self.advance();
+                    return Some(bound);
+                }
                 self.advance();
                 Some(Value::Ident(t.text))
             }
@@ -813,6 +926,96 @@ impl Parser {
             _ => None,
         }
     }
+
+    fn parse_expr(&mut self) -> Option<f32> {
+        let mut lhs = self.parse_term()?;
+        while matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+            let op = self.advance();
+            let rhs = self.parse_term()?;
+            lhs = match op.kind {
+                TokenKind::Plus => lhs + rhs,
+                TokenKind::Minus => lhs - rhs,
+                _ => unreachable!(),
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_term(&mut self) -> Option<f32> {
+        let mut lhs = self.parse_factor()?;
+        while matches!(self.peek().kind, TokenKind::Star | TokenKind::Slash) {
+            let op = self.advance();
+            let rhs = self.parse_factor()?;
+            if op.kind == TokenKind::Slash {
+                if rhs.abs() < 1e-12 {
+                    self.errors.push(Diagnostic::error(
+                        "DSL004",
+                        "division by zero in expression",
+                        op.span,
+                    ));
+                    return Some(0.0);
+                }
+                lhs /= rhs;
+            } else {
+                lhs *= rhs;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_factor(&mut self) -> Option<f32> {
+        let t = self.peek().clone();
+        match t.kind {
+            TokenKind::Plus => {
+                self.advance();
+                self.parse_factor()
+            }
+            TokenKind::Minus => {
+                self.advance();
+                self.parse_factor().map(|v| -v)
+            }
+            TokenKind::Number => {
+                self.advance();
+                Some(t.text.parse().unwrap_or(0.0))
+            }
+            TokenKind::LParen => {
+                self.advance();
+                let val = self.parse_expr()?;
+                if self.peek().kind == TokenKind::RParen {
+                    self.advance();
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "DSL002",
+                        "expected ')'",
+                        self.peek().span,
+                    ));
+                }
+                Some(val)
+            }
+            TokenKind::Ident => {
+                self.advance();
+                match self.vars.get(&t.text) {
+                    Some(Value::Number(n)) => Some(*n),
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "DSL004",
+                            format!("undefined numeric variable '{}'", t.text),
+                            t.span,
+                        ));
+                        None
+                    }
+                }
+            }
+            _ => {
+                self.errors.push(Diagnostic::error(
+                    "DSL004",
+                    format!("expected numeric expression, found '{}'", t.text),
+                    t.span,
+                ));
+                None
+            }
+        }
+    }
 }
 
 fn validate(doc: &Document, errors: &mut Vec<Diagnostic>) {
@@ -838,7 +1041,7 @@ fn validate_stmt(
             errors.push(
                 Diagnostic::error(
                     "DSL002",
-                    format!("unknown key '{}' in '{}'", entry.key, keyword(stmt.kind)),
+                    format!("unknown key '{}' in '{}'", entry.key, stmt.kind.keyword()),
                     entry.span,
                 )
                 .with_hint(hint),
@@ -861,21 +1064,39 @@ fn validate_stmt(
     }
 }
 
-fn keyword(kind: StatementKind) -> &'static str {
-    match kind {
-        StatementKind::Scene => "scene",
-        StatementKind::Render => "render",
-        StatementKind::Camera => "camera",
-        StatementKind::Material => "material",
-        StatementKind::Part => "part",
-        StatementKind::Group => "group",
-        StatementKind::Instance => "instance",
-        StatementKind::Light => "light",
-        StatementKind::Environment => "environment",
-        StatementKind::Import => "import",
-        StatementKind::Animate => "animate",
-        StatementKind::Skeleton => "skeleton",
+/// Generates a compact (<900-token) live DSL + CLI specification from the parser's allowed tables.
+pub fn dsl_spec_text() -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(
+        "# Umbra DSL Spec (Y-up, meters, degrees RHS, `;` terminates every entry)\n\
+         Statements & live allowed keys:\n",
+    );
+    for &kind in StatementKind::ALL {
+        let keys = kind.allowed_keys();
+        if keys.is_empty() {
+            let _ = writeln!(out, "- {} \"title\" {{ ... }}", kind.keyword());
+        } else if kind.requires_name() {
+            let _ = writeln!(out, "- {} <name> {{ {} }}", kind.keyword(), keys.join(" "));
+        } else {
+            let _ = writeln!(out, "- {} {{ {} }}", kind.keyword(), keys.join(" "));
+        }
     }
+    out.push_str(
+        "Vars/Math: let w = 1.5; pos [w*0.5, (w+0.2)/2, -0.5];\n\
+         Shapes (`mesh`):\n\
+         plane W [D] | box W H D | sphere R | cylinder R H | cone R H | torus R r | disk R\n\
+         extrude H [x0,z0,x1,z1,...] | lathe SEGS [r0,y0,r1,y1,...] [DEG]\n\
+         Part ops (applied in order): pos [x,y,z]; rot [rx,ry,rz]; scale s|[sx,sy,sz];\n\
+         ground true|y; on \"earlier_part.top|bottom|left|right|front|back|center\" [gap];\n\
+         bevel w; array [n,dx,dy,dz]; radial_array [n,ax,ay,az]; mirror \"x\"|\"y\"|\"z\";\n\
+         union|subtract|intersect \"earlier_part\"; weld [eps]; repair true; manifold true|false; visible false;\n\
+         skeleton <skel>; skin auto; morph <name> [dx,dy,dz];\n\
+         Lights: type area|directional|point; shape rect [w,h] | disk r | sphere r; direction [x,y,z]; angle deg; power W;\n\
+         Nodes (material): node base|roughness checker|fbm|marble|voronoi|ramp ...; node bump noise scale amt;\n\
+         Imports: import \"rel.glb|gltf|obj|stl|usda|usdc|ply|fbx|abc\" as <alias>; instance \"<alias>\";\n\
+         CLI: umbra spec | check|info|render|export|pack|batch FILE [--json --preview --strict --exposure EV --backend cpu|gpu|raster|gpu-raster --denoise]\n",
+    );
+    out
 }
 
 fn suggest(input: &str, candidates: &[&str]) -> Vec<String> {
@@ -1000,5 +1221,62 @@ mod tests {
         let mut errs = Vec::new();
         validate(&doc, &mut errs);
         assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
+    fn dsl_spec_matches_live_allowed_keys_and_token_budget() {
+        let spec = dsl_spec_text();
+        for &kind in StatementKind::ALL {
+            assert!(
+                spec.contains(kind.keyword()),
+                "spec missing statement {}",
+                kind.keyword()
+            );
+            for key in kind.allowed_keys() {
+                assert!(
+                    spec.contains(key),
+                    "spec missing key '{key}' of '{}'",
+                    kind.keyword()
+                );
+            }
+        }
+        let words = spec.split_whitespace().count();
+        assert!(
+            words < 650,
+            "spec grew too large for compact LLM context: {words} whitespace tokens"
+        );
+    }
+
+    #[test]
+    fn let_variables_and_arithmetic_expressions_work() {
+        let src = r#"
+            let base_w = 2.0;
+            let gap = 0.25;
+            scene "ExprTest" {
+                let half = base_w * 0.5;
+                let offset = [half + gap, (1.0 + 3.0) / 2.0, -half];
+                camera main { pos [0, 2, 5]; target [0, 1, 0]; fov 40 + 5; exposure -0.5; }
+                part "block" {
+                    mesh box base_w half+0.5 1.0;
+                    pos offset;
+                }
+            }
+        "#;
+        let doc = parse(src).unwrap();
+        let cam = &doc.statements[0];
+        assert_eq!(cam.entries[2].value.as_number(), Some(45.0));
+        assert_eq!(cam.entries[3].value.as_number(), Some(-0.5));
+        let part = &doc.statements[1];
+        let mesh_args = part.entries[0].value.as_list().unwrap();
+        assert_eq!(mesh_args[1].as_number(), Some(2.0));
+        assert_eq!(mesh_args[2].as_number(), Some(1.5));
+        assert_eq!(part.entries[1].value.as_vec3(), Some([1.25, 2.0, -1.0]));
+
+        let bad_div = r#"
+            let z = 0;
+            part "x" { mesh box 1/z 1 1; }
+        "#;
+        let err = parse(bad_div).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "DSL004"));
     }
 }

@@ -78,6 +78,8 @@ Framebuffer<f32 RGBA> -> denoise -> tonemap -> encode (PNG / EXR)
 ```
 umbra/
   Cargo.toml                  # workspace manifest
+  MEMORY.md                   # decisions, state, glossary
+  RULES.md                    # engineering + agent-contract rules
   docs/
     ARCHITECTURE.md           # this file
     PLAN.md                   # phases, milestones, acceptance criteria
@@ -85,19 +87,17 @@ umbra/
     DSL.md                    # language specification
     CLI.md                    # commands, JSON schemas, exit codes
   crates/
-    umbra/                    # facade library: check/info/render/export for agents
-    umbra_math/               # own Vec3/Mat4/Ray/Aabb/Onb, sampling, deterministic RNG
+    umbra_math/               # re-export glam; Ray, AABB, ONB, sampling, RNG
     umbra_dsl/                # lexer, parser, AST, diagnostics
-    umbra_geom/               # Mesh, primitives, CSG/modeling/repair, BVH
-    umbra_scene/              # SceneGraph, Material, Light, Camera, compiler
-    umbra_io/                 # glTF/OBJ/STL/3MF/USD/PLY/FBX + Umbra subsets, PNG/textures
-    umbra_render/             # RenderBackend trait, CPU path tracer, rasterizer
-    umbra_gpu/                # wgpu path tracer + raster preview
-    umbra_plugin/             # in-process post-pass plugins
-    umbra_py/                 # Python bindings (pyo3)
+    umbra_geom/               # Mesh, primitives, topology checks, BVH
+    umbra_scene/              # SceneGraph, Material, Light, Camera, Compiler
+    umbra_io/                 # glTF/OBJ import/export, PNG/EXR read/write
+    umbra_render/             # RenderBackend trait, CPU path tracer, post
+    umbra_gpu/                # (Phase 1) wgpu backend
+    umbra_script/             # (Phase 2) Python bindings
     umbra_cli/                # binary: umbra
-  examples/                   # .umbra scenes
-  AGENTS.md                   # agent usage contract
+  examples/                   # .umbra scenes + expected preview outputs
+  tests/                      # integration / golden-image tests
 ```
 
 ## 6. Core data model

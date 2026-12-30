@@ -1,0 +1,587 @@
+use std::fmt::Write as _;
+
+use umbra_geom::repair::triangles_intersect;
+use umbra_math::{Aabb, Ray, Vec3};
+
+use crate::{CompiledScene, Triangle};
+
+#[derive(Clone, Debug)]
+pub struct PartAudit {
+    pub name: String,
+    pub triangles: usize,
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+    pub is_ground: bool,
+    pub is_emissive: bool,
+    pub in_frustum: bool,
+    pub visible_rays: usize,
+    pub coverage_pct: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpatialIssue {
+    pub kind: &'static str,
+    pub severity: &'static str,
+    pub parts: Vec<String>,
+    pub value: f32,
+    pub mtv: Option<[f32; 3]>,
+    pub message: String,
+    pub hint: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpatialAudit {
+    pub parts: Vec<PartAudit>,
+    pub issues: Vec<SpatialIssue>,
+    pub camera_clearance: f32,
+    pub camera_inside_solid: bool,
+    pub visible_hero_parts: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderQualityAudit {
+    pub mean_luminance: f32,
+    pub luma_p10: f32,
+    pub luma_p50: f32,
+    pub luma_p99: f32,
+    pub black_pct: f32,
+    pub blown_pct: f32,
+    pub non_finite_pixels: u64,
+    pub visible_parts: usize,
+    pub strict_passed: bool,
+    pub strict_failures: Vec<String>,
+}
+
+pub fn audit_scene(scene: &CompiledScene, aspect: f32) -> SpatialAudit {
+    let mesh_nodes: Vec<_> = scene
+        .instances
+        .iter()
+        .filter(|n| n.mesh_id.is_some_and(|id| id < scene.blases.len()))
+        .collect();
+
+    let count = scene.tlas.instances.len().min(mesh_nodes.len());
+    let mut visible_counts = vec![0usize; count];
+
+    const GRID_W: usize = 96;
+    const GRID_H: usize = 54;
+    let total_rays = (GRID_W * GRID_H) as f32;
+    let aspect = aspect.max(0.1);
+
+    for gy in 0..GRID_H {
+        let ndc_y = 1.0 - ((gy as f32 + 0.5) / GRID_H as f32) * 2.0;
+        for gx in 0..GRID_W {
+            let ndc_x = ((gx as f32 + 0.5) / GRID_W as f32) * 2.0 - 1.0;
+            let ray = scene.camera.ray(ndc_x, ndc_y, aspect);
+            if let Some(hit) = scene.tlas.intersect(&scene.blases, ray, f32::MAX) {
+                let id = hit.instance_id as usize;
+                if id < visible_counts.len() {
+                    visible_counts[id] += 1;
+                }
+            }
+        }
+    }
+
+    let mut parts = Vec::with_capacity(count);
+    let mut world_bounds_list = Vec::with_capacity(count);
+    for idx in 0..count {
+        let node = mesh_nodes[idx];
+        let inst = &scene.tlas.instances[idx];
+        let blas = &scene.blases[inst.blas_id as usize];
+        let wb = inst.world_bounds;
+        let sz = wb.max - wb.min;
+        let is_ground = !inst.singular
+            && ((sz.y < 1e-3 && sz.x > 1.5 && sz.z > 1.5)
+                || node.name.eq_ignore_ascii_case("floor")
+                || node.name.eq_ignore_ascii_case("ground")
+                || node.name.eq_ignore_ascii_case("table"));
+        let in_frustum = !inst.singular && aabb_in_frustum(scene, wb, aspect);
+        let vis = visible_counts[idx];
+        parts.push(PartAudit {
+            name: node.name.clone(),
+            triangles: blas.tris.len(),
+            bbox_min: [wb.min.x, wb.min.y, wb.min.z],
+            bbox_max: [wb.max.x, wb.max.y, wb.max.z],
+            is_ground,
+            is_emissive: inst.emissive,
+            in_frustum,
+            visible_rays: vis,
+            coverage_pct: (vis as f32 * 100.0) / total_rays,
+        });
+        world_bounds_list.push(wb);
+    }
+
+    let cam_dirs = [
+        scene.camera.forward,
+        Vec3::X,
+        -Vec3::X,
+        Vec3::Y,
+        -Vec3::Y,
+        Vec3::Z,
+        -Vec3::Z,
+    ];
+    let mut camera_clearance = f32::MAX;
+    for dir in cam_dirs {
+        let d = dir.normalize_or(Vec3::Z);
+        if let Some(hit) =
+            scene
+                .tlas
+                .intersect(&scene.blases, Ray::new(scene.camera.pos, d), 1000.0)
+        {
+            camera_clearance = camera_clearance.min(hit.t);
+        }
+    }
+    if camera_clearance == f32::MAX {
+        camera_clearance = 1000.0;
+    }
+
+    let mut camera_inside_solid = false;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_ground || scene.tlas.instances[idx].singular {
+            continue;
+        }
+        let wb = world_bounds_list[idx];
+        let p = scene.camera.pos;
+        if p.x >= wb.min.x
+            && p.x <= wb.max.x
+            && p.y >= wb.min.y
+            && p.y <= wb.max.y
+            && p.z >= wb.min.z
+            && p.z <= wb.max.z
+        {
+            let inst = &scene.tlas.instances[idx];
+            let blas = &scene.blases[inst.blas_id as usize];
+            let local_o = inst.inv_transform.transform_point(p);
+            let local_d = inst
+                .inv_transform
+                .transform_vec(Vec3::new(0.37, 0.81, 0.45).normalize());
+            let mut hits = 0usize;
+            let mut t_cur = 1e-4f32;
+            for _ in 0..32 {
+                let r = Ray::new(local_o + local_d * t_cur, local_d);
+                if let Some(h) = blas.bvh8.intersect(&blas.tris, r, f32::MAX) {
+                    hits += 1;
+                    t_cur += h.t + 1e-4;
+                } else {
+                    break;
+                }
+            }
+            if hits % 2 == 1 {
+                camera_inside_solid = true;
+                break;
+            }
+        }
+    }
+
+    let mut issues = Vec::new();
+    if camera_inside_solid {
+        issues.push(SpatialIssue {
+            kind: "camera_inside_solid",
+            severity: "error",
+            parts: Vec::new(),
+            value: camera_clearance,
+            mtv: None,
+            message: "active camera position lies inside solid geometry".into(),
+            hint: "move camera.pos outside enclosing mesh bounds".into(),
+        });
+    }
+
+    for part in &parts {
+        if !part.in_frustum && !part.is_ground && !part.is_emissive {
+            issues.push(SpatialIssue {
+                kind: "out_of_view",
+                severity: "warning",
+                parts: vec![part.name.clone()],
+                value: 0.0,
+                mtv: None,
+                message: format!(
+                    "part '{}' lies outside the active camera frustum",
+                    part.name
+                ),
+                hint: "adjust camera pos/target/fov or part position".into(),
+            });
+        } else if part.in_frustum && part.visible_rays == 0 && !part.is_ground && !part.is_emissive
+        {
+            issues.push(SpatialIssue {
+                kind: "occluded",
+                severity: "info",
+                parts: vec![part.name.clone()],
+                value: 0.0,
+                mtv: None,
+                message: format!(
+                    "part '{}' projects into the camera frustum but was not hit by primary visibility rays",
+                    part.name
+                ),
+                hint: "check if another object occludes it or if it is smaller than 1% of view".into(),
+            });
+        }
+    }
+
+    let pair_limit = count.min(128);
+    let mut world_tri_cache: Vec<Option<Vec<Triangle>>> = vec![None; pair_limit];
+    for i in 0..pair_limit {
+        if parts[i].is_ground || scene.tlas.instances[i].singular {
+            continue;
+        }
+        let a = world_bounds_list[i];
+        for j in (i + 1)..pair_limit {
+            if parts[j].is_ground || scene.tlas.instances[j].singular {
+                continue;
+            }
+            let b = world_bounds_list[j];
+            let ov_x = a.max.x.min(b.max.x) - a.min.x.max(b.min.x);
+            let ov_y = a.max.y.min(b.max.y) - a.min.y.max(b.min.y);
+            let ov_z = a.max.z.min(b.max.z) - a.min.z.max(b.min.z);
+
+            if ov_x > 0.002 && ov_y > 0.002 && ov_z > 0.002 {
+                let inter = Aabb {
+                    min: Vec3::new(
+                        a.min.x.max(b.min.x),
+                        a.min.y.max(b.min.y),
+                        a.min.z.max(b.min.z),
+                    ),
+                    max: Vec3::new(
+                        a.max.x.min(b.max.x),
+                        a.max.y.min(b.max.y),
+                        a.max.z.min(b.max.z),
+                    ),
+                };
+                if world_tri_cache[i].is_none() {
+                    world_tri_cache[i] = Some(extract_world_tris(scene, i));
+                }
+                if world_tri_cache[j].is_none() {
+                    world_tri_cache[j] = Some(extract_world_tris(scene, j));
+                }
+                let ta = world_tri_cache[i].as_deref().unwrap_or(&[]);
+                let tb = world_tri_cache[j].as_deref().unwrap_or(&[]);
+                if narrowphase_pierce(ta, tb, inter) {
+                    let (depth, mtv) = min_overlap_mtv(a, b, ov_x, ov_y, ov_z);
+                    issues.push(SpatialIssue {
+                        kind: "penetration",
+                        severity: "warning",
+                        parts: vec![parts[i].name.clone(), parts[j].name.clone()],
+                        value: depth,
+                        mtv: Some(mtv),
+                        message: format!(
+                            "'{}' intersects '{}' (penetration {depth:.4}m, MTV=[{:.4}, {:.4}, {:.4}])",
+                            parts[i].name, parts[j].name, mtv[0], mtv[1], mtv[2]
+                        ),
+                        hint: "separate parts along the MTV or combine them with CSG union/subtract"
+                            .into(),
+                    });
+                }
+            } else {
+                let gx = (a.min.x.max(b.min.x) - a.max.x.min(b.max.x)).max(0.0);
+                let gy = (a.min.y.max(b.min.y) - a.max.y.min(b.max.y)).max(0.0);
+                let gz = (a.min.z.max(b.min.z) - a.max.z.min(b.max.z)).max(0.0);
+                let gap = (gx * gx + gy * gy + gz * gz).sqrt();
+                if gap > 0.0005 && gap < 0.015 {
+                    issues.push(SpatialIssue {
+                        kind: "near_miss",
+                        severity: "warning",
+                        parts: vec![parts[i].name.clone(), parts[j].name.clone()],
+                        value: gap,
+                        mtv: None,
+                        message: format!(
+                            "'{}' and '{}' nearly touch (gap {gap:.4}m)",
+                            parts[i].name, parts[j].name
+                        ),
+                        hint: "overlap slightly and CSG union if intended as one solid, or widen the clearance"
+                            .into(),
+                    });
+                }
+            }
+        }
+    }
+
+    let ground_y = parts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.is_ground)
+        .map(|(i, _)| world_bounds_list[i].max.y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let support_floor = if ground_y.is_finite() {
+        ground_y
+    } else if scene.bounds.min.y.is_finite() {
+        scene.bounds.min.y
+    } else {
+        0.0
+    };
+
+    for i in 0..count {
+        if parts[i].is_ground || parts[i].is_emissive || scene.tlas.instances[i].singular {
+            continue;
+        }
+        let a = world_bounds_list[i];
+        if a.min.y <= support_floor + 0.02 {
+            continue;
+        }
+        let supported = (0..count).any(|j| {
+            if i == j || scene.tlas.instances[j].singular {
+                return false;
+            }
+            let b = world_bounds_list[j];
+            let xz_ov = a.max.x.min(b.max.x) > a.min.x.max(b.min.x) - 0.005
+                && a.max.z.min(b.max.z) > a.min.z.max(b.min.z) - 0.005;
+            xz_ov && b.min.y <= a.min.y + 0.02 && b.max.y >= a.min.y - 0.02
+        });
+        if !supported {
+            let clearance = a.min.y - support_floor;
+            issues.push(SpatialIssue {
+                kind: "floating",
+                severity: "info",
+                parts: vec![parts[i].name.clone()],
+                value: clearance,
+                mtv: None,
+                message: format!(
+                    "part '{}' floats {clearance:.4}m above the lowest support surface",
+                    parts[i].name
+                ),
+                hint: "lower pos.y or align onto the supporting surface if unintended".into(),
+            });
+        }
+    }
+
+    let visible_hero_parts = parts
+        .iter()
+        .filter(|p| !p.is_ground && !p.is_emissive && p.visible_rays > 0)
+        .count();
+
+    SpatialAudit {
+        parts,
+        issues,
+        camera_clearance,
+        camera_inside_solid,
+        visible_hero_parts,
+    }
+}
+
+pub fn analyze_framebuffer_quality(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    non_finite_pixels: u64,
+    spatial: &SpatialAudit,
+) -> RenderQualityAudit {
+    let pixel_count = (width as usize) * (height as usize);
+    let mut lumas = Vec::with_capacity(pixel_count);
+    let mut sum_luma = 0.0f64;
+    let mut black = 0usize;
+    let mut blown = 0usize;
+
+    for px in rgb.as_chunks::<3>().0.iter().take(pixel_count) {
+        let r = px[0] as f32 / 255.0;
+        let g = px[1] as f32 / 255.0;
+        let b = px[2] as f32 / 255.0;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        lumas.push(y);
+        sum_luma += y as f64;
+        if y < 0.01 {
+            black += 1;
+        }
+        if r.max(g).max(b) > 0.99 {
+            blown += 1;
+        }
+    }
+
+    lumas.sort_by(f32::total_cmp);
+    let pct = |q: f32| -> f32 {
+        if lumas.is_empty() {
+            0.0
+        } else {
+            let idx = ((lumas.len() - 1) as f32 * q).round() as usize;
+            lumas[idx]
+        }
+    };
+    let n = pixel_count.max(1) as f32;
+    let mean_luminance = (sum_luma / n as f64) as f32;
+    let luma_p10 = pct(0.10);
+    let luma_p50 = pct(0.50);
+    let luma_p99 = pct(0.99);
+    let black_pct = (black as f32 * 100.0) / n;
+    let blown_pct = (blown as f32 * 100.0) / n;
+
+    let mut strict_failures = Vec::new();
+    if non_finite_pixels > 0 {
+        strict_failures.push(format!(
+            "render produced {non_finite_pixels} non-finite (NaN/Inf) pixel(s)"
+        ));
+    }
+    if black_pct > 95.0 && luma_p99 < 0.02 {
+        strict_failures.push(format!(
+            "render is nearly black (black={black_pct:.1}%, p99={luma_p99:.3}); check lights/environment/occlusion"
+        ));
+    }
+    if blown_pct > 80.0 && luma_p10 > 0.85 {
+        strict_failures.push(format!(
+            "render is blown out (blown={blown_pct:.1}%, p10={luma_p10:.3}); reduce light power/emission"
+        ));
+    }
+    if spatial.camera_inside_solid {
+        strict_failures.push("active camera lies inside solid geometry".into());
+    }
+    let has_hero = spatial.parts.iter().any(|p| !p.is_ground && !p.is_emissive);
+    if has_hero && spatial.visible_hero_parts == 0 {
+        strict_failures.push("no non-ground geometry is visible in the camera view".into());
+    }
+
+    RenderQualityAudit {
+        mean_luminance,
+        luma_p10,
+        luma_p50,
+        luma_p99,
+        black_pct,
+        blown_pct,
+        non_finite_pixels,
+        visible_parts: spatial.visible_hero_parts,
+        strict_passed: strict_failures.is_empty(),
+        strict_failures,
+    }
+}
+
+pub fn format_audit_summary(audit: &SpatialAudit) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "audit: parts={} visible_hero={} camera_clearance={:.3}m issues={}",
+        audit.parts.len(),
+        audit.visible_hero_parts,
+        audit.camera_clearance,
+        audit.issues.len()
+    );
+    for iss in &audit.issues {
+        let _ = writeln!(s, "  - [{}|{}] {}", iss.severity, iss.kind, iss.message);
+    }
+    s
+}
+
+fn aabb_in_frustum(scene: &CompiledScene, wb: Aabb, aspect: f32) -> bool {
+    let cam = &scene.camera;
+    if cam.pos.x >= wb.min.x
+        && cam.pos.x <= wb.max.x
+        && cam.pos.y >= wb.min.y
+        && cam.pos.y <= wb.max.y
+        && cam.pos.z >= wb.min.z
+        && cam.pos.z <= wb.max.z
+    {
+        return true;
+    }
+    let (half_x, half_y, ortho) = match cam.orthographic_size {
+        Some(size) => (size * 0.5 * aspect, size * 0.5, true),
+        None => {
+            let hy = (cam.fov_y.to_radians() * 0.5).tan().max(1e-4);
+            (hy * aspect, hy, false)
+        }
+    };
+    let xs = [wb.min.x, (wb.min.x + wb.max.x) * 0.5, wb.max.x];
+    let ys = [wb.min.y, (wb.min.y + wb.max.y) * 0.5, wb.max.y];
+    let zs = [wb.min.z, (wb.min.z + wb.max.z) * 0.5, wb.max.z];
+    let mut min_nx = f32::INFINITY;
+    let mut max_nx = f32::NEG_INFINITY;
+    let mut min_ny = f32::INFINITY;
+    let mut max_ny = f32::NEG_INFINITY;
+    let mut any_in_front = false;
+
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let d = Vec3::new(x, y, z) - cam.pos;
+                let fwd = d.dot(cam.forward);
+                if fwd <= 0.01 {
+                    continue;
+                }
+                any_in_front = true;
+                let rx = d.dot(cam.right);
+                let ry = d.dot(cam.up);
+                let (nx, ny) = if ortho {
+                    (rx / half_x, ry / half_y)
+                } else {
+                    (rx / (fwd * half_x), ry / (fwd * half_y))
+                };
+                min_nx = min_nx.min(nx);
+                max_nx = max_nx.max(nx);
+                min_ny = min_ny.min(ny);
+                max_ny = max_ny.max(ny);
+            }
+        }
+    }
+    any_in_front && max_nx >= -1.02 && min_nx <= 1.02 && max_ny >= -1.02 && min_ny <= 1.02
+}
+
+fn extract_world_tris(scene: &CompiledScene, idx: usize) -> Vec<Triangle> {
+    let inst = &scene.tlas.instances[idx];
+    let blas = &scene.blases[inst.blas_id as usize];
+    blas.tris
+        .iter()
+        .map(|lt| {
+            let v0 = inst.transform.transform_point(lt.v0);
+            let e1 = inst.transform.transform_vec(lt.e1);
+            let e2 = inst.transform.transform_vec(lt.e2);
+            Triangle {
+                v0,
+                e1,
+                e2,
+                n0: lt.n0,
+                n1: lt.n1,
+                n2: lt.n2,
+                uv0: lt.uv0,
+                uv1: lt.uv1,
+                uv2: lt.uv2,
+                material_id: lt.material_id,
+                area: 0.5 * e1.cross(e2).length(),
+                emissive: lt.emissive,
+            }
+        })
+        .collect()
+}
+
+fn tri_bounds(t: &Triangle) -> Aabb {
+    Aabb::from_point(t.v0)
+        .expand_point(t.v0 + t.e1)
+        .expand_point(t.v0 + t.e2)
+}
+
+fn aabb_hits_aabb(a: Aabb, b: Aabb) -> bool {
+    a.min.x <= b.max.x
+        && a.max.x >= b.min.x
+        && a.min.y <= b.max.y
+        && a.max.y >= b.min.y
+        && a.min.z <= b.max.z
+        && a.max.z >= b.min.z
+}
+
+fn narrowphase_pierce(ta: &[Triangle], tb: &[Triangle], inter: Aabb) -> bool {
+    let sub_a: Vec<&Triangle> = ta
+        .iter()
+        .filter(|t| aabb_hits_aabb(tri_bounds(t), inter))
+        .take(512)
+        .collect();
+    let sub_b: Vec<&Triangle> = tb
+        .iter()
+        .filter(|t| aabb_hits_aabb(tri_bounds(t), inter))
+        .take(512)
+        .collect();
+    for a in &sub_a {
+        let ba = tri_bounds(a);
+        for b in &sub_b {
+            if aabb_hits_aabb(ba, tri_bounds(b)) && triangles_intersect(a, b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn min_overlap_mtv(a: Aabb, b: Aabb, ov_x: f32, ov_y: f32, ov_z: f32) -> (f32, [f32; 3]) {
+    let ca = (a.min + a.max) * 0.5;
+    let cb = (b.min + b.max) * 0.5;
+    if ov_x <= ov_y && ov_x <= ov_z {
+        let s = if ca.x < cb.x { -ov_x } else { ov_x };
+        (ov_x, [s, 0.0, 0.0])
+    } else if ov_y <= ov_z {
+        let s = if ca.y < cb.y { -ov_y } else { ov_y };
+        (ov_y, [0.0, s, 0.0])
+    } else {
+        let s = if ca.z < cb.z { -ov_z } else { ov_z };
+        (ov_z, [0.0, 0.0, s])
+    }
+}

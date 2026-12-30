@@ -1,108 +1,56 @@
-//! Umbra: a pure-headless, deterministic 3D engine designed for AI agents.
-//!
-//! The agent loop is `write -> check -> render/export -> inspect`. An agent
-//! writes a `.umbra` scene script, calls [`check`] to get structured
-//! diagnostics (stable codes, spans, and fix hints), then [`render`] or
-//! [`export`], and inspects the returned report. With a fixed seed, identical
-//! scripts produce byte-identical output.
-//!
-//! This crate is the single library entry point. The internal crates
-//! (`umbra_dsl`, `umbra_scene`, `umbra_render`, `umbra_gpu`, `umbra_io`, …)
-//! are implementation details; agents should depend only on `umbra`.
-//!
-//! # Example
-//!
-//! ```
-//! let scene = r#"
-//! scene "Demo" {
-//!     camera main { pos [0, 1.0, 3.6]; target [0, 1.0, 0]; fov 42; }
-//!     material gold { base [1.00, 0.77, 0.34]; metallic 1.0; roughness 0.15; }
-//!     part "sphere" { mesh sphere 0.45; material gold; pos [0, 0.45, 0]; }
-//!     part "floor" { mesh plane 8; }
-//! }
-//! "#;
-//! let report = umbra::check(scene);
-//! assert!(report.ok(), "diagnostics: {:?}", report.diagnostics);
-//! let info = report.info.expect("compiled scene stats");
-//! assert!(info.triangles > 0);
-//! ```
-//!
-//! Broken scenes report diagnostics instead of panicking, so an agent can
-//! read the code/span/hint, fix the script, and retry:
-//!
-//! ```
-//! let report = umbra::check("scene \"x\" { part \"a\" { mesh box 1 1 1; material nope; } }");
-//! assert!(!report.ok());
-//! assert!(report.diagnostics.iter().any(|d| d.code == "SCN001"));
-//! ```
-
 #![forbid(unsafe_code)]
 
+//! Composition root and public Rust facade for the headless **Umbra** engine.
+
+use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-use umbra_dsl::{parse, Span};
-use umbra_geom::Mesh;
-use umbra_gpu::{GpuPathTracer, GpuRasterPreview};
-use umbra_math::Vec2;
-use umbra_render::{CpuPathTracer, RenderBackend, SoftRasterBackend};
-use umbra_scene::{
-    build_from_document_with_loader, compile, evaluate_at_frame, validate, AssetLoader,
-    CompiledScene, ImportedPart, Material, SceneGraph, Texture,
+pub use umbra_dsl::{dsl_spec_text, Diagnostic, Severity, Span};
+pub use umbra_geom::Mesh;
+pub use umbra_io::{sha256_hex, verify_and_unpack, write_png_rgb, IoError, PackageReport};
+pub use umbra_plugin::PluginRegistry;
+pub use umbra_render::{CpuPathTracer, Framebuffer, RenderBackend, RenderError, SoftRasterBackend};
+pub use umbra_scene::{
+    audit::{analyze_framebuffer_quality, audit_scene, RenderQualityAudit, SpatialAudit},
+    compile, evaluate_at_frame, validate, CompiledScene, Light, LightKind, Material,
+    RenderSettings, SceneGraph, SceneStats, Texture, Tonemap,
 };
 
-pub use umbra_dsl::{Diagnostic, Severity};
-pub use umbra_render::Framebuffer;
-pub use umbra_scene::Tonemap;
+#[cfg(feature = "gpu")]
+pub use umbra_gpu::{GpuPathTracer, GpuRasterPreview};
 
-/// JSON report schema version emitted by the CLI; library reports carry the
-/// same diagnostic codes and exit-code meanings.
-pub const REPORT_SCHEMA: &str = "umbra/report/v1";
-
-/// Render backend selection, mirroring the CLI `--backend` values.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
-    /// Deterministic CPU path tracer (default, zero-GPU).
-    #[default]
     Cpu,
-    /// Headless wgpu compute path tracer.
     Gpu,
-    /// CPU shadow-mapped PBR rasterizer (fast preview).
     Raster,
-    /// Headless wgpu hardware rasterizer.
     GpuRaster,
 }
 
 impl Backend {
-    pub fn name(self) -> &'static str {
-        match self {
-            Backend::Cpu => "cpu",
-            Backend::Gpu => "gpu",
-            Backend::Raster => "raster",
-            Backend::GpuRaster => "gpu-raster",
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "cpu" => Some(Self::Cpu),
+            "gpu" => Some(Self::Gpu),
+            "raster" => Some(Self::Raster),
+            "gpu-raster" => Some(Self::GpuRaster),
+            _ => None,
         }
     }
 
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "cpu" => Some(Backend::Cpu),
-            "gpu" => Some(Backend::Gpu),
-            "raster" => Some(Backend::Raster),
-            "gpu-raster" => Some(Backend::GpuRaster),
-            _ => None,
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::Raster => "raster",
+            Self::GpuRaster => "gpu-raster",
         }
     }
 }
 
-/// Export format selection, mirroring the CLI `--format` values.
-///
-/// `glb`, `obj`, `stl`, `3mf`, `usda`, `ply`, and `fbx` target standard open
-/// interchange formats (fbx is the 7.4 ASCII mesh subset). `usdc` and `abc`
-/// are Umbra-specific container subsets, not external OpenUSD Crate /
-/// Alembic Ogawa binary parsers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
-    #[default]
     Glb,
     Obj,
     Stl,
@@ -115,521 +63,661 @@ pub enum ExportFormat {
 }
 
 impl ExportFormat {
-    pub fn name(self) -> &'static str {
-        match self {
-            ExportFormat::Glb => "glb",
-            ExportFormat::Obj => "obj",
-            ExportFormat::Stl => "stl",
-            ExportFormat::ThreeMf => "3mf",
-            ExportFormat::Usda => "usda",
-            ExportFormat::Usdc => "usdc",
-            ExportFormat::Ply => "ply",
-            ExportFormat::Fbx => "fbx",
-            ExportFormat::Abc => "abc",
-        }
-    }
-
     pub fn from_name(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
-            "glb" => Some(ExportFormat::Glb),
-            "obj" => Some(ExportFormat::Obj),
-            "stl" => Some(ExportFormat::Stl),
-            "3mf" => Some(ExportFormat::ThreeMf),
-            "usda" | "usd" => Some(ExportFormat::Usda),
-            "usdc" => Some(ExportFormat::Usdc),
-            "ply" => Some(ExportFormat::Ply),
-            "fbx" => Some(ExportFormat::Fbx),
-            "abc" => Some(ExportFormat::Abc),
+            "glb" => Some(Self::Glb),
+            "obj" => Some(Self::Obj),
+            "stl" => Some(Self::Stl),
+            "3mf" => Some(Self::ThreeMf),
+            "usda" | "usd" => Some(Self::Usda),
+            "usdc" => Some(Self::Usdc),
+            "ply" => Some(Self::Ply),
+            "fbx" => Some(Self::Fbx),
+            "abc" => Some(Self::Abc),
             _ => None,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Glb => "glb",
+            Self::Obj => "obj",
+            Self::Stl => "stl",
+            Self::ThreeMf => "3mf",
+            Self::Usda => "usda",
+            Self::Usdc => "usdc",
+            Self::Ply => "ply",
+            Self::Fbx => "fbx",
+            Self::Abc => "abc",
+        }
+    }
 }
 
-/// Options shared by [`render`]/[`export`] and their `_file` variants.
-/// `None` fields keep the values from the scene script's `render` block.
 #[derive(Clone, Debug, Default)]
-pub struct Options {
-    /// 480x270, 16 samples: fast feedback for agent iteration.
-    pub preview: bool,
+pub struct SceneOptions {
+    pub base_dir: Option<PathBuf>,
+    pub frame: Option<f32>,
+    pub force: bool,
+    pub strict: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RenderOptions {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub samples: Option<u32>,
-    /// Deterministic RNG seed; overrides the script.
     pub seed: Option<u64>,
     pub backend: Option<Backend>,
     pub tonemap: Option<Tonemap>,
-    /// Deterministic edge-preserving À-Trous denoising before tonemapping.
+    pub exposure: Option<f32>,
+    pub preview: bool,
     pub denoise: bool,
-    /// RIS / reservoir candidate resampling across multiple scene lights.
     pub restir: bool,
-    /// Evaluate keyframe animation at this frame before compiling.
-    pub frame: Option<f32>,
-    /// Render/export even if validation reports errors (errors still listed).
-    pub force: bool,
-    /// Directory that relative asset paths (`import`, textures) resolve
-    /// against, sandboxed so paths cannot escape it. Defaults to the scene
-    /// file's directory for `_file` calls, and to the current directory for
-    /// source-string calls.
-    pub base_dir: Option<PathBuf>,
+    pub post_passes: Vec<String>,
 }
 
-impl Options {
-    /// Preview settings for the agent iteration loop (480x270, 16 samples,
-    /// denoised — preview renders are very noisy without it).
+impl RenderOptions {
     pub fn preview() -> Self {
         Self {
             preview: true,
-            denoise: true,
-            ..Self::default()
+            ..Default::default()
         }
     }
 }
 
-/// Compiled-scene summary, mirroring the CLI report's `scene` object.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SceneInfo {
-    pub nodes: usize,
-    pub triangles: usize,
-    pub materials: usize,
-    pub lights: usize,
-    pub blas_count: usize,
-    pub tlas_instances: usize,
-    pub camera: String,
-    /// World-space bounds as `(min, max)`, when the scene has geometry.
-    pub bounds: Option<([f32; 3], [f32; 3])>,
-}
-
-/// Result of [`check`]/[`info`], and the common part of render/export
-/// reports. `exit_code` uses the CLI meanings: 0 ok, 1 validation,
-/// 2 parse, 3 I/O, 4 render, 5 invalid usage.
-#[derive(Clone, Debug, Default)]
-pub struct Report {
+#[derive(Clone, Debug)]
+pub struct CheckReport {
+    pub compiled: CompiledScene,
+    pub camera_name: String,
     pub diagnostics: Vec<Diagnostic>,
-    pub info: Option<SceneInfo>,
-    pub exit_code: i32,
+    pub audit: SpatialAudit,
 }
 
-impl Report {
-    /// True when there are no error diagnostics (warnings allowed).
-    pub fn ok(&self) -> bool {
-        self.exit_code == 0
-            && !self
-                .diagnostics
-                .iter()
-                .any(|d| d.severity == Severity::Error)
-    }
-
-    /// `"ok"`, `"warning"`, or `"error"`, as in the CLI JSON report.
-    pub fn status(&self) -> &'static str {
-        if self
-            .diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error)
-        {
-            "error"
-        } else if self
-            .diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Warning)
-        {
-            "warning"
-        } else {
-            "ok"
-        }
-    }
+#[derive(Clone, Debug)]
+pub struct RenderOutput {
+    pub framebuffer: Framebuffer,
+    pub diagnostics: Vec<Diagnostic>,
+    pub compiled: CompiledScene,
+    pub camera_name: String,
+    pub audit: SpatialAudit,
+    pub quality: RenderQualityAudit,
+    pub duration_ms: u64,
+    pub backend: &'static str,
 }
 
-/// Result of [`render`]/[`render_file`].
-#[derive(Clone, Debug, Default)]
-pub struct RenderReport {
-    pub report: Report,
-    pub backend: String,
+#[derive(Clone, Debug)]
+pub struct FrameEntry {
+    pub frame: u32,
+    pub output: PathBuf,
+    pub sha256: String,
+    pub rays: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FrameSequenceOutput {
+    pub first_scene: CheckReport,
+    pub frames: Vec<FrameEntry>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub total_rays: u64,
+    pub total_duration_ms: u64,
     pub width: u32,
     pub height: u32,
     pub samples: u32,
     pub seed: u64,
-    pub rays: u64,
-    pub duration_ms: u64,
-    pub output: Option<PathBuf>,
-    pub output_sha256: Option<String>,
+    pub tonemap: Tonemap,
+    pub exposure: f32,
+    pub denoise: bool,
+    pub backend: &'static str,
 }
 
-/// Result of [`export`]/[`export_file`].
-#[derive(Clone, Debug, Default)]
-pub struct ExportReport {
-    pub report: Report,
-    pub format: ExportFormat,
-    pub output: Option<PathBuf>,
+#[derive(Clone, Debug)]
+pub struct ExportResult {
+    pub format: &'static str,
+    pub output: PathBuf,
+    pub sha256: String,
     pub bytes: usize,
-    pub output_sha256: Option<String>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub compiled: CompiledScene,
+    pub camera_name: String,
+    pub audit: SpatialAudit,
 }
 
-/// Parse, evaluate, validate, and compile a scene script without rendering.
-/// Never writes files.
-pub fn check(source: &str) -> Report {
-    check_with_options(source, &Options::default())
+#[derive(Debug)]
+pub enum UmbraError {
+    Validation {
+        diagnostics: Vec<Diagnostic>,
+        scene: Option<Box<CheckReport>>,
+        render: Option<Box<RenderOutput>>,
+    },
+    Parse {
+        diagnostics: Vec<Diagnostic>,
+    },
+    Io {
+        diagnostics: Vec<Diagnostic>,
+        scene: Option<Box<CheckReport>>,
+    },
+    Render {
+        diagnostics: Vec<Diagnostic>,
+        scene: Option<Box<CheckReport>>,
+    },
+    Usage {
+        diagnostics: Vec<Diagnostic>,
+        scene: Option<Box<CheckReport>>,
+    },
 }
 
-/// Like [`check`], with options (e.g. `frame`, `base_dir`).
-pub fn check_with_options(source: &str, options: &Options) -> Report {
-    match compile_scene(source, options) {
-        Ok((compiled, diagnostics, camera)) => Report {
-            info: Some(scene_info(&compiled, camera)),
-            diagnostics,
-            exit_code: 0,
-        },
-        Err((diagnostics, exit_code)) => Report {
-            diagnostics,
-            info: None,
-            exit_code,
-        },
-    }
-}
-
-/// Summarize scene stats without rendering. Same compilation as [`check`];
-/// the stats are in [`Report::info`].
-pub fn info(source: &str) -> Report {
-    check(source)
-}
-
-/// [`check`] a scene file. Relative asset paths resolve against the file's
-/// directory, sandboxed to it.
-pub fn check_file(path: &Path) -> Report {
-    match read_scene_file(path) {
-        Ok((source, base_dir)) => {
-            let options = Options {
-                base_dir: Some(base_dir),
-                ..Options::default()
-            };
-            check_with_options(&source, &options)
+impl UmbraError {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Validation { .. } => 1,
+            Self::Parse { .. } => 2,
+            Self::Io { .. } => 3,
+            Self::Render { .. } => 4,
+            Self::Usage { .. } => 5,
         }
-        Err(report) => *report,
+    }
+
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        match self {
+            Self::Validation { diagnostics, .. }
+            | Self::Parse { diagnostics }
+            | Self::Io { diagnostics, .. }
+            | Self::Render { diagnostics, .. }
+            | Self::Usage { diagnostics, .. } => diagnostics,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        self.diagnostics()
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| format!("[{}] {}", d.code, d.message))
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 }
 
-/// Render a scene script to a PNG at `output`, creating parent directories.
-pub fn render(source: &str, output: &Path, options: &Options) -> RenderReport {
-    let (compiled, diagnostics, camera) = match compile_scene(source, options) {
-        Ok(v) => v,
-        Err((diagnostics, exit_code)) => {
-            return RenderReport {
-                report: Report {
-                    diagnostics,
-                    info: None,
-                    exit_code,
-                },
-                ..RenderReport::default()
-            };
+/// Live compact DSL and CLI specification (<900 tokens) generated directly from parser tables.
+pub fn spec() -> String {
+    dsl_spec_text()
+}
+
+pub fn check(source: &str, opts: &SceneOptions) -> Result<CheckReport, UmbraError> {
+    let mut loaded = load_and_compile(source, opts, None)?;
+    if opts.strict {
+        let mut strict_errs = strict_spatial_diagnostics(&loaded.audit);
+        if !strict_errs.is_empty() {
+            loaded.diagnostics.append(&mut strict_errs);
+            return Err(UmbraError::Validation {
+                diagnostics: loaded.diagnostics.clone(),
+                scene: Some(Box::new(loaded)),
+                render: None,
+            });
+        }
+    }
+    Ok(loaded)
+}
+
+pub fn check_file(path: &Path, opts: &SceneOptions) -> Result<CheckReport, UmbraError> {
+    let source = read_script_file(path)?;
+    let mut effective = opts.clone();
+    if effective.base_dir.is_none() {
+        effective.base_dir = Some(script_base_dir(path));
+    }
+    check(&source, &effective)
+}
+
+pub fn render(
+    source: &str,
+    opts: &SceneOptions,
+    render_opts: &RenderOptions,
+) -> Result<RenderOutput, UmbraError> {
+    let mut loaded = load_and_compile(source, opts, Some(render_opts))?;
+    let backend_choice = match Backend::from_name(&loaded.compiled.render.backend) {
+        Some(b) => b,
+        None => {
+            loaded.diagnostics.push(Diagnostic::error(
+                "RND001",
+                format!("unsupported backend '{}'", loaded.compiled.render.backend),
+                Span::default(),
+            ));
+            return Err(UmbraError::Usage {
+                diagnostics: loaded.diagnostics.clone(),
+                scene: Some(Box::new(loaded)),
+            });
         }
     };
-    let info = scene_info(&compiled, camera);
-    let backend = select_backend(&compiled.render.backend);
-    let start = Instant::now();
-    let frame = match backend.render(&compiled, &compiled.render) {
-        Ok(f) => f,
-        Err(e) => {
-            let code = if matches!(backend.name(), "cpu" | "raster") {
+    let backend_impl = resolve_backend(backend_choice).map_err(|msg| {
+        loaded
+            .diagnostics
+            .push(Diagnostic::error("RND003", msg, Span::default()));
+        UmbraError::Render {
+            diagnostics: loaded.diagnostics.clone(),
+            scene: Some(Box::new(loaded.clone())),
+        }
+    })?;
+
+    let t0 = Instant::now();
+    let mut fb = backend_impl
+        .render(&loaded.compiled, &loaded.compiled.render)
+        .map_err(|e| {
+            let code = if backend_impl.name() == "cpu" || backend_impl.name() == "raster" {
                 "RND002"
             } else {
                 "RND003"
             };
-            let mut diagnostics = diagnostics;
-            diagnostics.push(Diagnostic::error(code, e.to_string(), Span::default()));
-            return RenderReport {
-                report: Report {
-                    diagnostics,
-                    info: Some(info),
-                    exit_code: 4,
-                },
-                backend: backend.name().to_string(),
-                ..RenderReport::default()
-            };
-        }
-    };
-    let duration_ms = start.elapsed().as_millis() as u64;
-    let mut report = Report {
-        diagnostics,
-        info: Some(info),
-        exit_code: 0,
-    };
-    if let Err(d) = write_output(output, |out| {
-        umbra_io::write_png_rgb(out, frame.width, frame.height, &frame.rgb)
-    }) {
-        report.diagnostics.push(d);
-        report.exit_code = 3;
-        return RenderReport {
-            report,
-            backend: backend.name().to_string(),
-            width: frame.width,
-            height: frame.height,
-            samples: compiled.render.samples,
-            seed: compiled.render.seed,
-            rays: frame.rays,
-            duration_ms,
-            output: None,
-            output_sha256: None,
-        };
-    }
-    let sha = std::fs::read(output)
-        .map(|bytes| umbra_io::sha256_hex(&bytes))
-        .ok();
-    RenderReport {
-        report,
-        backend: backend.name().to_string(),
-        width: frame.width,
-        height: frame.height,
-        samples: compiled.render.samples,
-        seed: compiled.render.seed,
-        rays: frame.rays,
-        duration_ms,
-        output: Some(output.to_path_buf()),
-        output_sha256: sha,
-    }
-}
-
-/// Render a scene file to a PNG at `output`.
-pub fn render_file(path: &Path, output: &Path, options: &Options) -> RenderReport {
-    match read_scene_file(path) {
-        Ok((source, base_dir)) => {
-            let mut options = options.clone();
-            if options.base_dir.is_none() {
-                options.base_dir = Some(base_dir);
+            loaded
+                .diagnostics
+                .push(Diagnostic::error(code, e.to_string(), Span::default()));
+            UmbraError::Render {
+                diagnostics: loaded.diagnostics.clone(),
+                scene: Some(Box::new(loaded.clone())),
             }
-            render(&source, output, &options)
+        })?;
+
+    if !render_opts.post_passes.is_empty() {
+        let reg = PluginRegistry::default();
+        for pass in &render_opts.post_passes {
+            if let Err(msg) = reg.apply_post_pass(pass, &mut fb.rgb, fb.width, fb.height) {
+                loaded
+                    .diagnostics
+                    .push(Diagnostic::error("RND004", msg, Span::default()));
+                return Err(UmbraError::Usage {
+                    diagnostics: loaded.diagnostics.clone(),
+                    scene: Some(Box::new(loaded)),
+                });
+            }
         }
-        Err(report) => RenderReport {
-            report: *report,
-            ..RenderReport::default()
-        },
     }
+    let duration_ms = t0.elapsed().as_millis() as u64;
+    let quality = analyze_framebuffer_quality(
+        &fb.rgb,
+        fb.width,
+        fb.height,
+        fb.non_finite_pixels,
+        &loaded.audit,
+    );
+
+    if opts.strict && !quality.strict_passed {
+        for msg in &quality.strict_failures {
+            loaded.diagnostics.push(
+                Diagnostic::error("RND005", msg.clone(), Span::default())
+                    .with_hint("inspect render.quality and scene.audit fields in JSON report"),
+            );
+        }
+        let out = RenderOutput {
+            framebuffer: fb,
+            diagnostics: loaded.diagnostics.clone(),
+            compiled: loaded.compiled.clone(),
+            camera_name: loaded.camera_name.clone(),
+            audit: loaded.audit.clone(),
+            quality,
+            duration_ms,
+            backend: backend_impl.name(),
+        };
+        return Err(UmbraError::Validation {
+            diagnostics: loaded.diagnostics.clone(),
+            scene: Some(Box::new(loaded)),
+            render: Some(Box::new(out)),
+        });
+    }
+
+    Ok(RenderOutput {
+        framebuffer: fb,
+        diagnostics: loaded.diagnostics,
+        compiled: loaded.compiled,
+        camera_name: loaded.camera_name,
+        audit: loaded.audit,
+        quality,
+        duration_ms,
+        backend: backend_impl.name(),
+    })
 }
 
-/// Compile a scene script and write an interchange file at `output`,
-/// creating parent directories.
+pub fn render_file(
+    path: &Path,
+    opts: &SceneOptions,
+    render_opts: &RenderOptions,
+) -> Result<RenderOutput, UmbraError> {
+    let source = read_script_file(path)?;
+    let mut effective = opts.clone();
+    if effective.base_dir.is_none() {
+        effective.base_dir = Some(script_base_dir(path));
+    }
+    render(&source, &effective, render_opts)
+}
+
+pub fn render_to_png(
+    source: &str,
+    opts: &SceneOptions,
+    render_opts: &RenderOptions,
+    out_path: &Path,
+) -> Result<(RenderOutput, String), UmbraError> {
+    let out = render(source, opts, render_opts)?;
+    let sha = write_png_checked(
+        out_path,
+        out.framebuffer.width,
+        out.framebuffer.height,
+        &out.framebuffer.rgb,
+        &out.compiled,
+        &out.camera_name,
+        &out.audit,
+        &out.diagnostics,
+    )?;
+    Ok((out, sha))
+}
+
+pub fn render_frames(
+    source: &str,
+    opts: &SceneOptions,
+    render_opts: &RenderOptions,
+    frames: RangeInclusive<u32>,
+    base_out: &Path,
+) -> Result<FrameSequenceOutput, UmbraError> {
+    let doc = parse_source(source)?;
+    let base_dir = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    let loader = SandboxedAssetLoader { base_dir };
+    let (mut graph, mut diags) = umbra_scene::build_from_document_with_loader(&doc, Some(&loader));
+    apply_render_options(render_opts, &mut graph);
+    diags.extend(validate(&graph));
+    if !opts.force && diags.iter().any(|d| d.severity == Severity::Error) {
+        return Err(UmbraError::Validation {
+            diagnostics: diags,
+            scene: None,
+            render: None,
+        });
+    }
+
+    let cam_name = active_camera_name(&graph);
+    let reg = PluginRegistry::default();
+    let total_t0 = Instant::now();
+    let mut entries = Vec::new();
+    let mut first_scene: Option<CheckReport> = None;
+    let mut total_rays = 0u64;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut samples = 0u32;
+    let mut seed = 0u64;
+    let mut tonemap = Tonemap::Agx;
+    let mut exposure = 0.0f32;
+    let mut denoise = false;
+    let mut backend_name = "cpu";
+
+    for f in frames {
+        evaluate_at_frame(&mut graph, f as f32);
+        let compiled = compile(&graph).map_err(|errs| {
+            diags.extend(errs);
+            UmbraError::Validation {
+                diagnostics: diags.clone(),
+                scene: first_scene.clone().map(Box::new),
+                render: None,
+            }
+        })?;
+        let aspect = compiled.render.width as f32 / compiled.render.height.max(1) as f32;
+        let audit = audit_scene(&compiled, aspect);
+        if first_scene.is_none() {
+            width = compiled.render.width;
+            height = compiled.render.height;
+            samples = compiled.render.samples;
+            seed = compiled.render.seed;
+            tonemap = compiled.render.tonemap;
+            exposure = compiled.render.exposure;
+            denoise = compiled.render.denoise;
+            first_scene = Some(CheckReport {
+                compiled: compiled.clone(),
+                camera_name: cam_name.clone(),
+                diagnostics: diags.clone(),
+                audit: audit.clone(),
+            });
+        }
+        let backend_choice = Backend::from_name(&compiled.render.backend).unwrap_or(Backend::Cpu);
+        let backend_impl = resolve_backend(backend_choice).map_err(|msg| {
+            diags.push(Diagnostic::error("RND003", msg, Span::default()));
+            UmbraError::Render {
+                diagnostics: diags.clone(),
+                scene: first_scene.clone().map(Box::new),
+            }
+        })?;
+        backend_name = backend_impl.name();
+        let ft0 = Instant::now();
+        let mut fb = backend_impl
+            .render(&compiled, &compiled.render)
+            .map_err(|e| {
+                let code = if backend_name == "cpu" || backend_name == "raster" {
+                    "RND002"
+                } else {
+                    "RND003"
+                };
+                diags.push(Diagnostic::error(code, e.to_string(), Span::default()));
+                UmbraError::Render {
+                    diagnostics: diags.clone(),
+                    scene: first_scene.clone().map(Box::new),
+                }
+            })?;
+        for pass in &render_opts.post_passes {
+            if let Err(msg) = reg.apply_post_pass(pass, &mut fb.rgb, fb.width, fb.height) {
+                diags.push(Diagnostic::error("RND004", msg, Span::default()));
+                return Err(UmbraError::Usage {
+                    diagnostics: diags,
+                    scene: first_scene.map(Box::new),
+                });
+            }
+        }
+        let frame_ms = ft0.elapsed().as_millis() as u64;
+        total_rays = total_rays.saturating_add(fb.rays);
+
+        let out_path = frame_output_path(base_out, f);
+        let sha = write_png_checked(
+            &out_path, fb.width, fb.height, &fb.rgb, &compiled, &cam_name, &audit, &diags,
+        )?;
+        entries.push(FrameEntry {
+            frame: f,
+            output: out_path,
+            sha256: sha,
+            rays: fb.rays,
+            duration_ms: frame_ms,
+        });
+    }
+
+    Ok(FrameSequenceOutput {
+        first_scene: first_scene.expect("non-empty frame range"),
+        frames: entries,
+        diagnostics: diags,
+        total_rays,
+        total_duration_ms: total_t0.elapsed().as_millis() as u64,
+        width,
+        height,
+        samples,
+        seed,
+        tonemap,
+        exposure,
+        denoise,
+        backend: backend_name,
+    })
+}
+
 pub fn export(
     source: &str,
+    opts: &SceneOptions,
     format: ExportFormat,
-    output: &Path,
-    options: &Options,
-) -> ExportReport {
-    let (compiled, diagnostics, camera) = match compile_scene(source, options) {
-        Ok(v) => v,
-        Err((diagnostics, exit_code)) => {
-            return ExportReport {
-                report: Report {
-                    diagnostics,
-                    info: None,
-                    exit_code,
-                },
-                format,
-                ..ExportReport::default()
-            };
-        }
-    };
-    let info = scene_info(&compiled, camera);
-    let mut report = Report {
-        diagnostics,
-        info: Some(info),
-        exit_code: 0,
-    };
-    let write = |out: &str| match format {
-        ExportFormat::Glb => umbra_io::export_glb(&compiled, out),
-        ExportFormat::Obj => umbra_io::export_obj(&compiled, out),
-        ExportFormat::Stl => umbra_io::export_stl(&compiled, out),
-        ExportFormat::ThreeMf => umbra_io::export_3mf(&compiled, out),
-        ExportFormat::Usda => umbra_io::export_usda(&compiled, out),
-        ExportFormat::Usdc => umbra_io::export_usdc(&compiled, out),
-        ExportFormat::Ply => umbra_io::export_ply(&compiled, out),
-        ExportFormat::Fbx => umbra_io::export_fbx(&compiled, out),
-        ExportFormat::Abc => umbra_io::export_alembic_cache(&compiled, out),
-    };
-    if let Err(d) = write_output(output, write) {
-        report.diagnostics.push(d);
-        report.exit_code = 3;
-        return ExportReport {
-            report,
-            format,
-            ..ExportReport::default()
-        };
-    }
-    let bytes = std::fs::read(output).unwrap_or_default();
-    ExportReport {
-        report,
-        format,
-        output: Some(output.to_path_buf()),
-        bytes: bytes.len(),
-        output_sha256: Some(umbra_io::sha256_hex(&bytes)),
-    }
-}
-
-/// Export a scene file to an interchange file at `output`.
-pub fn export_file(
-    path: &Path,
-    format: ExportFormat,
-    output: &Path,
-    options: &Options,
-) -> ExportReport {
-    match read_scene_file(path) {
-        Ok((source, base_dir)) => {
-            let mut options = options.clone();
-            if options.base_dir.is_none() {
-                options.base_dir = Some(base_dir);
-            }
-            export(&source, format, output, &options)
-        }
-        Err(report) => ExportReport {
-            report: *report,
-            format,
-            ..ExportReport::default()
-        },
-    }
-}
-
-fn read_scene_file(path: &Path) -> Result<(String, PathBuf), Box<Report>> {
-    let source = std::fs::read_to_string(path).map_err(|e| {
-        Box::new(Report {
-            diagnostics: vec![Diagnostic::error(
-                "IO001",
-                format!("cannot read '{}': {e}", path.display()),
-                Span::default(),
-            )],
-            info: None,
-            exit_code: 3,
-        })
-    })?;
-    let base_dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    Ok((source, base_dir))
-}
-
-fn write_output(
-    output: &Path,
-    write: impl FnOnce(&str) -> Result<(), umbra_io::IoError>,
-) -> Result<(), Diagnostic> {
-    if let Some(parent) = output.parent() {
+    out_path: &Path,
+) -> Result<ExportResult, UmbraError> {
+    let loaded = load_and_compile(source, opts, None)?;
+    if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                Diagnostic::error(
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                let mut d = loaded.diagnostics.clone();
+                d.push(Diagnostic::error(
                     "IO002",
                     format!("cannot create output directory: {e}"),
                     Span::default(),
-                )
-            })?;
+                ));
+                return Err(UmbraError::Io {
+                    diagnostics: d,
+                    scene: Some(Box::new(loaded)),
+                });
+            }
         }
     }
-    write(&output.to_string_lossy())
-        .map_err(|e| Diagnostic::error("IO003", e.to_string(), Span::default()))
+    let out_str = out_path.to_string_lossy().to_string();
+    let res = match format {
+        ExportFormat::Glb => umbra_io::export_glb(&loaded.compiled, &out_str),
+        ExportFormat::Obj => umbra_io::export_obj(&loaded.compiled, &out_str),
+        ExportFormat::Stl => umbra_io::export_stl(&loaded.compiled, &out_str),
+        ExportFormat::ThreeMf => umbra_io::export_3mf(&loaded.compiled, &out_str),
+        ExportFormat::Usda => umbra_io::export_usda(&loaded.compiled, &out_str),
+        ExportFormat::Usdc => umbra_io::export_usdc(&loaded.compiled, &out_str),
+        ExportFormat::Ply => umbra_io::export_ply(&loaded.compiled, &out_str),
+        ExportFormat::Fbx => umbra_io::export_fbx(&loaded.compiled, &out_str),
+        ExportFormat::Abc => umbra_io::export_alembic_cache(&loaded.compiled, &out_str),
+    };
+    if let Err(e) = res {
+        let mut d = loaded.diagnostics.clone();
+        d.push(Diagnostic::error("IO003", e.to_string(), Span::default()));
+        return Err(UmbraError::Io {
+            diagnostics: d,
+            scene: Some(Box::new(loaded)),
+        });
+    }
+    let bytes = std::fs::read(out_path).unwrap_or_default();
+    let sha = sha256_hex(&bytes);
+    Ok(ExportResult {
+        format: format.as_str(),
+        output: out_path.to_path_buf(),
+        sha256: sha,
+        bytes: bytes.len(),
+        diagnostics: loaded.diagnostics,
+        compiled: loaded.compiled,
+        camera_name: loaded.camera_name,
+        audit: loaded.audit,
+    })
 }
 
-type Compiled = (CompiledScene, Vec<Diagnostic>, String);
+pub fn export_file(
+    path: &Path,
+    opts: &SceneOptions,
+    format: ExportFormat,
+    out_path: &Path,
+) -> Result<ExportResult, UmbraError> {
+    let source = read_script_file(path)?;
+    let mut effective = opts.clone();
+    if effective.base_dir.is_none() {
+        effective.base_dir = Some(script_base_dir(path));
+    }
+    export(&source, &effective, format, out_path)
+}
 
-/// Parse -> build -> validate -> compile, mirroring the CLI pipeline.
-/// On failure returns the diagnostics and the CLI exit code for the stage.
-fn compile_scene(source: &str, options: &Options) -> Result<Compiled, (Vec<Diagnostic>, i32)> {
-    if let Some(frame) = options.frame {
-        if !frame.is_finite() {
-            return Err((
-                vec![Diagnostic::error(
+pub fn pack(script: &Path, out: &Path) -> Result<PackageReport, UmbraError> {
+    umbra_io::pack_scene(&script.to_string_lossy(), &out.to_string_lossy()).map_err(|e| {
+        UmbraError::Io {
+            diagnostics: vec![Diagnostic::error("IO003", e.to_string(), Span::default())],
+            scene: None,
+        }
+    })
+}
+
+pub fn load_and_compile(
+    source: &str,
+    opts: &SceneOptions,
+    render_opts: Option<&RenderOptions>,
+) -> Result<CheckReport, UmbraError> {
+    if let Some(f) = opts.frame {
+        if !f.is_finite() {
+            return Err(UmbraError::Usage {
+                diagnostics: vec![Diagnostic::error(
                     "SCN005",
                     "frame value must be finite",
                     Span::default(),
                 )],
-                5,
-            ));
+                scene: None,
+            });
         }
     }
-    let doc = parse(source).map_err(|diags| (diags, 2))?;
-    let base_dir = options
-        .base_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("."));
+    if let Some(ev) = render_opts.and_then(|r| r.exposure) {
+        if !ev.is_finite() {
+            return Err(UmbraError::Usage {
+                diagnostics: vec![Diagnostic::error(
+                    "SCN005",
+                    "exposure value must be finite",
+                    Span::default(),
+                )],
+                scene: None,
+            });
+        }
+    }
+    let doc = parse_source(source)?;
+    let base_dir = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
     let loader = SandboxedAssetLoader { base_dir };
-    let (mut graph, mut diagnostics) = build_from_document_with_loader(&doc, Some(&loader));
-    apply_options(options, &mut graph);
-    diagnostics.extend(validate(&graph));
-    let has_errors = diagnostics.iter().any(|d| d.severity == Severity::Error);
-    if has_errors && !options.force {
-        return Err((diagnostics, 1));
+    let (mut graph, mut diags) = umbra_scene::build_from_document_with_loader(&doc, Some(&loader));
+    if let Some(ro) = render_opts {
+        apply_render_options(ro, &mut graph);
     }
-    if options.frame.is_some() || !graph.animations.is_empty() {
-        evaluate_at_frame(&mut graph, options.frame.unwrap_or(0.0));
+    diags.extend(validate(&graph));
+
+    if !opts.force && diags.iter().any(|d| d.severity == Severity::Error) {
+        return Err(UmbraError::Validation {
+            diagnostics: diags,
+            scene: None,
+            render: None,
+        });
     }
-    let camera = graph
-        .active_camera
-        .and_then(|i| graph.nodes.get(i))
-        .map(|n| n.name.clone())
-        .unwrap_or_else(|| "default".into());
-    let compiled = match compile(&graph) {
-        Ok(c) => c,
-        Err(errs) => {
-            diagnostics.extend(errs);
-            return Err((diagnostics, 1));
+
+    if opts.frame.is_some() || !graph.animations.is_empty() {
+        evaluate_at_frame(&mut graph, opts.frame.unwrap_or(0.0));
+    }
+
+    let cam_name = active_camera_name(&graph);
+    let compiled = compile(&graph).map_err(|errs| {
+        diags.extend(errs);
+        UmbraError::Validation {
+            diagnostics: diags.clone(),
+            scene: None,
+            render: None,
         }
-    };
-    Ok((compiled, diagnostics, camera))
+    })?;
+    let aspect = compiled.render.width as f32 / compiled.render.height.max(1) as f32;
+    let audit = audit_scene(&compiled, aspect);
+    Ok(CheckReport {
+        compiled,
+        camera_name: cam_name,
+        diagnostics: diags,
+        audit,
+    })
 }
 
-fn apply_options(options: &Options, graph: &mut SceneGraph) {
-    if options.preview {
-        graph.render.width = 480;
-        graph.render.height = 270;
-        graph.render.samples = 16;
-    }
-    if let Some(v) = options.width {
-        graph.render.width = v;
-    }
-    if let Some(v) = options.height {
-        graph.render.height = v;
-    }
-    if let Some(v) = options.samples {
-        graph.render.samples = v;
-    }
-    if let Some(v) = options.seed {
-        graph.render.seed = v;
-    }
-    if let Some(backend) = options.backend {
-        graph.render.backend = backend.name().to_string();
-    }
-    if let Some(tonemap) = options.tonemap {
-        graph.render.tonemap = tonemap;
-    }
-    if options.denoise {
-        graph.render.denoise = true;
-    }
-    if options.restir {
-        graph.render.restir = true;
-    }
-}
-
-fn scene_info(scene: &CompiledScene, camera: String) -> SceneInfo {
-    SceneInfo {
-        nodes: scene.stats.nodes,
-        triangles: scene.stats.triangles,
-        materials: scene.stats.materials,
-        lights: scene.stats.lights,
-        blas_count: scene.stats.blas_count,
-        tlas_instances: scene.stats.tlas_instances,
-        camera,
-        bounds: scene.stats.bounds,
+pub fn resolve_backend(backend: Backend) -> Result<&'static dyn RenderBackend, String> {
+    match backend {
+        Backend::Cpu => Ok(&CpuPathTracer),
+        Backend::Raster => Ok(&SoftRasterBackend),
+        Backend::Gpu => {
+            #[cfg(feature = "gpu")]
+            {
+                Ok(&GpuPathTracer)
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                Err("GPU backend requested, but `umbra` was built without the `gpu` feature".into())
+            }
+        }
+        Backend::GpuRaster => {
+            #[cfg(feature = "gpu")]
+            {
+                Ok(&GpuRasterPreview)
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                Err(
+                    "gpu-raster backend requested, but `umbra` was built without the `gpu` feature"
+                        .into(),
+                )
+            }
+        }
     }
 }
 
-fn select_backend(name: &str) -> &'static dyn RenderBackend {
-    match name {
-        "gpu" => &GpuPathTracer,
-        "raster" => &SoftRasterBackend,
-        "gpu-raster" => &GpuRasterPreview,
-        _ => &CpuPathTracer,
-    }
-}
-
-/// Asset loader that resolves relative paths inside `base_dir` and refuses
-/// anything that escapes it (same sandbox as the CLI).
-struct SandboxedAssetLoader {
-    base_dir: PathBuf,
+pub struct SandboxedAssetLoader {
+    pub base_dir: PathBuf,
 }
 
 impl SandboxedAssetLoader {
@@ -656,7 +744,8 @@ impl SandboxedAssetLoader {
         let canon_base = std::fs::canonicalize(&self.base_dir).map_err(|e| {
             Diagnostic::error("IO001", format!("cannot access scene directory: {e}"), span)
         })?;
-        let canon_target = std::fs::canonicalize(canon_base.join(rel)).map_err(|e| {
+        let joined = canon_base.join(rel);
+        let canon_target = std::fs::canonicalize(&joined).map_err(|e| {
             Diagnostic::error("IO001", format!("cannot load asset '{path}': {e}"), span)
         })?;
         if !canon_target.starts_with(&canon_base) {
@@ -670,8 +759,16 @@ impl SandboxedAssetLoader {
     }
 }
 
-impl AssetLoader for SandboxedAssetLoader {
-    fn load(&self, path: &str, span: Span) -> Result<Vec<ImportedPart>, Diagnostic> {
+impl umbra_scene::AssetLoader for SandboxedAssetLoader {
+    fn load(&self, path: &str, span: Span) -> Result<Vec<umbra_scene::ImportedPart>, Diagnostic> {
+        Ok(self.load_bundle(path, span)?.parts)
+    }
+
+    fn load_bundle(
+        &self,
+        path: &str,
+        span: Span,
+    ) -> Result<umbra_scene::ImportedBundle, Diagnostic> {
         let canon_target = self.resolve_sandboxed(path, span)?;
         let ext = canon_target
             .extension()
@@ -713,9 +810,9 @@ impl AssetLoader for SandboxedAssetLoader {
             let uvs = if m.uvs.len() == m.positions.len() {
                 m.uvs
             } else {
-                vec![Vec2::new(0.0, 0.0); m.positions.len()]
+                vec![umbra_math::Vec2::new(0.0, 0.0); m.positions.len()]
             };
-            parts.push(ImportedPart {
+            parts.push(umbra_scene::ImportedPart {
                 name: m.name,
                 mesh: Mesh {
                     positions: m.positions,
@@ -736,7 +833,55 @@ impl AssetLoader for SandboxedAssetLoader {
                 },
             });
         }
-        Ok(parts)
+        let lights = asset
+            .lights
+            .into_iter()
+            .map(|il| {
+                let (kind, radiance) = match il.kind {
+                    umbra_io::ImportedLightKind::Directional { direction, angle } => (
+                        LightKind::Directional {
+                            direction: direction.normalize_or(-umbra_math::Vec3::Y),
+                            angle,
+                        },
+                        il.color * il.power,
+                    ),
+                    umbra_io::ImportedLightKind::Point { radius } => {
+                        let source_area = 4.0 * std::f32::consts::PI * radius * radius;
+                        (
+                            LightKind::Point { radius },
+                            il.color * il.power / (source_area * std::f32::consts::PI).max(1e-5),
+                        )
+                    }
+                    umbra_io::ImportedLightKind::Area {
+                        width,
+                        height,
+                        direction,
+                    } => {
+                        let n = direction.normalize_or(-umbra_math::Vec3::Z);
+                        let onb = umbra_math::Onb::from_normal(-n);
+                        let u = onb.tangent * width;
+                        let v = onb.bitangent * height;
+                        let area = (width * height).max(1e-6);
+                        (
+                            LightKind::Area {
+                                shape: umbra_scene::AreaShape::Rect { u, v, area },
+                                normal: n,
+                            },
+                            il.color * il.power / (area * std::f32::consts::PI),
+                        )
+                    }
+                };
+                Light {
+                    name: il.name,
+                    position: il.position,
+                    kind,
+                    color: il.color,
+                    power: il.power,
+                    radiance,
+                }
+            })
+            .collect();
+        Ok(umbra_scene::ImportedBundle { parts, lights })
     }
 
     fn load_texture(&self, path: &str, srgb: bool, span: Span) -> Result<Texture, Diagnostic> {
@@ -754,5 +899,261 @@ impl AssetLoader for SandboxedAssetLoader {
             height,
             pixels,
         })
+    }
+}
+
+pub fn script_base_dir(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+pub fn read_script_file(path: &Path) -> Result<String, UmbraError> {
+    std::fs::read_to_string(path).map_err(|e| UmbraError::Io {
+        diagnostics: vec![Diagnostic::error(
+            "IO001",
+            format!("cannot read '{}': {e}", path.display()),
+            Span::default(),
+        )],
+        scene: None,
+    })
+}
+
+fn parse_source(source: &str) -> Result<umbra_dsl::Document, UmbraError> {
+    umbra_dsl::parse(source).map_err(|diagnostics| UmbraError::Parse { diagnostics })
+}
+
+fn apply_render_options(opts: &RenderOptions, graph: &mut SceneGraph) {
+    if opts.preview {
+        graph.render.width = 480;
+        graph.render.height = 270;
+        graph.render.samples = 16;
+    }
+    if let Some(v) = opts.width {
+        graph.render.width = v;
+    }
+    if let Some(v) = opts.height {
+        graph.render.height = v;
+    }
+    if let Some(v) = opts.samples {
+        graph.render.samples = v;
+    }
+    if let Some(v) = opts.seed {
+        graph.render.seed = v;
+    }
+    if let Some(b) = opts.backend {
+        graph.render.backend = b.as_str().to_string();
+    }
+    if let Some(t) = opts.tonemap {
+        graph.render.tonemap = t;
+    }
+    if opts.denoise {
+        graph.render.denoise = true;
+    }
+    if opts.restir {
+        graph.render.restir = true;
+    }
+    if let Some(ev) = opts.exposure {
+        graph.render.exposure = ev.clamp(-20.0, 20.0);
+    }
+}
+
+fn active_camera_name(graph: &SceneGraph) -> String {
+    graph
+        .active_camera
+        .and_then(|i| graph.nodes.get(i))
+        .map(|n| n.name.clone())
+        .unwrap_or_else(|| "default".into())
+}
+
+fn strict_spatial_diagnostics(audit: &SpatialAudit) -> Vec<Diagnostic> {
+    let mut errs = Vec::new();
+    if audit.camera_inside_solid {
+        errs.push(Diagnostic::error(
+            "SCN007",
+            "strict check failed: camera sits inside solid geometry",
+            Span::default(),
+        ));
+    }
+    let has_hero = audit.parts.iter().any(|p| !p.is_ground && !p.is_emissive);
+    if has_hero && audit.visible_hero_parts == 0 {
+        errs.push(Diagnostic::error(
+            "SCN007",
+            "strict check failed: no non-ground geometry visible from active camera",
+            Span::default(),
+        ));
+    }
+    for iss in &audit.issues {
+        if iss.kind == "penetration" {
+            errs.push(
+                Diagnostic::error("SCN007", iss.message.clone(), Span::default())
+                    .with_hint(iss.hint.clone()),
+            );
+        }
+    }
+    errs
+}
+
+fn frame_output_path(base: &Path, frame: u32) -> PathBuf {
+    let s = base.to_string_lossy();
+    if s.contains("{frame}") {
+        PathBuf::from(s.replace("{frame}", &format!("{frame:04}")))
+    } else {
+        let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
+        let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("png");
+        let mut p = base.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        p.push(format!("{stem}_{frame:04}.{ext}"));
+        p
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_png_checked(
+    output: &Path,
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    compiled: &CompiledScene,
+    cam_name: &str,
+    audit: &SpatialAudit,
+    diags: &[Diagnostic],
+) -> Result<String, UmbraError> {
+    let make_report = || {
+        Some(Box::new(CheckReport {
+            compiled: compiled.clone(),
+            camera_name: cam_name.to_string(),
+            diagnostics: diags.to_vec(),
+            audit: audit.clone(),
+        }))
+    };
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                let mut d = diags.to_vec();
+                d.push(Diagnostic::error(
+                    "IO002",
+                    format!("cannot create output directory: {e}"),
+                    Span::default(),
+                ));
+                return Err(UmbraError::Io {
+                    diagnostics: d,
+                    scene: make_report(),
+                });
+            }
+        }
+    }
+    write_png_rgb(&output.to_string_lossy(), width, height, rgb).map_err(|e| {
+        let mut d = diags.to_vec();
+        d.push(Diagnostic::error("IO003", e.to_string(), Span::default()));
+        UmbraError::Io {
+            diagnostics: d,
+            scene: make_report(),
+        }
+    })?;
+    let sha = std::fs::read(output)
+        .map(|b| sha256_hex(&b))
+        .unwrap_or_default();
+    Ok(sha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_SCENE: &str = r#"
+        scene "facade_test" {
+            render { width 64; height 48; samples 4; }
+            camera main { pos [0, 1.5, 4.0]; target [0, 0.5, 0]; fov 45; }
+            material floor_mat { base [0.6, 0.6, 0.6]; roughness 0.8; }
+            material cube_mat { base [0.2, 0.6, 0.85]; roughness 0.3; }
+            part floor {
+                mesh plane 8 8;
+                material floor_mat;
+            }
+            part hero {
+                mesh box 1 1 1;
+                material cube_mat;
+                ground true;
+            }
+            light sun { type directional; direction [-0.4, -1.0, -0.5]; power 3.0; }
+            animate hero { pos 0 [0, 0.5, 0]; pos 2 [0.5, 0.5, 0]; }
+        }
+    "#;
+
+    #[test]
+    fn facade_spec_check_render_export_and_frames_work() {
+        assert!(spec().contains("Umbra DSL Spec"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "umbra_facade_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let chk = check(TEST_SCENE, &SceneOptions::default()).unwrap();
+        assert_eq!(chk.audit.visible_hero_parts, 1);
+
+        let ropts = RenderOptions {
+            width: Some(64),
+            height: Some(48),
+            samples: Some(4),
+            ..Default::default()
+        };
+        let out = render(TEST_SCENE, &SceneOptions::default(), &ropts).unwrap();
+        assert_eq!(out.framebuffer.width, 64);
+        assert_eq!(out.framebuffer.height, 48);
+        assert_eq!(out.quality.non_finite_pixels, 0);
+
+        let glb = dir.join("out.glb");
+        let ex = export(
+            TEST_SCENE,
+            &SceneOptions::default(),
+            ExportFormat::Glb,
+            &glb,
+        )
+        .unwrap();
+        assert!(ex.bytes > 100);
+        assert!(glb.exists());
+
+        let seq_base = dir.join("seq.png");
+        let fopts = RenderOptions {
+            width: Some(48),
+            height: Some(36),
+            samples: Some(2),
+            post_passes: vec!["vignette".to_string()],
+            ..Default::default()
+        };
+        let seq = render_frames(
+            TEST_SCENE,
+            &SceneOptions::default(),
+            &fopts,
+            0..=1,
+            &seq_base,
+        )
+        .unwrap();
+        assert_eq!(seq.frames.len(), 2);
+        assert!(seq.frames[0].output.exists());
+        assert!(seq.frames[1].output.exists());
+
+        let broken = r#"
+            camera main { pos [0, 1.5, 4.0]; target [0, 0.5, 0]; }
+            material m { base [0.8, 0.2, 0.2]; }
+            part offscreen { mesh box 1 1 1; material m; pos [50, 0, 0]; }
+            light sun { type directional; direction [0, -1, 0]; power 2.0; }
+        "#;
+        let strict_opts = SceneOptions {
+            strict: true,
+            ..Default::default()
+        };
+        let err = check(broken, &strict_opts).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.message().contains("SCN007"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

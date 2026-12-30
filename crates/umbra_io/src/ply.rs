@@ -180,6 +180,7 @@ pub fn import_ply(path: &str) -> Result<ImportedAsset, IoError> {
 
     let uvs = vec![Vec2::new(0.0, 0.0); positions.len()];
     Ok(ImportedAsset {
+        lights: Vec::new(),
         meshes: vec![ImportedMesh {
             name: "ply_mesh".into(),
             positions,

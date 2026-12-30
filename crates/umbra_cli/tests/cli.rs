@@ -271,9 +271,9 @@ fn export_and_import_obj_and_stl_plus_textures_via_cli() {
     let pixels_albedo = vec![240u8, 60, 40, 40, 220, 60, 240, 60, 40, 40, 220, 60];
     let pixels_rough = vec![80u8, 80, 80, 180, 180, 180, 80, 80, 80, 180, 180, 180];
     let pixels_normal = vec![128u8, 128, 255, 160, 128, 230, 96, 128, 230, 128, 128, 255];
-    umbra_io::write_png_rgb(albedo.to_str().unwrap(), 2, 2, &pixels_albedo).unwrap();
-    umbra_io::write_png_rgb(rough.to_str().unwrap(), 2, 2, &pixels_rough).unwrap();
-    umbra_io::write_png_rgb(normal.to_str().unwrap(), 2, 2, &pixels_normal).unwrap();
+    umbra::write_png_rgb(albedo.to_str().unwrap(), 2, 2, &pixels_albedo).unwrap();
+    umbra::write_png_rgb(rough.to_str().unwrap(), 2, 2, &pixels_rough).unwrap();
+    umbra::write_png_rgb(normal.to_str().unwrap(), 2, 2, &pixels_normal).unwrap();
 
     // 3. Scene importing OBJ, STL, and PNG texture slots
     let scene_path = dir.join("phase12.umbra");
@@ -648,8 +648,8 @@ fn phase3_raster_rig_plugin_pack_and_batch_work() {
     assert_eq!(cp, 0, "{rp}");
     assert!(pkg_path.exists());
     let unpacked = dir.join("unpacked");
-    let ru = umbra_io::verify_and_unpack(pkg_path.to_str().unwrap(), unpacked.to_str().unwrap())
-        .unwrap();
+    let ru =
+        umbra::verify_and_unpack(pkg_path.to_str().unwrap(), unpacked.to_str().unwrap()).unwrap();
     assert_eq!(ru.bundle_sha256, rp["package"]["bundle_sha256"]);
 
     let batch_dir = dir.join("batch_out");
@@ -1000,8 +1000,400 @@ fn v1_workflows_external_gltf_cpu_only_and_anim_repeatability() {
 }
 
 #[test]
+fn usda_and_glb_reverse_roundtrip_preserves_lights_and_materials() {
+    let dir = std::env::temp_dir().join("umbra_reverse_roundtrip_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mech_glb = dir.join("mech.glb");
+    let mech_usda = dir.join("mech.usda");
+    assert_eq!(
+        run_cli(&[
+            "export",
+            MECHANICAL,
+            "--format",
+            "glb",
+            "-o",
+            mech_glb.to_str().unwrap(),
+            "--json"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        run_cli(&[
+            "export",
+            MECHANICAL,
+            "--format",
+            "usda",
+            "-o",
+            mech_usda.to_str().unwrap(),
+            "--json"
+        ])
+        .0,
+        0
+    );
+
+    let re_glb = dir.join("re_glb.umbra");
+    std::fs::write(
+        &re_glb,
+        r#"
+        import "mech.glb" as mech;
+        camera main { pos [2.2, 1.8, 3.0]; target [0.0, 0.35, 0.0]; fov 38; }
+        instance "mech" {}
+        "#,
+    )
+    .unwrap();
+    let (cg, rg) = run_cli(&["check", re_glb.to_str().unwrap(), "--json"]);
+    assert_eq!(cg, 0, "GLB reverse import check failed: {rg}");
+    assert_eq!(
+        rg["scene"]["lights"], 2,
+        "GLB roundtrip should preserve 2 lights"
+    );
+
+    let re_usda = dir.join("re_usda.umbra");
+    std::fs::write(
+        &re_usda,
+        r#"
+        import "mech.usda" as mech;
+        camera main { pos [2.2, 1.8, 3.0]; target [0.0, 0.35, 0.0]; fov 38; }
+        instance "mech" {}
+        "#,
+    )
+    .unwrap();
+    let (cu, ru) = run_cli(&["check", re_usda.to_str().unwrap(), "--json"]);
+    assert_eq!(cu, 0, "USDA reverse import check failed: {ru}");
+    assert_eq!(
+        ru["scene"]["lights"], 2,
+        "USDA roundtrip should preserve 2 lights"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spec_and_spatial_plus_strict_render_oracle_work() {
+    let (spec_code, spec_v) = run_cli(&["spec", "--json"]);
+    assert_eq!(spec_code, 0);
+    assert_eq!(spec_v["schema"], "umbra/spec/v1");
+    assert!(spec_v["tokens_est"].as_u64().unwrap() < 900);
+    assert!(spec_v["spec"].as_str().unwrap().contains("camera <name>"));
+
+    // Valid scene passes strict render and returns spatial + quality telemetry.
+    let dir = std::env::temp_dir().join("umbra_p1_oracle_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let valid_png = dir.join("valid_strict.png");
+    let (code, v) = run_cli(&[
+        "render",
+        EXAMPLE,
+        "--preview",
+        "--strict",
+        "-o",
+        valid_png.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "valid cornell strict render failed: {v}");
+    assert!(v["scene"]["audit"]["visible_hero_parts"].as_u64().unwrap() >= 2);
+    assert_eq!(v["render"]["quality"]["strict_passed"], true);
+    assert_eq!(v["render"]["quality"]["non_finite_pixels"], 0);
+    assert!(v["render"]["quality"]["luma_p50"].as_f64().unwrap() > 0.05);
+
+    // Intersecting + near-miss + floating parts show up in check audit JSON.
+    let spatial_scene = dir.join("spatial.umbra");
+    std::fs::write(
+        &spatial_scene,
+        r#"
+        camera main { pos [0, 1.5, 5]; target [0, 0.5, 0]; }
+        material m { base [0.7, 0.7, 0.7]; }
+        part "floor"   { mesh plane 8; material m; }
+        part "a"       { mesh box 1 1 1; material m; pos [0, 0.5, 0]; }
+        part "b"       { mesh box 1 1 1; material m; pos [0.5, 0.5, 0]; }
+        part "near"    { mesh box 1 1 1; material m; pos [1.505, 0.5, 0]; }
+        part "floater" { mesh box 0.4 0.4 0.4; material m; pos [-2, 1.5, 0]; }
+        light sun { type directional; direction [0, -1, 0]; power 2; }
+        "#,
+    )
+    .unwrap();
+    let (c_chk, r_chk) = run_cli(&["check", spatial_scene.to_str().unwrap(), "--json"]);
+    assert_eq!(c_chk, 0);
+    let issues = r_chk["scene"]["audit"]["issues"].as_array().unwrap();
+    assert!(
+        issues.iter().any(|i| i["kind"] == "penetration"),
+        "expected penetration issue: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(|i| i["kind"] == "near_miss"),
+        "expected near_miss issue: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(|i| i["kind"] == "floating"),
+        "expected floating issue: {issues:?}"
+    );
+    // Strict check rejects penetration.
+    let (c_strict, _) = run_cli(&[
+        "check",
+        spatial_scene.to_str().unwrap(),
+        "--strict",
+        "--json",
+    ]);
+    assert_eq!(c_strict, 1);
+
+    // Pitch-black scene fails render --strict with RND005.
+    let dark_scene = dir.join("dark.umbra");
+    std::fs::write(
+        &dark_scene,
+        r#"
+        camera main { pos [0, 1.5, 4]; target [0, 0.5, 0]; }
+        material m { base [0.8, 0.8, 0.8]; }
+        part "box" { mesh box 1 1 1; material m; pos [0, 0.5, 0]; }
+        light l { type point; pos [0, 2, 0]; power 0; }
+        environment { color [0, 0, 0]; strength 0; }
+        "#,
+    )
+    .unwrap();
+    let dark_png = dir.join("dark.png");
+    let (c_dark, r_dark) = run_cli(&[
+        "render",
+        dark_scene.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "48",
+        "--samples",
+        "4",
+        "--strict",
+        "-o",
+        dark_png.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c_dark, 1, "expected strict black failure: {r_dark}");
+    assert_eq!(r_dark["render"]["quality"]["strict_passed"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn priority2_vars_alignment_and_exposure_work() {
+    let dir = std::env::temp_dir().join("umbra_p2_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let scene = dir.join("stacked.umbra");
+    std::fs::write(
+        &scene,
+        r#"
+        let base_w = 2.0;
+        let base_h = 0.4;
+        camera main { pos [0, 1.8, 4.5]; target [0, 0.8, 0]; fov 42; }
+        material m { base [0.75, 0.75, 0.75]; roughness 0.8; }
+        part "floor" { mesh plane 10; material m; }
+        part "plinth" { mesh box base_w base_h base_w; ground true; material m; }
+        part "pillar" { mesh cylinder 0.35 base_h*3.0; on "plinth.top"; material m; }
+        light sun { type directional; direction [-0.3, -1.0, -0.4]; power 3.0; }
+        "#,
+    )
+    .unwrap();
+
+    let (chk_code, chk_v) = run_cli(&["check", scene.to_str().unwrap(), "--strict", "--json"]);
+    assert_eq!(chk_code, 0, "stacked scene failed strict check: {chk_v}");
+
+    let low_ev = dir.join("low_ev.png");
+    let high_ev = dir.join("high_ev.png");
+    let raster_ev = dir.join("raster_ev.png");
+    let (c_lo, r_lo) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--width",
+        "80",
+        "--height",
+        "60",
+        "--samples",
+        "8",
+        "--exposure",
+        "-2.0",
+        "-o",
+        low_ev.to_str().unwrap(),
+        "--json",
+    ]);
+    let (c_hi, r_hi) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--width",
+        "80",
+        "--height",
+        "60",
+        "--samples",
+        "8",
+        "--exposure",
+        "2.0",
+        "-o",
+        high_ev.to_str().unwrap(),
+        "--json",
+    ]);
+    let (c_ra, r_ra) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--width",
+        "80",
+        "--height",
+        "60",
+        "--backend",
+        "raster",
+        "--exposure",
+        "2.0",
+        "-o",
+        raster_ev.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c_lo, 0);
+    assert_eq!(c_hi, 0);
+    assert_eq!(c_ra, 0);
+    assert!(
+        r_hi["render"]["quality"]["mean_luminance"]
+            .as_f64()
+            .unwrap()
+            > r_lo["render"]["quality"]["mean_luminance"]
+                .as_f64()
+                .unwrap()
+                + 0.25,
+        "exposure +2 vs -2 should clearly brighten output: lo={r_lo} hi={r_hi}"
+    );
+    assert!((r_ra["render"]["exposure"].as_f64().unwrap() - 2.0).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn schema_flag() {
     let (code, v) = run_cli(&["--schema", "--json"]);
     assert_eq!(code, 0);
     assert_eq!(v["schema"], "umbra/report/v1");
+}
+
+#[test]
+fn mcp_stdio_and_warm_worker_modes_work() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = std::env::temp_dir().join(format!("umbra_mcp_worker_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let script = r#"
+        camera main { pos [0, 1.4, 3.8]; target [0, 0.5, 0]; fov 45; }
+        material m { base [0.85, 0.35, 0.2]; roughness 0.4; }
+        material g { base [0.5, 0.5, 0.5]; roughness 0.8; }
+        part floor { mesh plane 8 8; material g; }
+        part box_a { mesh box 1 1 1; material m; ground true; }
+        light sun { type directional; direction [-0.5, -1.0, -0.4]; power 3.5; }
+    "#;
+
+    // 1. Real stdio MCP JSON-RPC 2.0 session
+    let mcp_png = dir.join("mcp.png");
+    let mcp_glb = dir.join("mcp.glb");
+    let mut mcp_child = std::process::Command::new(env!("CARGO_BIN_EXE_umbra"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = mcp_child.stdin.as_mut().unwrap();
+        let reqs = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"umbra_spec","arguments":{}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"umbra_check","arguments":{"script":script,"strict":true}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"umbra_render","arguments":{"script":script,"out_path":mcp_png,"width":64,"height":48,"samples":4,"backend":"cpu"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"umbra_export","arguments":{"script":script,"format":"glb","out_path":mcp_glb}}}),
+        ];
+        for r in reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let mcp_out = mcp_child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let mcp_lines: Vec<serde_json::Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(mcp_lines.len(), 6);
+    assert_eq!(mcp_lines[0]["result"]["serverInfo"]["name"], "umbra");
+    let tools = mcp_lines[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    for (idx, line) in mcp_lines.iter().enumerate().skip(2).take(4) {
+        assert_eq!(
+            line["result"]["isError"],
+            serde_json::json!(false),
+            "MCP call {idx} returned error: {line}"
+        );
+    }
+    assert!(mcp_png.exists());
+    assert!(mcp_glb.exists());
+
+    // 2. Persistent stdio warm worker session (sequential requests + malformed recovery + quit)
+    let w_png1 = dir.join("w1.png");
+    let w_png2 = dir.join("w2.png");
+    let w_glb = dir.join("w.glb");
+    let backend_choice = if umbra::GpuPathTracer::is_available() {
+        "gpu"
+    } else {
+        "cpu"
+    };
+    let mut worker_child = std::process::Command::new(env!("CARGO_BIN_EXE_umbra"))
+        .arg("worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = worker_child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"cmd":"spec"})).unwrap();
+        writeln!(stdin, "{{bad json").unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"cmd":"check","script":script,"strict":true})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"cmd":"render","script":script,"width":64,"height":48,"samples":16,"backend":backend_choice,"out":w_png1})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"cmd":"render","script":script,"width":64,"height":48,"samples":16,"backend":backend_choice,"exposure":1.0,"out":w_png2})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"cmd":"export","script":script,"format":"glb","out":w_glb})
+        )
+        .unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"cmd":"quit"})).unwrap();
+    }
+    let w_out = worker_child.wait_with_output().unwrap();
+    assert!(w_out.status.success());
+    let w_lines: Vec<serde_json::Value> = String::from_utf8_lossy(&w_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(w_lines.len(), 7);
+    assert_eq!(w_lines[0]["schema"], "umbra/spec/v1");
+    assert_eq!(w_lines[1]["exit_code"], 5);
+    assert_eq!(w_lines[2]["status"], "ok");
+    assert_eq!(w_lines[3]["render"]["backend"], backend_choice);
+    assert_eq!(w_lines[4]["render"]["backend"], backend_choice);
+    assert_eq!(w_lines[5]["export"]["format"], "glb");
+    assert_eq!(w_lines[6]["cmd"], "quit");
+    assert!(w_png1.exists() && w_png2.exists() && w_glb.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

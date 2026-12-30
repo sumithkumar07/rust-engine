@@ -283,6 +283,11 @@ fn aabb_overlap(a: Aabb, b: Aabb) -> bool {
         && a.max.z >= b.min.z
 }
 
+/// Exact edge-vs-triangle intersection predicate used for self-intersection and collision checks.
+pub fn triangles_intersect(a: &Triangle, b: &Triangle) -> bool {
+    tri_tri_intersect(a.v0, a.v0 + a.e1, a.v0 + a.e2, b)
+}
+
 fn tri_tri_intersect(p0: Vec3, p1: Vec3, p2: Vec3, other: &Triangle) -> bool {
     let edges = [(p0, p1), (p1, p2), (p2, p0)];
     for (a, b) in edges {

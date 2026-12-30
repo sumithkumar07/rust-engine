@@ -1,6 +1,6 @@
 # Umbra — Full Development Plan
 
-Design first, code second. This is the complete roadmap; Phase 0 is the first build target. Each phase has explicit acceptance criteria — do not advance until the current phase's criteria pass.
+Design first, code second. This is the complete roadmap; Phase 0 is the first build target. Each phase has explicit acceptance criteria — do not advance until the current phase's criteria pass ([RULES.md](../RULES.md)).
 
 ## Guiding constraints
 - Primary user: AI agent in a generate → check → render → inspect loop. Human usability is a shared consequence, not a separate product.
@@ -88,14 +88,16 @@ Acceptance criteria:
 - Does **not** aim to match all of Blender/UE5 or run external binaries (`Sculta`, Blender, OpenUSD C++, etc.) in v1.
 
 ## Current status & honest scope (2026-12-30)
-- **Built & passing CI gates (11 crates, 84 workspace tests pass (82 unit/integration + 2 doc); focused `fmt`/`clippy` clean, `LICENSE` Apache-2.0 at repo root):**
-  - Core (`umbra_math`, `umbra_dsl`, `umbra_geom`, `umbra_scene`, `umbra_render`, `umbra_gpu`, `umbra_io`, `umbra_plugin`, `umbra_py`, `umbra_cli`).
-  - Rendering: deterministic `CpuPathTracer` (NEE + MIS, RIS/ReSTIR, GGX, clearcoat, dielectric transmission + dispersion, HDRI CDF sampling, physical sky, volumetric fog, pure-Rust edge-preserving **À-Trous denoiser** replacing native `oidn` in v1, AgX/ACES/None), `SoftRasterBackend`, and cached-device headless `GpuPathTracer` + `GpuRasterPreview`.
-  - Modeling & rigging: `extrude`, `lathe`/`revolve`, manifold `bevel`, `array`, `mirror`, BSP + T-junction manifold CSG, `weld`/`repair` + `GEO001`–`GEO011`, `MaterialGraph`, keyframe tracks (`--frame`, `--frames`), and 4-bone auto-skinning + morph targets.
-  - Standard interchange formats: **glTF 2.0 (`.glb`/`.gltf`), OBJ + MTL, STL (ASCII/binary), `.3mf`, `.usda` (USD ASCII), ASCII `.ply`, FBX 7.4 ASCII**, and PNG/EXR/HDR/JPEG textures.
+- **Built & passing CI gates (11 crates, 91 workspace tests pass; `fmt`/`clippy` clean, `LICENSE` Apache-2.0 and `.gitignore` at repo root, stripped `thin`-LTO `umbra.exe` = `8.35 MB`):**
+  - Core facade & crates: `umbra` (`gpu` feature-gated unified Rust facade), `umbra_math`, `umbra_dsl` (`let` variables, arithmetic, live `dsl_spec_text()`), `umbra_geom` (BVH `intersect_any`, T-junction BSP CSG, modeling/repair), `umbra_scene` (spatial/visibility `audit`, `on`/`ground` alignment, `exposure`, rigging), `umbra_render`, `umbra_gpu`, `umbra_io`, `umbra_plugin`, `umbra_py`, `umbra_cli`.
+  - Rendering: deterministic `CpuPathTracer` (NEE + MIS, RIS/ReSTIR, GGX, clearcoat, dielectric transmission + dispersion, HDRI CDF sampling, physical sky, volumetric fog, EV exposure, pure-Rust edge-preserving **À-Trous denoiser** replacing native `oidn` in v1, AgX/ACES/None), scanline-binned `SoftRasterBackend`, and cached-device headless `GpuPathTracer` (with `MaterialGraph`, physical sky, volumetric fog, dispersion, RIS, EV exposure, and `--denoise`) + `GpuRasterPreview`.
+  - Agent interfaces: `umbra spec` (`2182` chars / `311` words live spec), `umbra check --json` spatial/visibility audit, `umbra render --strict --json` luminance/coverage telemetry, stdio `umbra mcp` JSON-RPC 2.0 server (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_export`), and persistent `umbra worker` mode keeping GPU hot (`122–135 ms` warm 480×270×16 vs `1,126 ms` cold).
+  - Standard interchange formats: **glTF 2.0 (`.glb`/`.gltf` incl. `KHR_lights_punctual`), OBJ + MTL, STL (ASCII/binary), `.3mf`, `.usda` (USD ASCII w/ `MaterialBindingAPI`, `faceVarying` normals/UVs, nested `Xform` + lights), ASCII `.ply`, FBX 7.4 ASCII**, and PNG/EXR/HDR/JPEG textures.
   - Umbra-specific container subsets (not OpenUSD Crate / OpenVDB / Alembic Ogawa binary): **`.usdc` (`UMBRUSDC`), `.vdb` (`UMB_UVDB` with trilinear sampling), `.abc` (`umbra/abc/v1` JSON)**, and **`.upkg` (`umbra/package/v1`)**.
-  - Scripting & plugins (v1 scope): `umbra_py` exposes a Python `Scene` builder emitting `.umbra` DSL plus `render_script`; `umbra_plugin` is an in-process Rust trait/registry (`bloom`, `vignette`) — dynamic WASM/native plugin loading is deferred past v1.
-- **Unproven / deferred past v1:** cross-engine matched benchmarks vs `Bary`/`Jolteon`/`Bob`/`Sculta`, external DCC round-trip screenshots in Blender/UE5 CI, sustained 60 fps GPU raster target, Intel `oidn` native bindings, and full OpenUSD Crate / OpenVDB / binary FBX / Ogawa parsers.
-- **Local interoperability test (2026-12-30):** Blender 5.0.1 imported and re-exported Umbra's Cornell GLB and USDA; Umbra re-imported both with 7 meshes and 1,022 triangles (Blender observed 606 vertices and 1,022 faces). The test exposed/fixed face-varying USDA normal handling. Umbra's USDA importer still drops lights (0 imported vs 12 in the source), and exact material-value fidelity plus Blender/UE5 CI remain unproven.
-- **Benchmark evidence (2026-12-30):** one local 480×270, 4-spp CPU comparison was run against `Jolteon`, `Bob`, `Bary`, and Blender. Camera, geometry, and renderer settings were not fully equivalent, so it is indicative only; matched multi-scene, GPU, memory, and image-quality benchmarks remain outstanding.
+  - Scripting & plugins (v1 scope): `umbra_py` delegates to `umbra` and exposes `spec`, `check_script`, `render_script`, and `Scene` builder (`exposure`, `denoise`, `base_dir`); `umbra_plugin` is an in-process Rust trait/registry (`bloom`, `vignette`) — dynamic WASM/native plugin loading is deferred past v1.
+- **Verified parity, quality & benchmarks (2026-12-30, i5-12500H + RTX 3050 Laptop GPU):**
+  - CPU-vs-GPU parity across Cornell, Mechanical, Imported GLB, `MaterialGraph`, Sky/Fog/Dispersion/RIS, and `--denoise` passes (`MAE < 18.0`, `PSNR > 18.0 dB`; denoised Cornell `MAE < 14.0`, `PSNR > 20.0 dB`).
+  - Release speedups & worker latency (Cornell unless noted): `SoftRasterBackend` 720p = `90 ms` (Cornell) / `58 ms` (Mechanical); `CpuPathTracer` 720p @ 64 spp = `8,516 ms` (`17,837 ms` at 128 spp + `--denoise`); warm `umbra worker` GPU 720p @ 64 spp + `--denoise` = `2,262 ms`, 720p @ 128 spp = `3,326 ms` (`3,460 ms` + `--denoise`), `gpu-raster` 720p = `8 ms`.
+  - Matched Cornell Box comparison (`480×270 @ 16 spp` & `1280×720 @ 128 spp`) run against `Bob 1.4`, `Jolteon 0.1`, and `Bary-Pro 2.5.85` on the same machine (`3.43 s` GPU / `18.28 s` CPU at `720p @ 128 spp` for Umbra).
+- **Deferred past v1:** UE5 automated CI, multiple external DCC pipelines, native Intel `oidn` C++ bindings, WASM plugin ABI, `crates/umbra` library facade, and full OpenUSD Crate / OpenVDB / binary FBX / Ogawa parsers.
 - **GUI/editor dropped** (D11): pure headless engine; no windowing or UI crates in any phase.

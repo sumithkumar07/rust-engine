@@ -26,6 +26,23 @@ struct ShadowMap {
     light_rad: Vec3,
 }
 
+struct ProjTri {
+    ti: usize,
+    world_pos: [Vec3; 3],
+    normals: [Vec3; 3],
+    sx: [f32; 3],
+    sy: [f32; 3],
+    sz: [f32; 3],
+    inv_w: [f32; 3],
+    inv_area: f32,
+    dw0_dx: f32,
+    dw1_dx: f32,
+    dw2_dx: f32,
+    dz_dx: f32,
+    min_x: usize,
+    max_x: usize,
+}
+
 impl RenderBackend for SoftRasterBackend {
     fn name(&self) -> &'static str {
         "raster"
@@ -47,109 +64,145 @@ impl RenderBackend for SoftRasterBackend {
         let aspect = w as f32 / h as f32;
         let vp = camera_view_proj(scene, aspect);
 
-        // Tile-free parallel row rasterization via partitioned row-band bins for 100% determinism.
+        // Scanline-binned parallel row rasterization: preserves strict triangle order & determinism.
         let bg = scene.environment.color * scene.environment.strength;
         let mut color_buf = vec![bg; w * h];
         let mut depth_buf = vec![1.0f32; w * h];
 
-        let proj_tris: Vec<(usize, [FragVert; 3], f32, f32)> = world_tris
-            .iter()
-            .enumerate()
-            .filter_map(|(ti, tri)| {
-                let v0 = project_vert(&vp, tri.v0, tri.n0);
-                let v1 = project_vert(&vp, tri.v0 + tri.e1, tri.n1);
-                let v2 = project_vert(&vp, tri.v0 + tri.e2, tri.n2);
-                if v0.clip[3] <= 1e-4 && v1.clip[3] <= 1e-4 && v2.clip[3] <= 1e-4 {
-                    return None;
-                }
-                let s0 = ndc_to_screen(v0.clip, w, h)?;
-                let s1 = ndc_to_screen(v1.clip, w, h)?;
-                let s2 = ndc_to_screen(v2.clip, w, h)?;
-                let min_y = s0.1.min(s1.1).min(s2.1).floor().max(0.0);
-                let max_y = s0.1.max(s1.1).max(s2.1).ceil().min((h - 1) as f32);
-                if max_y < min_y {
-                    return None;
-                }
-                Some((ti, [v0, v1, v2], min_y, max_y))
-            })
-            .collect();
+        let mut proj_tris = Vec::with_capacity(world_tris.len());
+        let mut row_bins: Vec<Vec<usize>> = vec![Vec::new(); h];
+
+        for (ti, tri) in world_tris.iter().enumerate() {
+            let v0 = project_vert(&vp, tri.v0, tri.n0);
+            let v1 = project_vert(&vp, tri.v0 + tri.e1, tri.n1);
+            let v2 = project_vert(&vp, tri.v0 + tri.e2, tri.n2);
+            if v0.clip[3] <= 1e-4 && v1.clip[3] <= 1e-4 && v2.clip[3] <= 1e-4 {
+                continue;
+            }
+            let Some((sx0, sy0, sz0, inv_w0)) = ndc_to_screen(v0.clip, w, h) else {
+                continue;
+            };
+            let Some((sx1, sy1, sz1, inv_w1)) = ndc_to_screen(v1.clip, w, h) else {
+                continue;
+            };
+            let Some((sx2, sy2, sz2, inv_w2)) = ndc_to_screen(v2.clip, w, h) else {
+                continue;
+            };
+            let area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2);
+            if area.abs() < 1e-5 {
+                continue;
+            }
+            let min_y_f = sy0.min(sy1).min(sy2).floor().max(0.0);
+            let max_y_f = sy0.max(sy1).max(sy2).ceil().min((h - 1) as f32);
+            if max_y_f < min_y_f {
+                continue;
+            }
+            let min_x_f = sx0.min(sx1).min(sx2).floor().max(0.0);
+            let max_x_f = sx0.max(sx1).max(sx2).ceil().min((w - 1) as f32);
+            if max_x_f < min_x_f {
+                continue;
+            }
+            let min_x = min_x_f as usize;
+            let max_x = max_x_f as usize;
+            let min_y = min_y_f as usize;
+            let max_y = max_y_f as usize;
+            let inv_area = 1.0 / area;
+            let dw0_dx = (sy2 - sy1) * inv_area;
+            let dw1_dx = (sy0 - sy2) * inv_area;
+            let dw2_dx = (sy1 - sy0) * inv_area;
+            let dz_dx = sz0 * dw0_dx + sz1 * dw1_dx + sz2 * dw2_dx;
+
+            let idx = proj_tris.len();
+            proj_tris.push(ProjTri {
+                ti,
+                world_pos: [v0.world_pos, v1.world_pos, v2.world_pos],
+                normals: [v0.normal, v1.normal, v2.normal],
+                sx: [sx0, sx1, sx2],
+                sy: [sy0, sy1, sy2],
+                sz: [sz0, sz1, sz2],
+                inv_w: [inv_w0, inv_w1, inv_w2],
+                inv_area,
+                dw0_dx,
+                dw1_dx,
+                dw2_dx,
+                dz_dx,
+                min_x,
+                max_x,
+            });
+            for bin in &mut row_bins[min_y..=max_y] {
+                bin.push(idx);
+            }
+        }
 
         color_buf
             .par_chunks_mut(w)
             .zip(depth_buf.par_chunks_mut(w))
+            .zip(row_bins.par_iter())
             .enumerate()
-            .for_each(|(y, (row_c, row_d))| {
-                let yf = y as f32;
-                for &(ti, verts, min_y, max_y) in &proj_tris {
-                    if yf < min_y || yf > max_y {
-                        continue;
-                    }
-                    let tri = &world_tris[ti];
-                    let Some((sx0, sy0, sz0, inv_w0)) = ndc_to_screen(verts[0].clip, w, h) else {
-                        continue;
-                    };
-                    let Some((sx1, sy1, sz1, inv_w1)) = ndc_to_screen(verts[1].clip, w, h) else {
-                        continue;
-                    };
-                    let Some((sx2, sy2, sz2, inv_w2)) = ndc_to_screen(verts[2].clip, w, h) else {
-                        continue;
-                    };
-                    let area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2);
-                    if area.abs() < 1e-5 {
-                        continue;
-                    }
-                    let inv_area = 1.0 / area;
-                    let min_x = (sx0.min(sx1).min(sx2).floor() as isize).max(0) as usize;
-                    let max_x =
-                        (sx0.max(sx1).max(sx2).ceil() as isize).min(w as isize - 1) as usize;
-                    let py = yf + 0.5;
+            .for_each(|(y, ((row_c, row_d), bin))| {
+                let py = y as f32 + 0.5;
+                for &pi in bin {
+                    let pt = &proj_tris[pi];
+                    let tri = &world_tris[pt.ti];
+                    let px0 = pt.min_x as f32 + 0.5;
+                    let mut w0 =
+                        edge_fn(pt.sx[1], pt.sy[1], pt.sx[2], pt.sy[2], px0, py) * pt.inv_area;
+                    let mut w1 =
+                        edge_fn(pt.sx[2], pt.sy[2], pt.sx[0], pt.sy[0], px0, py) * pt.inv_area;
+                    let mut w2 =
+                        edge_fn(pt.sx[0], pt.sy[0], pt.sx[1], pt.sy[1], px0, py) * pt.inv_area;
+                    let mut depth = pt.sz[0] * w0 + pt.sz[1] * w1 + pt.sz[2] * w2;
 
-                    for x in min_x..=max_x {
-                        let px = x as f32 + 0.5;
-                        let w0 = edge_fn(sx1, sy1, sx2, sy2, px, py) * inv_area;
-                        let w1 = edge_fn(sx2, sy2, sx0, sy0, px, py) * inv_area;
-                        let w2 = edge_fn(sx0, sy0, sx1, sy1, px, py) * inv_area;
-                        if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
-                            continue;
+                    for x in pt.min_x..=pt.max_x {
+                        if w0 >= -1e-4
+                            && w1 >= -1e-4
+                            && w2 >= -1e-4
+                            && depth >= 0.0
+                            && depth < row_d[x]
+                        {
+                            let pw = w0 * pt.inv_w[0] + w1 * pt.inv_w[1] + w2 * pt.inv_w[2];
+                            if pw > 1e-8 {
+                                let inv_pw = 1.0 / pw;
+                                let b0 = (w0 * pt.inv_w[0]) * inv_pw;
+                                let b1 = (w1 * pt.inv_w[1]) * inv_pw;
+                                let b2 = (w2 * pt.inv_w[2]) * inv_pw;
+                                let u = b1.clamp(0.0, 1.0);
+                                let v = b2.clamp(0.0, 1.0);
+                                let p = pt.world_pos[0] * b0
+                                    + pt.world_pos[1] * b1
+                                    + pt.world_pos[2] * b2;
+                                let mut sn =
+                                    (pt.normals[0] * b0 + pt.normals[1] * b1 + pt.normals[2] * b2)
+                                        .normalize_or(tri.geometric_normal().normalize_or(Vec3::Y));
+                                let wo = (scene.camera.pos - p).normalize_or(Vec3::Z);
+                                if sn.dot(wo) < 0.0 {
+                                    sn = -sn;
+                                }
+                                let mat = &scene.materials[tri.material_id as usize];
+                                let (bsdf, emission, sn, base_c) =
+                                    sample_surface(scene, tri, mat, p, u, v, sn, wo);
+                                let lit = shade_raster(
+                                    scene, &shadow, p, sn, wo, &bsdf, base_c, emission,
+                                );
+                                row_d[x] = depth;
+                                row_c[x] = lit.min(Vec3::splat(16.0));
+                            }
                         }
-                        let depth = sz0 * w0 + sz1 * w1 + sz2 * w2;
-                        if depth < 0.0 || depth >= row_d[x] {
-                            continue;
-                        }
-                        let pw = w0 * inv_w0 + w1 * inv_w1 + w2 * inv_w2;
-                        if pw <= 1e-8 {
-                            continue;
-                        }
-                        let b0 = (w0 * inv_w0) / pw;
-                        let b1 = (w1 * inv_w1) / pw;
-                        let b2 = (w2 * inv_w2) / pw;
-                        let u = b1.clamp(0.0, 1.0);
-                        let v = b2.clamp(0.0, 1.0);
-                        let p = verts[0].world_pos * b0
-                            + verts[1].world_pos * b1
-                            + verts[2].world_pos * b2;
-                        let mut sn =
-                            (verts[0].normal * b0 + verts[1].normal * b1 + verts[2].normal * b2)
-                                .normalize_or(tri.geometric_normal().normalize_or(Vec3::Y));
-                        let wo = (scene.camera.pos - p).normalize_or(Vec3::Z);
-                        if sn.dot(wo) < 0.0 {
-                            sn = -sn;
-                        }
-                        let mat = &scene.materials[tri.material_id as usize];
-                        let (bsdf, emission, sn, base_c) =
-                            sample_surface(scene, tri, mat, p, u, v, sn, wo);
-                        let lit = shade_raster(scene, &shadow, p, sn, wo, &bsdf, base_c, emission);
-                        row_d[x] = depth;
-                        row_c[x] = lit.min(Vec3::splat(16.0));
+                        w0 += pt.dw0_dx;
+                        w1 += pt.dw1_dx;
+                        w2 += pt.dw2_dx;
+                        depth += pt.dz_dx;
                     }
                 }
             });
 
+        let non_finite_pixels = color_buf.iter().filter(|c| !c.is_finite()).count() as u64;
+        let exp_scale = 2.0f32.powf(settings.exposure.clamp(-20.0, 20.0));
         let mut rgb = vec![0u8; w * h * 3];
         rgb.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
             let src = &color_buf[y * w..(y + 1) * w];
             for (x, &c) in src.iter().enumerate() {
-                let mapped = tonemap(c, settings.tonemap);
+                let mapped = tonemap(c * exp_scale, settings.tonemap);
                 row[x * 3] = to_byte(mapped.x);
                 row[x * 3 + 1] = to_byte(mapped.y);
                 row[x * 3 + 2] = to_byte(mapped.z);
@@ -161,6 +214,7 @@ impl RenderBackend for SoftRasterBackend {
             height: settings.height,
             rgb,
             rays: (w as u64) * (h as u64),
+            non_finite_pixels,
         })
     }
 }
@@ -261,23 +315,30 @@ fn build_shadow_map(scene: &CompiledScene, tris: &[umbra_scene::Triangle]) -> Op
             continue;
         }
         let inv_area = 1.0 / area;
+        let dw0_dx = (sy2 - sy1) * inv_area;
+        let dw1_dx = (sy0 - sy2) * inv_area;
+        let dw2_dx = (sy1 - sy0) * inv_area;
+        let dz_dx = p0[2] * dw0_dx + p1[2] * dw1_dx + p2[2] * dw2_dx;
         let min_x = (sx0.min(sx1).min(sx2).floor() as isize).max(0) as usize;
         let max_x = (sx0.max(sx1).max(sx2).ceil() as isize).min(size as isize - 1) as usize;
         let min_y = (sy0.min(sy1).min(sy2).floor() as isize).max(0) as usize;
         let max_y = (sy0.max(sy1).max(sy2).ceil() as isize).min(size as isize - 1) as usize;
+        let px0 = min_x as f32 + 0.5;
         for y in min_y..=max_y {
             let py = y as f32 + 0.5;
-            for x in min_x..=max_x {
-                let px = x as f32 + 0.5;
-                let w0 = edge_fn(sx1, sy1, sx2, sy2, px, py) * inv_area;
-                let w1 = edge_fn(sx2, sy2, sx0, sy0, px, py) * inv_area;
-                let w2 = edge_fn(sx0, sy0, sx1, sy1, px, py) * inv_area;
-                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                    let z = p0[2] * w0 + p1[2] * w1 + p2[2] * w2;
-                    if z >= 0.0 && z < depths[y * size + x] {
-                        depths[y * size + x] = z;
-                    }
+            let mut w0 = edge_fn(sx1, sy1, sx2, sy2, px0, py) * inv_area;
+            let mut w1 = edge_fn(sx2, sy2, sx0, sy0, px0, py) * inv_area;
+            let mut w2 = edge_fn(sx0, sy0, sx1, sy1, px0, py) * inv_area;
+            let mut z = p0[2] * w0 + p1[2] * w1 + p2[2] * w2;
+            let row = &mut depths[y * size..(y + 1) * size];
+            for d_cell in &mut row[min_x..=max_x] {
+                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 && z >= 0.0 && z < *d_cell {
+                    *d_cell = z;
                 }
+                w0 += dw0_dx;
+                w1 += dw1_dx;
+                w2 += dw2_dx;
+                z += dz_dx;
             }
         }
     }

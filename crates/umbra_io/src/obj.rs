@@ -348,7 +348,11 @@ pub fn import_obj(path: &str) -> Result<ImportedAsset, IoError> {
         });
     }
 
-    Ok(ImportedAsset { meshes, materials })
+    Ok(ImportedAsset {
+        meshes,
+        materials,
+        lights: Vec::new(),
+    })
 }
 
 fn load_mtl_sandboxed(
@@ -596,6 +600,13 @@ mod tests {
         .unwrap();
         let err = import_obj(bad.to_str().unwrap()).unwrap_err();
         assert!(err.0.contains("unsafe OBJ mtllib path"));
+
+        let oob = dir.join("oob.obj");
+        std::fs::write(&oob, "v 0 0 0\nv 1 0 0\nf 1 2 99\n").unwrap();
+        assert!(
+            import_obj(oob.to_str().unwrap()).is_err(),
+            "OBJ with out-of-range face index must fail"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -5,7 +5,7 @@ struct RasterUniforms {
     light_dir: vec4<f32>,
     light_color: vec4<f32>,
     tonemap_mode: u32,
-    pad0: u32,
+    exposure_scale: f32,
     pad1: u32,
     pad2: u32,
 };
@@ -52,7 +52,7 @@ fn fs_main(f: VsOut) -> @location(0) vec4<f32> {
     let ambient = max(ubo.env_color.xyz, vec3<f32>(0.08)) * (0.6 + 0.4 * hemi);
     let spec_pow = mix(64.0, 4.0, clamp(f.pbr.x, 0.04, 1.0));
     let spec = pow(max(dot(n, h), 0.0), spec_pow) * mix(0.04, 0.85, f.pbr.y);
-    var col = f.emission + f.base_color * (ambient + ubo.light_color.xyz * ndotl) + ubo.light_color.xyz * spec;
+    var col = (f.emission + f.base_color * (ambient + ubo.light_color.xyz * ndotl) + ubo.light_color.xyz * spec) * ubo.exposure_scale;
     // Simple tone curve before Rgba8UnormSrgb conversion
     col = col / (vec3<f32>(1.0) + col * 0.65);
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);

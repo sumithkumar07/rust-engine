@@ -1,15 +1,15 @@
 # Umbra v1
 
-Pure-headless, deterministic Rust 3D engine designed for AI agents (`write -> check -> render/export -> inspect`). See [LICENSE](LICENSE).
+Pure-headless, deterministic Rust 3D engine designed for AI agents (`write -> check -> render/export -> inspect`), licensed under [Apache-2.0](LICENSE).
 
 ## What Umbra v1 Does
 
-- **Procedural & CSG Scene Engine:** `.umbra` DSL with span-tracked diagnostics (`DSL*`/`SCN*`/`MAT*`/`GEO*`), parametric primitives, `extrude`, `lathe`/`revolve`, manifold `bevel`, `array`, `mirror`, deterministic BSP + T-junction CSG (`union`/`subtract`/`intersect`), mesh repair, printability checks, procedural `MaterialGraph`, keyframe animation (`--frame`, `--frames`), and 4-bone auto-skinning + morph targets.
+- **Procedural & CSG Scene Engine:** `.umbra` DSL with `let` variables, arithmetic expressions (`+ - * /`), spatial alignment (`on "<part>.<face>"`, `ground`), span-tracked diagnostics (`DSL*`/`SCN*`/`MAT*`/`GEO*`), spatial/visibility audit (`umbra check --json`), parametric primitives, `extrude`, `lathe`/`revolve`, manifold `bevel`, `array`, `mirror`, deterministic BSP + T-junction CSG (`union`/`subtract`/`intersect`), mesh repair, printability checks, procedural `MaterialGraph`, keyframe animation (`--frame`, `--frames`), and 4-bone auto-skinning + morph targets.
 - **Deterministic Rendering:**
-  - `CpuPathTracer` (`--backend cpu`): zero-GPU SAH BVH + two-level `Blas`/`Tlas` (`Bvh8`), NEE + MIS, RIS/ReSTIR (`--restir`), GGX/Lambert, clearcoat, dielectric transmission + dispersion, HDRI CDF sampling, physical Rayleigh+Mie sky, volumetric fog, pure-Rust À-Trous denoiser (`--denoise`), AgX/ACES/None.
-  - `SoftRasterBackend` (`--backend raster`): shadow-mapped CPU PBR rasterizer.
-  - `GpuPathTracer` (`--backend gpu`) & `GpuRasterPreview` (`--backend gpu-raster`): optional headless `wgpu` backend with cached device/pipelines.
-- **Headless Agent CLI & Python:** `umbra check|info|render|export|pack|batch --json` (`umbra/report/v1`), in-process `umbra_plugin` post passes (`--post-pass bloom|vignette`), and `crates/umbra_py` Python bindings (`Scene` builder emitting DSL + `render_script`).
+  - `CpuPathTracer` (`--backend cpu`): zero-GPU SAH BVH with `intersect_any` fast shadow occlusion + two-level `Blas`/`Tlas` (`Bvh8`), NEE + MIS, RIS/ReSTIR (`--restir`), GGX/Lambert, clearcoat, dielectric transmission + dispersion, HDRI CDF sampling, physical Rayleigh+Mie sky, volumetric fog, EV `--exposure`, pure-Rust À-Trous denoiser (`--denoise`), AgX/ACES/None.
+  - `SoftRasterBackend` (`--backend raster`): scanline-binned shadow-mapped CPU PBR rasterizer.
+  - `GpuPathTracer` (`--backend gpu`) & `GpuRasterPreview` (`--backend gpu-raster`): optional headless `wgpu` backend with cached device/pipelines, procedural `MaterialGraph`, physical sky, volumetric fog, dispersion, RIS, EV exposure, and `--denoise`.
+- **Headless Agent Library, CLI, MCP & Worker:** Unified `crates/umbra` Rust facade (`gpu` feature-gated), CLI `umbra spec|check|info|render|export|pack|batch --json` (`umbra/report/v1` with `--strict` render quality telemetry), stdio `umbra mcp` server (4 tools), persistent `umbra worker` mode keeping GPU hot, in-process `umbra_plugin` post passes (`--post-pass bloom|vignette`), and `crates/umbra_py` Python bindings.
 
 ## Supported Formats (v1)
 
@@ -18,23 +18,7 @@ Pure-headless, deterministic Rust 3D engine designed for AI agents (`write -> ch
 
 ## Architecture (11 Crates)
 
-`umbra` (facade library — the single entry point for agents), `umbra_math`, `umbra_dsl`, `umbra_geom`, `umbra_scene`, `umbra_render`, `umbra_gpu`, `umbra_io`, `umbra_plugin`, `umbra_py`, `umbra_cli` (`#![forbid(unsafe_code)]` in all pure-Rust crates; `umbra_py` wraps `pyo3` C-API FFI). Internal crates are implementation details; depend only on `umbra`.
-
-## Use as a Library
-
-```toml
-[dependencies]
-umbra = { git = "https://github.com/sumithkumar07/rust-engine" }
-```
-
-```rust
-let report = umbra::check(scene_source);
-assert!(report.ok(), "{:?}", report.diagnostics);
-let render = umbra::render(scene_source, std::path::Path::new("preview.png"), &umbra::Options::preview());
-let export = umbra::export(scene_source, umbra::ExportFormat::Glb, std::path::Path::new("scene.glb"), &umbra::Options::default());
-```
-
-Agents: read [AGENTS.md](AGENTS.md) first — it is the usage contract (check before render, diagnostic codes/hints, exit codes, determinism, honest scope).
+`umbra` (unified facade, `gpu` feature-gated), `umbra_math`, `umbra_dsl`, `umbra_geom`, `umbra_scene`, `umbra_render`, `umbra_gpu`, `umbra_io`, `umbra_plugin`, `umbra_py`, `umbra_cli` (`#![forbid(unsafe_code)]` in all 10 pure-Rust crates; `umbra_py` wraps `pyo3` C-API FFI).
 
 ## Quick Commands
 
@@ -43,8 +27,8 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run --release --bin umbra -- check examples/cornell.umbra --json
-cargo run --release --bin umbra -- render examples/cornell.umbra --preview --denoise -o preview.png --json
+cargo run --release --bin umbra -- render examples/cornell.umbra --preview -o preview.png --json
 cargo run --release --bin umbra -- export examples/mechanical.umbra --format glb -o mech.glb --json
 ```
 
-See [docs/PLAN.md](docs/PLAN.md), [docs/DSL.md](docs/DSL.md), [docs/CLI.md](docs/CLI.md).
+See [docs/PLAN.md](docs/PLAN.md), [docs/DSL.md](docs/DSL.md), [docs/CLI.md](docs/CLI.md), and [RULES.md](RULES.md).

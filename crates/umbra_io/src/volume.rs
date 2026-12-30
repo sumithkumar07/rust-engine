@@ -263,6 +263,7 @@ fn decode_alembic_cache(text: &str) -> Result<ImportedAsset, IoError> {
     let normals = vec![Vec3::Y; positions.len()];
     let uvs = vec![umbra_math::Vec2::new(0.0, 0.0); positions.len()];
     Ok(ImportedAsset {
+        lights: Vec::new(),
         meshes: vec![ImportedMesh {
             name: "abc_mesh".into(),
             positions,

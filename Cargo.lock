@@ -1489,6 +1489,7 @@ dependencies = [
  "umbra_gpu",
  "umbra_io",
  "umbra_math",
+ "umbra_plugin",
  "umbra_render",
  "umbra_scene",
 ]
@@ -1499,14 +1500,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "serde_json",
- "umbra_dsl",
- "umbra_geom",
- "umbra_gpu",
- "umbra_io",
- "umbra_math",
- "umbra_plugin",
- "umbra_render",
- "umbra_scene",
+ "umbra",
 ]
 
 [[package]]
@@ -1562,13 +1556,7 @@ name = "umbra_py"
 version = "0.1.0"
 dependencies = [
  "pyo3",
- "umbra_dsl",
- "umbra_geom",
- "umbra_gpu",
- "umbra_io",
- "umbra_math",
- "umbra_render",
- "umbra_scene",
+ "umbra",
 ]
 
 [[package]]

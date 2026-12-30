@@ -16,7 +16,10 @@ pub mod volume;
 pub mod zip_store;
 
 pub use fbx::{export_fbx, import_fbx};
-pub use gltf::{export_glb, import_gltf, ImportedAsset, ImportedMaterial, ImportedMesh};
+pub use gltf::{
+    export_glb, import_gltf, ImportedAsset, ImportedLight, ImportedLightKind, ImportedMaterial,
+    ImportedMesh,
+};
 pub use obj::{export_obj, import_obj};
 pub use package::{pack_scene, verify_and_unpack, PackageReport};
 pub use ply::{export_ply, import_ply};

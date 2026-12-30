@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+pub mod audit;
 pub mod material_nodes;
 pub mod rigging;
 
@@ -179,6 +180,7 @@ pub struct Camera {
     pub orthographic_size: Option<f32>,
     pub aperture: f32,
     pub focus_distance: f32,
+    pub exposure: f32,
 }
 
 impl Camera {
@@ -217,6 +219,7 @@ impl Camera {
             orthographic_size,
             aperture: 0.0,
             focus_distance,
+            exposure: 0.0,
         })
     }
 
@@ -292,6 +295,7 @@ pub struct RenderSettings {
     pub backend: String,
     pub denoise: bool,
     pub restir: bool,
+    pub exposure: f32,
 }
 
 impl Default for RenderSettings {
@@ -307,6 +311,7 @@ impl Default for RenderSettings {
             backend: "cpu".into(),
             denoise: false,
             restir: false,
+            exposure: 0.0,
         }
     }
 }
@@ -472,8 +477,20 @@ pub struct ImportedPart {
     pub material: Material,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ImportedBundle {
+    pub parts: Vec<ImportedPart>,
+    pub lights: Vec<Light>,
+}
+
 pub trait AssetLoader {
     fn load(&self, path: &str, span: Span) -> Result<Vec<ImportedPart>, Diagnostic>;
+    fn load_bundle(&self, path: &str, span: Span) -> Result<ImportedBundle, Diagnostic> {
+        Ok(ImportedBundle {
+            parts: self.load(path, span)?,
+            lights: Vec::new(),
+        })
+    }
     fn load_texture(&self, path: &str, _srgb: bool, span: Span) -> Result<Texture, Diagnostic> {
         Err(Diagnostic::error(
             "IO001",
@@ -487,7 +504,9 @@ pub trait AssetLoader {
 struct NodeAssets {
     templates: HashMap<String, (usize, Option<String>)>,
     part_transforms: HashMap<String, (usize, Mat4)>,
+    part_bounds: HashMap<String, Aabb>,
     imported: HashMap<String, Vec<(usize, u32)>>,
+    imported_lights: HashMap<String, Vec<Light>>,
 }
 
 pub fn build_from_document(doc: &Document) -> (SceneGraph, Vec<Diagnostic>) {
@@ -537,10 +556,10 @@ pub fn build_from_document_with_loader(
                         .unwrap_or("asset")
                         .to_string()
                 });
-                match loader.load(path, stmt.span) {
-                    Ok(parts) => {
-                        let mut loaded = Vec::with_capacity(parts.len());
-                        for part in parts {
+                match loader.load_bundle(path, stmt.span) {
+                    Ok(bundle) => {
+                        let mut loaded = Vec::with_capacity(bundle.parts.len());
+                        for part in bundle.parts {
                             errors.extend(validate_mesh(&part.mesh, &part.name, stmt.span, false));
                             let mesh_id = graph.meshes.len();
                             graph.meshes.push(part.mesh);
@@ -548,7 +567,10 @@ pub fn build_from_document_with_loader(
                             graph.materials.push(part.material);
                             loaded.push((mesh_id, mat_id));
                         }
-                        assets.imported.insert(alias, loaded);
+                        assets.imported.insert(alias.clone(), loaded);
+                        if !bundle.lights.is_empty() {
+                            assets.imported_lights.insert(alias, bundle.lights);
+                        }
                     }
                     Err(d) => errors.push(d),
                 }
@@ -668,12 +690,14 @@ pub fn build_from_document_with_loader(
             }
             StatementKind::Light => {
                 let name = stmt.name.clone().unwrap_or_default();
-                if let Some(light) = read_light(stmt, Mat4::IDENTITY, &mut errors) {
+                let local_trs = read_trs(stmt, &mut errors);
+                let transform = local_trs.to_mat4();
+                if let Some(light) = read_light(stmt, transform, &mut errors) {
                     graph.nodes.push(Node {
                         name,
                         parent: None,
-                        base_trs: Trs::default(),
-                        local_trs: Trs::default(),
+                        base_trs: local_trs,
+                        local_trs,
                         transform: Mat4::IDENTITY,
                         base_camera: None,
                         base_mesh: None,
@@ -729,8 +753,6 @@ pub fn build_from_document_with_loader(
         }
     }
 
-    // Sort so diagnostic hints are byte-identical across runs (HashMap
-    // iteration order is randomized per process).
     let mut available: Vec<String> = material_ids.keys().cloned().collect();
     available.sort_unstable();
     for node in &mut graph.nodes {
@@ -759,8 +781,8 @@ fn build_node(
     graph: &mut SceneGraph,
     errors: &mut Vec<Diagnostic>,
 ) {
-    let local_trs = read_trs(stmt, errors);
-    let transform = parent_mat * local_trs.to_mat4();
+    let mut local_trs = read_trs(stmt, errors);
+    let mut transform = parent_mat * local_trs.to_mat4();
     let name = stmt.name.clone().unwrap_or_default();
     if let Some(scale) = scale_of(&transform) {
         if scale.x <= 0.0 || scale.y <= 0.0 || scale.z <= 0.0 {
@@ -785,7 +807,7 @@ fn build_node(
         StatementKind::Group => {
             let group_idx = graph.nodes.len();
             graph.nodes.push(Node {
-                name,
+                name: name.clone(),
                 parent: parent_idx,
                 base_trs: local_trs,
                 local_trs,
@@ -801,6 +823,35 @@ fn build_node(
             for child in &stmt.children {
                 build_node(child, Some(group_idx), transform, assets, graph, errors);
             }
+            let mut grp_bounds = Aabb::empty();
+            for node in graph.nodes.iter().skip(group_idx + 1) {
+                if let NodeKind::Mesh(mid, _) = node.kind {
+                    if let Some(m) = graph.meshes.get(mid) {
+                        grp_bounds = grp_bounds.union(world_mesh_aabb(m, node.transform));
+                    }
+                }
+            }
+            if grp_bounds.min.x <= grp_bounds.max.x {
+                let delta = compute_alignment_delta(stmt, grp_bounds, local_trs, assets, errors);
+                if delta.length_squared() > 0.0 {
+                    local_trs.translation += delta;
+                    transform = parent_mat * local_trs.to_mat4();
+                    graph.nodes[group_idx].base_trs = local_trs;
+                    graph.nodes[group_idx].local_trs = local_trs;
+                    graph.nodes[group_idx].transform = transform;
+                    let shift = Mat4::from_translation(delta);
+                    for node in graph.nodes.iter_mut().skip(group_idx + 1) {
+                        node.transform = shift * node.transform;
+                    }
+                    grp_bounds = Aabb {
+                        min: grp_bounds.min + delta,
+                        max: grp_bounds.max + delta,
+                    };
+                }
+                if !name.is_empty() {
+                    assets.part_bounds.insert(name, grp_bounds);
+                }
+            }
         }
         StatementKind::Part | StatementKind::Instance => {
             let mesh_entry = stmt.entries.iter().find(|e| e.key == "mesh");
@@ -815,7 +866,7 @@ fn build_node(
                     if imported_parts.len() == 1 {
                         let (mesh_id, default_mat_id) = imported_parts[0];
                         graph.nodes.push(Node {
-                            name,
+                            name: name.clone(),
                             parent: parent_idx,
                             base_trs: local_trs,
                             local_trs,
@@ -859,6 +910,82 @@ fn build_node(
                                 morphs: Vec::new(),
                                 kind: NodeKind::Mesh(mesh_id, default_mat_id),
                                 material_ref: explicit_mat.clone(),
+                                span: stmt.span,
+                            });
+                        }
+                    }
+                    if let Some(imp_lights) = assets.imported_lights.get(&name) {
+                        let norm_m = transform.normal_matrix();
+                        for lt in imp_lights {
+                            // Emissive imported meshes regenerate `:emitter` lights at compile time.
+                            if lt.name.contains("_emitter") {
+                                continue;
+                            }
+                            let mut cloned = lt.clone();
+                            cloned.position = transform.transform_point(lt.position);
+                            cloned.kind = match &lt.kind {
+                                LightKind::Directional { direction, angle } => {
+                                    LightKind::Directional {
+                                        direction: norm_m
+                                            .transform_vec(*direction)
+                                            .normalize_or(-Vec3::Y),
+                                        angle: *angle,
+                                    }
+                                }
+                                LightKind::Point { radius } => LightKind::Point { radius: *radius },
+                                LightKind::Area { shape, normal } => {
+                                    let n = norm_m.transform_vec(*normal).normalize_or(-Vec3::Z);
+                                    let sh = match shape {
+                                        AreaShape::Rect { u, v, .. } => {
+                                            let nu = transform.transform_vec(*u);
+                                            let nv = transform.transform_vec(*v);
+                                            AreaShape::Rect {
+                                                area: nu.cross(nv).length().max(1e-6),
+                                                u: nu,
+                                                v: nv,
+                                            }
+                                        }
+                                        AreaShape::Disk { u, v, .. } => {
+                                            let nu = transform.transform_vec(*u);
+                                            let nv = transform.transform_vec(*v);
+                                            AreaShape::Disk {
+                                                area: std::f32::consts::PI
+                                                    * nu.length()
+                                                    * nv.length(),
+                                                u: nu,
+                                                v: nv,
+                                            }
+                                        }
+                                        AreaShape::Triangle { v0, e1, e2, .. } => {
+                                            let nv0 = transform.transform_point(*v0);
+                                            let ne1 = transform.transform_vec(*e1);
+                                            let ne2 = transform.transform_vec(*e2);
+                                            AreaShape::Triangle {
+                                                v0: nv0,
+                                                e1: ne1,
+                                                e2: ne2,
+                                                area: ne1.cross(ne2).length() * 0.5,
+                                            }
+                                        }
+                                    };
+                                    LightKind::Area {
+                                        shape: sh,
+                                        normal: n,
+                                    }
+                                }
+                            };
+                            graph.nodes.push(Node {
+                                name: cloned.name.clone(),
+                                parent: parent_idx,
+                                base_trs: local_trs,
+                                local_trs,
+                                transform,
+                                base_camera: None,
+                                base_mesh: None,
+                                skin: None,
+                                morphs: Vec::new(),
+                                kind: NodeKind::Light(cloned),
+                                material_ref: None,
                                 span: stmt.span,
                             });
                         }
@@ -931,8 +1058,6 @@ fn build_node(
                     } else {
                         let mut available: Vec<String> = assets.templates.keys().cloned().collect();
                         available.extend(assets.imported.keys().cloned());
-                        // Sort (and dedup templates vs imports) so the hint is
-                        // byte-identical across runs.
                         available.sort_unstable();
                         available.dedup();
                         let hint = if available.is_empty() {
@@ -988,6 +1113,23 @@ fn build_node(
                 node_morphs = ms;
             }
             let material_ref = explicit_mat.or(inherited_mat);
+            let wb = world_mesh_aabb(&graph.meshes[mesh_id], transform);
+            if wb.min.x <= wb.max.x {
+                let delta = compute_alignment_delta(stmt, wb, local_trs, assets, errors);
+                if delta.length_squared() > 0.0 {
+                    local_trs.translation += delta;
+                    transform = parent_mat * local_trs.to_mat4();
+                }
+                if !name.is_empty() {
+                    let final_wb = world_mesh_aabb(&graph.meshes[mesh_id], transform);
+                    assets.part_bounds.insert(name.clone(), final_wb);
+                    if stmt.kind == StatementKind::Part {
+                        assets
+                            .part_transforms
+                            .insert(name.clone(), (mesh_id, transform));
+                    }
+                }
+            }
             graph.nodes.push(Node {
                 name,
                 parent: parent_idx,
@@ -1784,6 +1926,17 @@ fn read_render(stmt: &Statement, settings: &mut RenderSettings, errors: &mut Vec
                     bad_value(e, "true or false", errors);
                 }
             }
+            "exposure" => {
+                if let Some(v) = e.value.as_number() {
+                    if v.is_finite() {
+                        settings.exposure = v.clamp(-20.0, 20.0);
+                    } else {
+                        bad_value(e, "finite EV number", errors);
+                    }
+                } else {
+                    bad_value(e, "EV number", errors);
+                }
+            }
             _ => {}
         }
     }
@@ -2109,12 +2262,14 @@ fn read_camera(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Option<Camera>
         None
     };
     let aperture = key_number(stmt, "aperture", 0.0, errors).max(0.0);
+    let exposure = key_number(stmt, "exposure", 0.0, errors).clamp(-20.0, 20.0);
     let default_focus = (target - pos).length().max(0.01);
     let focus_distance = key_number(stmt, "focus_distance", default_focus, errors).max(0.01);
     match Camera::look_at(pos, target, up, fov, orthographic_size) {
         Some(mut c) => {
             c.aperture = aperture;
             c.focus_distance = focus_distance;
+            c.exposure = exposure;
             Some(c)
         }
         None => {
@@ -2572,6 +2727,9 @@ pub fn compile(graph: &SceneGraph) -> Result<CompiledScene, Vec<Diagnostic>> {
         bounds: Some((bounds.min.to_array(), bounds.max.to_array())),
     };
 
+    let mut eff_render = graph.render.clone();
+    eff_render.exposure = (eff_render.exposure + camera.exposure).clamp(-20.0, 20.0);
+
     Ok(CompiledScene {
         triangles,
         tri_light_ids,
@@ -2586,10 +2744,144 @@ pub fn compile(graph: &SceneGraph) -> Result<CompiledScene, Vec<Diagnostic>> {
         lights,
         environment: graph.environment.clone(),
         camera,
-        render: graph.render.clone(),
+        render: eff_render,
         bounds,
         stats,
     })
+}
+
+fn world_mesh_aabb(mesh: &Mesh, transform: Mat4) -> Aabb {
+    let mut b = Aabb::empty();
+    for &p in &mesh.positions {
+        b = b.expand_point(transform.transform_point(p));
+    }
+    b
+}
+
+fn compute_alignment_delta(
+    stmt: &Statement,
+    mut current_bounds: Aabb,
+    local_trs: Trs,
+    assets: &NodeAssets,
+    errors: &mut Vec<Diagnostic>,
+) -> Vec3 {
+    let mut total_delta = Vec3::ZERO;
+    for entry in &stmt.entries {
+        match entry.key.as_str() {
+            "on" => {
+                let (spec, gap) = match &entry.value {
+                    Value::String(s) | Value::Ident(s) => (s.as_str(), 0.0f32),
+                    Value::List(items) if !items.is_empty() => (
+                        items[0].as_str().unwrap_or(""),
+                        items.get(1).and_then(|v| v.as_number()).unwrap_or(0.0),
+                    ),
+                    _ => {
+                        bad_value(
+                            entry,
+                            "\"part.top|bottom|left|right|front|back|center\" [gap]",
+                            errors,
+                        );
+                        continue;
+                    }
+                };
+                let (target_name, face) = match spec.rsplit_once('.') {
+                    Some((p, f)) => (p, f),
+                    None => (spec, "top"),
+                };
+                let Some(tb) = assets.part_bounds.get(target_name) else {
+                    let mut avail: Vec<&str> =
+                        assets.part_bounds.keys().map(|s| s.as_str()).collect();
+                    avail.sort_unstable();
+                    errors.push(
+                        Diagnostic::error(
+                            "SCN001",
+                            format!("undefined alignment target '{target_name}' in 'on'"),
+                            entry.span,
+                        )
+                        .with_hint(format!("available parts: {}", avail.join(", "))),
+                    );
+                    continue;
+                };
+                let tc = (tb.min + tb.max) * 0.5;
+                let sc = (current_bounds.min + current_bounds.max) * 0.5;
+                // Preserve user `pos` as an explicit offset relative to the aligned target face.
+                let off = local_trs.translation;
+                let d = match face {
+                    "top" => Vec3::new(
+                        tc.x - sc.x + off.x,
+                        tb.max.y + gap - current_bounds.min.y + off.y,
+                        tc.z - sc.z + off.z,
+                    ),
+                    "bottom" => Vec3::new(
+                        tc.x - sc.x + off.x,
+                        tb.min.y - gap - current_bounds.max.y + off.y,
+                        tc.z - sc.z + off.z,
+                    ),
+                    "right" => Vec3::new(
+                        tb.max.x + gap - current_bounds.min.x + off.x,
+                        tc.y - sc.y + off.y,
+                        tc.z - sc.z + off.z,
+                    ),
+                    "left" => Vec3::new(
+                        tb.min.x - gap - current_bounds.max.x + off.x,
+                        tc.y - sc.y + off.y,
+                        tc.z - sc.z + off.z,
+                    ),
+                    "front" => Vec3::new(
+                        tc.x - sc.x + off.x,
+                        tc.y - sc.y + off.y,
+                        tb.max.z + gap - current_bounds.min.z + off.z,
+                    ),
+                    "back" => Vec3::new(
+                        tc.x - sc.x + off.x,
+                        tc.y - sc.y + off.y,
+                        tb.min.z - gap - current_bounds.max.z + off.z,
+                    ),
+                    "center" => Vec3::new(
+                        tc.x - sc.x + off.x,
+                        tc.y - sc.y + off.y,
+                        tc.z - sc.z + off.z,
+                    ),
+                    other => {
+                        errors.push(
+                            Diagnostic::error(
+                                "DSL004",
+                                format!("unknown alignment face '{other}'"),
+                                entry.span,
+                            )
+                            .with_hint(
+                                "valid faces: top, bottom, left, right, front, back, center",
+                            ),
+                        );
+                        Vec3::ZERO
+                    }
+                };
+                total_delta += d;
+                current_bounds.min += d;
+                current_bounds.max += d;
+            }
+            "ground" => {
+                let target_y = if let Some(b) = entry.value.as_bool() {
+                    if !b {
+                        continue;
+                    }
+                    0.0
+                } else if let Some(y) = entry.value.as_number() {
+                    y
+                } else {
+                    bad_value(entry, "true or y-elevation number", errors);
+                    continue;
+                };
+                let dy = target_y - current_bounds.min.y;
+                let d = Vec3::new(0.0, dy, 0.0);
+                total_delta += d;
+                current_bounds.min += d;
+                current_bounds.max += d;
+            }
+            _ => {}
+        }
+    }
+    total_delta
 }
 
 #[cfg(test)]
@@ -2638,43 +2930,6 @@ mod tests {
         let (graph, mut diags) = build_from_document(&doc);
         diags.extend(validate(&graph));
         assert!(diags.iter().any(|d| d.code == "SCN001"));
-    }
-
-    #[test]
-    fn undefined_reference_hints_are_sorted() {
-        // Materials are defined out of alphabetical order on purpose; the
-        // SCN001 hint must list them sorted (plus the implicit "default"),
-        // not in HashMap iteration order.
-        let src = r#"
-            camera main { pos [0, 1, 3]; target [0, 1, 0]; }
-            material zeta { base [0.8, 0.8, 0.8]; }
-            material alpha { base [0.2, 0.2, 0.2]; }
-            part "floor" { mesh plane 6; material missing; }
-        "#;
-        let doc = umbra_dsl::parse(src).unwrap();
-        let (_graph, diags) = build_from_document(&doc);
-        let hint = diags
-            .iter()
-            .find(|d| d.code == "SCN001")
-            .and_then(|d| d.hint.as_deref())
-            .expect("SCN001 diagnostic with hint");
-        assert_eq!(hint, "available materials: alpha, default, zeta");
-
-        // Same for the undefined-instance hint over part templates.
-        let src = r#"
-            camera main { pos [0, 1, 3]; target [0, 1, 0]; }
-            part "zeta" { mesh box 1; }
-            part "alpha" { mesh box 1; }
-            instance "ghost" { pos [1, 0, 0]; }
-        "#;
-        let doc = umbra_dsl::parse(src).unwrap();
-        let (_graph, diags) = build_from_document(&doc);
-        let hint = diags
-            .iter()
-            .find(|d| d.code == "SCN001")
-            .and_then(|d| d.hint.as_deref())
-            .expect("SCN001 diagnostic with hint");
-        assert_eq!(hint, "available parts/imports: alpha, zeta");
     }
 
     #[test]
@@ -2903,6 +3158,115 @@ mod tests {
         assert!(
             (b0.max - b10.max).length() > 0.25,
             "skeletal bend + morph should deform mesh bounds between frame 0 and 10"
+        );
+    }
+
+    #[test]
+    fn top_level_light_respects_pos_and_rot() {
+        let src = r#"
+            camera main { pos [0, 1.5, 4]; target [0, 0.5, 0]; }
+            material white { base [0.8, 0.8, 0.8]; roughness 0.9; }
+            part "floor" { mesh plane 4; material white; }
+            light key  { type area; shape rect [2.0, 2.0]; pos [2.6, 4.4, 2.8]; rot [-55, 35, 0]; power 120; }
+            light bulb { type point; pos [-1.2, 2.5, 0.75]; power 40; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (graph, diags) = build_from_document(&doc);
+        assert!(diags.is_empty(), "{diags:?}");
+        let compiled = compile(&graph).unwrap();
+        assert_eq!(compiled.lights.len(), 2);
+
+        let key = &compiled.lights[0];
+        assert!((key.position - Vec3::new(2.6, 4.4, 2.8)).length() < 1e-4);
+        match &key.kind {
+            LightKind::Area { normal, .. } => {
+                assert!(
+                    (*normal - Vec3::new(0.0, 0.0, -1.0)).length() > 0.1,
+                    "key light normal should reflect rot [-55, 35, 0], got {normal:?}"
+                );
+            }
+            other => panic!("expected area light, got {other:?}"),
+        }
+
+        let bulb = &compiled.lights[1];
+        assert!((bulb.position - Vec3::new(-1.2, 2.5, 0.75)).length() < 1e-4);
+    }
+
+    #[test]
+    fn undefined_reference_hints_are_sorted() {
+        let src = r#"
+            camera main { pos [0, 1.5, 4]; target [0, 0.5, 0]; }
+            material zeta  { base [0.1, 0.1, 0.1]; }
+            material alpha { base [0.9, 0.9, 0.9]; }
+            material mango { base [0.8, 0.5, 0.1]; }
+            material brass { base [0.9, 0.7, 0.2]; }
+            material glass { base [0.9, 0.9, 1.0]; }
+            part "zeta_part"  { mesh box 1 1 1; material missing_mat; }
+            part "alpha_part" { mesh box 1 1 1; material alpha; pos [2, 0, 0]; }
+            part "floor"      { mesh plane 4; material alpha; }
+            instance "missing_part" { pos [0, 1, 0]; }
+            light sun { type directional; direction [0, -1, 0]; power 2; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (_, diags) = build_from_document(&doc);
+        let mat_hint = diags
+            .iter()
+            .find(|d| d.message.contains("undefined material"))
+            .and_then(|d| d.hint.as_deref())
+            .expect("expected missing material hint");
+        assert_eq!(
+            mat_hint,
+            "available materials: alpha, brass, default, glass, mango, zeta"
+        );
+
+        let inst_hint = diags
+            .iter()
+            .find(|d| d.message.contains("undefined part or asset"))
+            .and_then(|d| d.hint.as_deref())
+            .expect("expected missing part hint");
+        assert_eq!(
+            inst_hint,
+            "available parts/imports: alpha_part, floor, zeta_part"
+        );
+    }
+
+    #[test]
+    fn ground_and_on_alignment_stack_cleanly_with_exposure() {
+        let src = r#"
+            render { exposure 0.5; }
+            camera main { pos [0, 2, 6]; target [0, 1, 0]; exposure 1.0; }
+            material m { base [0.8, 0.8, 0.8]; }
+            part "base" { mesh box 2 0.4 2; rot [0, 15, 0]; ground true; material m; }
+            part "top"  { mesh box 0.6 1.0 0.6; on "base.top"; material m; }
+            part "side" { mesh box 0.5 0.5 0.5; on "base.right" 0.2; material m; }
+            light sun { type directional; direction [0, -1, 0]; power 2; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (graph, diags) = build_from_document(&doc);
+        assert!(diags.is_empty(), "{diags:?}");
+        let compiled = compile(&graph).unwrap();
+        assert!((compiled.render.exposure - 1.5).abs() < 1e-4);
+
+        let audit = crate::audit::audit_scene(&compiled, 1.33);
+        let b_base = &audit.parts[0];
+        let b_top = &audit.parts[1];
+        let b_side = &audit.parts[2];
+        assert!(
+            b_base.bbox_min[1].abs() < 1e-4,
+            "base={:?}",
+            b_base.bbox_min
+        );
+        assert!(
+            (b_top.bbox_min[1] - b_base.bbox_max[1]).abs() < 1e-4,
+            "top should sit flush on base: top={:?} base={:?}",
+            b_top.bbox_min,
+            b_base.bbox_max
+        );
+        assert!(
+            (b_side.bbox_min[0] - (b_base.bbox_max[0] + 0.2)).abs() < 1e-4,
+            "side gap should match 0.2m: side={:?} base={:?}",
+            b_side.bbox_min,
+            b_base.bbox_max
         );
     }
 }

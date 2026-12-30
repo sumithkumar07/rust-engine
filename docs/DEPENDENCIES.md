@@ -1,17 +1,8 @@
 # Umbra — Dependencies & Libraries
 
-Policy: write our own architecture, algorithms, language, scene graph, geometry kernel, and renderers. Use small, well-maintained libraries for commodity tasks (math types, image codecs, thread pool, CLI parsing). All dependencies must be MIT or Apache-2.0 (dual-license preferred) so the engine can be distributed freely. Any new dependency must be added to this table with a justification before use.
+Policy: write our own architecture, algorithms, language, scene graph, geometry kernel, and renderers. Use small, well-maintained libraries for commodity tasks (math types, image codecs, thread pool, CLI parsing). All dependencies must be MIT or Apache-2.0 (dual-license preferred) so the engine can be distributed freely. Any new dependency must be added to this table with a justification before use ([RULES.md](../RULES.md)).
 
-## Actual dependencies (v0.1, verified from Cargo.toml files)
-
-`image` (umbra_io), `clap` (umbra_cli), `serde_json` (umbra_cli/umbra_io/umbra_plugin),
-`rayon` (umbra_render), `wgpu` (umbra_gpu), `pyo3` (umbra_py), and `criterion`
-(dev-only, umbra_render benches). Everything else in the tables below is
-planned/candidate, not currently used — in particular there is no `thiserror`,
-`miette`, `serde` derive, `log`/`tracing`, `indicatif`, `gltf`, `oidn`, `half`,
-or `insta` in the tree.
-
-## Phase 0 — CPU headless core (planned inventory)
+## Phase 0 — CPU headless core
 
 | Crate | Area | Purpose | What we write instead | License |
 |---|---|---|---|---|

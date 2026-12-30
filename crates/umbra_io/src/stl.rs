@@ -103,6 +103,7 @@ pub fn import_stl(path: &str) -> Result<ImportedAsset, IoError> {
 
     let uvs = vec![Vec2::new(0.0, 0.0); parsed.positions.len()];
     Ok(ImportedAsset {
+        lights: Vec::new(),
         meshes: vec![ImportedMesh {
             name,
             positions: parsed.positions,

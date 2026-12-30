@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use umbra_math::{Mat4, Vec2, Vec3};
-use umbra_scene::{CompiledScene, LightKind};
+use umbra_math::{Mat4, Onb, Vec2, Vec3};
+use umbra_scene::{AreaShape, CompiledScene, LightKind};
 
-use crate::gltf::{ImportedAsset, ImportedMaterial, ImportedMesh};
+use crate::gltf::{
+    ImportedAsset, ImportedLight, ImportedLightKind, ImportedMaterial, ImportedMesh,
+};
 use crate::IoError;
 
 const USDC_MAGIC: &[u8; 8] = b"UMBRUSDC";
@@ -198,15 +200,25 @@ def Xform "World"
     for (li, lt) in scene.lights.iter().enumerate() {
         let lname = sanitize_ident(&lt.name, li);
         match lt.kind {
-            LightKind::Directional { .. } => {
+            LightKind::Directional { direction, angle } => {
+                let d = direction.normalize_or(-Vec3::Y);
+                let onb = Onb::from_normal(-d);
+                let m = basis_pos_to_usd_matrix(onb.tangent, onb.bitangent, onb.normal, Vec3::ZERO);
                 let _ = writeln!(
                     out,
                     r#"    def DistantLight "{lname}"
     {{
         color3f inputs:color = ({:.5}, {:.5}, {:.5})
         float inputs:intensity = {:.4}
+        float inputs:angle = {:.4}
+        matrix4d xformOp:transform = {m}
+        uniform token[] xformOpOrder = ["xformOp:transform"]
     }}"#,
-                    lt.color.x, lt.color.y, lt.color.z, lt.power
+                    lt.color.x,
+                    lt.color.y,
+                    lt.color.z,
+                    lt.power,
+                    (angle * 2.0).max(0.0)
                 );
             }
             LightKind::Point { radius } => {
@@ -230,24 +242,71 @@ def Xform "World"
                     lt.position.z
                 );
             }
-            LightKind::Area { .. } => {
-                let _ = writeln!(
-                    out,
-                    r#"    def RectLight "{lname}"
+            LightKind::Area { ref shape, normal } => {
+                let n = normal.normalize_or(-Vec3::Z);
+                match shape {
+                    AreaShape::Disk { u, v, .. } => {
+                        let r = u.length().max(0.001);
+                        let bx = u.normalize_or(Vec3::X);
+                        let by = v.normalize_or(Vec3::Y);
+                        let m = basis_pos_to_usd_matrix(bx, by, -n, lt.position);
+                        let _ = writeln!(
+                            out,
+                            r#"    def DiskLight "{lname}"
     {{
         color3f inputs:color = ({:.5}, {:.5}, {:.5})
         float inputs:intensity = {:.4}
-        float3 xformOp:translate = ({:.5}, {:.5}, {:.5})
-        uniform token[] xformOpOrder = ["xformOp:translate"]
+        float inputs:radius = {:.4}
+        matrix4d xformOp:transform = {m}
+        uniform token[] xformOpOrder = ["xformOp:transform"]
     }}"#,
-                    lt.color.x,
-                    lt.color.y,
-                    lt.color.z,
-                    lt.power,
-                    lt.position.x,
-                    lt.position.y,
-                    lt.position.z
-                );
+                            lt.color.x, lt.color.y, lt.color.z, lt.power, r
+                        );
+                    }
+                    AreaShape::Rect { u, v, .. } => {
+                        let w = u.length().max(0.001);
+                        let h = v.length().max(0.001);
+                        let bx = u.normalize_or(Vec3::X);
+                        let by = v.normalize_or(Vec3::Y);
+                        let m = basis_pos_to_usd_matrix(bx, by, -n, lt.position);
+                        let _ = writeln!(
+                            out,
+                            r#"    def RectLight "{lname}"
+    {{
+        color3f inputs:color = ({:.5}, {:.5}, {:.5})
+        float inputs:intensity = {:.4}
+        float inputs:width = {:.4}
+        float inputs:height = {:.4}
+        matrix4d xformOp:transform = {m}
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }}"#,
+                            lt.color.x, lt.color.y, lt.color.z, lt.power, w, h
+                        );
+                    }
+                    AreaShape::Triangle { area, .. } => {
+                        let side = area.max(1e-6).sqrt();
+                        let onb = Onb::from_normal(-n);
+                        let m = basis_pos_to_usd_matrix(
+                            onb.tangent,
+                            onb.bitangent,
+                            onb.normal,
+                            lt.position,
+                        );
+                        let _ = writeln!(
+                            out,
+                            r#"    def RectLight "{lname}"
+    {{
+        color3f inputs:color = ({:.5}, {:.5}, {:.5})
+        float inputs:intensity = {:.4}
+        float inputs:width = {:.4}
+        float inputs:height = {:.4}
+        matrix4d xformOp:transform = {m}
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }}"#,
+                            lt.color.x, lt.color.y, lt.color.z, lt.power, side, side
+                        );
+                    }
+                }
             }
         }
     }
@@ -381,7 +440,11 @@ fn parse_usdc(bytes: &[u8]) -> Result<ImportedAsset, IoError> {
             material: mat,
         });
     }
-    Ok(ImportedAsset { meshes, materials })
+    Ok(ImportedAsset {
+        meshes,
+        materials,
+        lights: Vec::new(),
+    })
 }
 
 fn parse_usda(text: &str) -> Result<ImportedAsset, IoError> {
@@ -391,11 +454,97 @@ fn parse_usda(text: &str) -> Result<ImportedAsset, IoError> {
     let mut materials = Vec::new();
     let mut mat_map: HashMap<String, usize> = HashMap::new();
     let mut meshes = Vec::new();
+    let mut lights = Vec::new();
+
+    // Track enclosing `def Xform` scopes as `(entry_depth, world_mat)` so nested meshes/lights
+    // from external DCCs (e.g., Blender USDA) inherit Xform transforms cleanly.
+    let mut xform_stack: Vec<(i32, Mat4)> = Vec::new();
+    let mut brace_depth = 0i32;
 
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0usize;
     while i < lines.len() {
         let trimmed = lines[i].trim();
+        let current_world = xform_stack.last().map(|s| s.1).unwrap_or(Mat4::IDENTITY);
+        if trimmed.starts_with("def Xform \"") {
+            let entry_depth = brace_depth;
+            for ch in trimmed.chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                }
+            }
+            xform_stack.push((entry_depth, current_world));
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with("def DistantLight \"")
+            || trimmed.starts_with("def SphereLight \"")
+            || trimmed.starts_with("def RectLight \"")
+            || trimmed.starts_with("def DiskLight \"")
+        {
+            let kind_tag = if trimmed.starts_with("def DistantLight") {
+                "distant"
+            } else if trimmed.starts_with("def SphereLight") {
+                "sphere"
+            } else if trimmed.starts_with("def DiskLight") {
+                "disk"
+            } else {
+                "rect"
+            };
+            let lname = extract_quoted(trimmed).unwrap_or("light").to_string();
+            let block = collect_brace_block(&lines, &mut i);
+            let joined = block.join("\n");
+            let local = parse_xform_ops(&joined);
+            let world = current_world * local;
+            let color = parse_attr_tuple3(&joined, "inputs:color").unwrap_or(Vec3::ONE);
+            let mut intensity = parse_attr_scalar(&joined, "inputs:intensity").unwrap_or(1.0);
+            if let Some(exp) = parse_attr_scalar(&joined, "inputs:exposure") {
+                intensity *= 2.0f32.powf(exp);
+            }
+            let power = intensity.max(0.0);
+            let position = world.transform_point(Vec3::ZERO);
+            let dir = world.transform_vec(-Vec3::Z).normalize_or(-Vec3::Y);
+            let kind = match kind_tag {
+                "distant" => ImportedLightKind::Directional {
+                    direction: dir,
+                    angle: parse_attr_scalar(&joined, "inputs:angle").unwrap_or(0.0) * 0.5,
+                },
+                "sphere" => ImportedLightKind::Point {
+                    radius: parse_attr_scalar(&joined, "inputs:radius")
+                        .unwrap_or(0.1)
+                        .max(0.001),
+                },
+                "disk" => {
+                    let r = parse_attr_scalar(&joined, "inputs:radius")
+                        .unwrap_or(0.5)
+                        .max(0.001);
+                    ImportedLightKind::Area {
+                        width: r * 2.0,
+                        height: r * 2.0,
+                        direction: dir,
+                    }
+                }
+                _ => ImportedLightKind::Area {
+                    width: parse_attr_scalar(&joined, "inputs:width")
+                        .unwrap_or(1.0)
+                        .max(0.001),
+                    height: parse_attr_scalar(&joined, "inputs:height")
+                        .unwrap_or(1.0)
+                        .max(0.001),
+                    direction: dir,
+                },
+            };
+            lights.push(ImportedLight {
+                name: lname,
+                kind,
+                position,
+                color,
+                power,
+            });
+            continue;
+        }
         if trimmed.starts_with("def Material \"") {
             let mname = extract_quoted(trimmed).unwrap_or("mat").to_string();
             let block = collect_brace_block(&lines, &mut i);
@@ -440,12 +589,25 @@ fn parse_usda(text: &str) -> Result<ImportedAsset, IoError> {
             let pname = extract_quoted(trimmed).unwrap_or("mesh").to_string();
             let block = collect_brace_block(&lines, &mut i);
             let joined = block.join("\n");
+            let local_xform = parse_xform_ops(&joined);
+            let world_xform = current_world * local_xform;
+            let has_xform = world_xform.m != Mat4::IDENTITY.m;
             let counts = parse_int_array(&joined, "faceVertexCounts");
             let raw_indices = parse_int_array(&joined, "faceVertexIndices");
-            let positions = parse_vec3_array(&joined, "points");
+            let mut positions = parse_vec3_array(&joined, "points");
             let mut normals = parse_vec3_array(&joined, "normals");
             let mut uvs = parse_vec2_array(&joined, "primvars:st");
             let mat_idx = parse_mat_binding(&joined, &mat_map).unwrap_or(0);
+
+            if has_xform {
+                let norm_m = world_xform.normal_matrix();
+                for p in &mut positions {
+                    *p = world_xform.transform_point(*p);
+                }
+                for n in &mut normals {
+                    *n = norm_m.transform_vec(*n).normalize_or(Vec3::Y);
+                }
+            }
 
             if !positions.is_empty() && !raw_indices.is_empty() {
                 let mut indices = Vec::new();
@@ -543,6 +705,30 @@ fn parse_usda(text: &str) -> Result<ImportedAsset, IoError> {
             }
             continue;
         }
+        if !xform_stack.is_empty()
+            && (trimmed.contains("xformOp:transform")
+                || trimmed.contains("xformOp:translate")
+                || trimmed.contains("xformOp:rotateXYZ"))
+        {
+            let delta = parse_xform_ops(trimmed);
+            if let Some(top) = xform_stack.last_mut() {
+                top.1 = top.1 * delta;
+            }
+        }
+        for ch in trimmed.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+            } else if ch == '}' {
+                brace_depth -= 1;
+                while let Some(&(entry_depth, _)) = xform_stack.last() {
+                    if brace_depth <= entry_depth {
+                        xform_stack.pop();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
         i += 1;
     }
 
@@ -552,7 +738,11 @@ fn parse_usda(text: &str) -> Result<ImportedAsset, IoError> {
     if meshes.is_empty() {
         return Err(IoError("USDA contains no valid Mesh prims".into()));
     }
-    Ok(ImportedAsset { meshes, materials })
+    Ok(ImportedAsset {
+        meshes,
+        materials,
+        lights,
+    })
 }
 
 fn default_mat() -> ImportedMaterial {
@@ -760,6 +950,57 @@ fn parse_mat_binding(text: &str, mat_map: &HashMap<String, usize>) -> Option<usi
     mat_map.get(name).copied()
 }
 
+fn basis_pos_to_usd_matrix(bx: Vec3, by: Vec3, bz: Vec3, pos: Vec3) -> String {
+    format!(
+        "( ({:.5}, {:.5}, {:.5}, 0), ({:.5}, {:.5}, {:.5}, 0), ({:.5}, {:.5}, {:.5}, 0), ({:.5}, {:.5}, {:.5}, 1) )",
+        bx.x, bx.y, bx.z, by.x, by.y, by.z, bz.x, bz.y, bz.z, pos.x, pos.y, pos.z
+    )
+}
+
+fn parse_attr_scalar(text: &str, key: &str) -> Option<f32> {
+    for line in text.lines() {
+        if let Some(v) = after_eq(line.trim(), key) {
+            if let Ok(x) = v.trim().parse::<f32>() {
+                return Some(x);
+            }
+        }
+    }
+    None
+}
+
+fn parse_attr_tuple3(text: &str, key: &str) -> Option<Vec3> {
+    for line in text.lines() {
+        if let Some(v) = after_eq(line.trim(), key) {
+            if let Some(t) = parse_tuple3(v) {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn parse_xform_ops(text: &str) -> Mat4 {
+    if let Some(pos) = text.find("xformOp:transform") {
+        let rest = &text[pos..];
+        if let Some(eq) = rest.find('=') {
+            let after = &rest[eq + 1..];
+            let nums: Vec<f32> = after
+                .split(['(', ')', ','])
+                .filter_map(|s| s.trim().parse::<f32>().ok())
+                .take(16)
+                .collect();
+            if nums.len() == 16 {
+                return Mat4 {
+                    m: nums.try_into().unwrap(),
+                };
+            }
+        }
+    }
+    let trans = parse_attr_tuple3(text, "xformOp:translate").unwrap_or(Vec3::ZERO);
+    let rot = parse_attr_tuple3(text, "xformOp:rotateXYZ").unwrap_or(Vec3::ZERO);
+    Mat4::from_trs(trans, rot, Vec3::ONE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -790,6 +1031,13 @@ mod tests {
         assert_eq!(imp_a.meshes.len(), 1);
         assert_eq!(imp_a.meshes[0].indices.len(), 36);
         assert!((imp_a.materials.last().unwrap().metallic - 1.0).abs() < 1e-4);
+        assert_eq!(imp_a.lights.len(), 1);
+        match &imp_a.lights[0].kind {
+            ImportedLightKind::Directional { direction, .. } => {
+                assert!((direction.y + 1.0).abs() < 1e-3, "got {direction:?}");
+            }
+            other => panic!("expected directional light, got {other:?}"),
+        }
 
         let imp_c = import_usd(usdc_path.to_str().unwrap()).unwrap();
         assert_eq!(imp_c.meshes.len(), 1);
@@ -797,6 +1045,62 @@ mod tests {
 
         let _ = std::fs::remove_file(&usda_path);
         let _ = std::fs::remove_file(&usdc_path);
+    }
+
+    #[test]
+    fn usda_preserves_cornell_and_blender_xform_lights_and_rejects_malformed() {
+        let cornell_src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/cornell.umbra"
+        ))
+        .unwrap();
+        let doc = umbra_dsl::parse(&cornell_src).unwrap();
+        let (graph, _) = build_from_document(&doc);
+        let compiled = compile(&graph).unwrap();
+        let usda_path = std::env::temp_dir().join("umbra_cornell_lights.usda");
+        export_usda(&compiled, usda_path.to_str().unwrap()).unwrap();
+        let imp = import_usd(usda_path.to_str().unwrap()).unwrap();
+        assert_eq!(imp.meshes.len(), 7);
+        assert_eq!(imp.lights.len(), compiled.lights.len());
+        let _ = std::fs::remove_file(&usda_path);
+
+        // Blender-style nested Xform + lights + exposure
+        let blender_usda = r#"#usda 1.0
+def Xform "LightParent"
+{
+    matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (2, 3, 4, 1) )
+    def SphereLight "Point"
+    {
+        color3f inputs:color = (1, 0.5, 0.25)
+        float inputs:intensity = 10
+        float inputs:exposure = 2
+        float inputs:radius = 0.25
+    }
+    def Mesh "Box"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    }
+}
+"#;
+        let parsed = parse_usda(blender_usda).unwrap();
+        assert_eq!(parsed.lights.len(), 1);
+        assert!((parsed.lights[0].position - Vec3::new(2.0, 3.0, 4.0)).length() < 1e-4);
+        assert!((parsed.lights[0].power - 40.0).abs() < 1e-4);
+        assert!((parsed.meshes[0].positions[0] - Vec3::new(2.0, 3.0, 4.0)).length() < 1e-4);
+
+        assert!(parse_usda("not usda").is_err());
+        assert!(parse_usda("#usda 1.0\ndef Xform \"Empty\" {}\n").is_err());
+        let bad_counts = r#"#usda 1.0
+def Mesh "Bad"
+{
+    int[] faceVertexCounts = [5]
+    int[] faceVertexIndices = [0, 1, 2]
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+}
+"#;
+        assert!(parse_usda(bad_counts).is_err());
     }
 
     #[test]

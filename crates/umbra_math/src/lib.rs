@@ -502,6 +502,35 @@ impl Aabb {
         }
         Some((t_min, t_hi))
     }
+
+    #[inline(always)]
+    pub fn ray_inv_dir(dir: Vec3) -> Vec3 {
+        let inv = |d: f32| {
+            if d.abs() < 1e-12 {
+                if d < 0.0 {
+                    -1e30
+                } else {
+                    1e30
+                }
+            } else {
+                1.0 / d
+            }
+        };
+        Vec3::new(inv(dir.x), inv(dir.y), inv(dir.z))
+    }
+
+    #[inline(always)]
+    pub fn intersect_ray_inv(self, orig: Vec3, inv_dir: Vec3, t_max: f32) -> Option<(f32, f32)> {
+        let tx0 = (self.min.x - orig.x) * inv_dir.x;
+        let tx1 = (self.max.x - orig.x) * inv_dir.x;
+        let ty0 = (self.min.y - orig.y) * inv_dir.y;
+        let ty1 = (self.max.y - orig.y) * inv_dir.y;
+        let tz0 = (self.min.z - orig.z) * inv_dir.z;
+        let tz1 = (self.max.z - orig.z) * inv_dir.z;
+        let t_min = tx0.min(tx1).max(ty0.min(ty1)).max(tz0.min(tz1)).max(0.0);
+        let t_hi = tx0.max(tx1).min(ty0.max(ty1)).min(tz0.max(tz1)).min(t_max);
+        (t_min <= t_hi).then_some((t_min, t_hi))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

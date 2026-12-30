@@ -708,6 +708,7 @@ impl Bvh {
         if self.nodes.is_empty() {
             return None;
         }
+        let inv_dir = Aabb::ray_inv_dir(ray.dir);
         let mut stack = [0u32; 64];
         let mut sp = 1usize;
         stack[0] = 0;
@@ -717,7 +718,11 @@ impl Bvh {
         while sp > 0 {
             sp -= 1;
             let node = self.nodes[stack[sp] as usize];
-            if node.bounds.intersect_ray(ray, limit).is_none() {
+            if node
+                .bounds
+                .intersect_ray_inv(ray.origin, inv_dir, limit)
+                .is_none()
+            {
                 continue;
             }
             if node.count > 0 {
@@ -729,15 +734,78 @@ impl Bvh {
                     }
                 }
             } else {
-                let left = node.left_first;
+                let left = node.left_first as usize;
+                let right = left + 1;
+                let l_hit = self.nodes[left]
+                    .bounds
+                    .intersect_ray_inv(ray.origin, inv_dir, limit)
+                    .map(|x| x.0);
+                let r_hit = self.nodes[right]
+                    .bounds
+                    .intersect_ray_inv(ray.origin, inv_dir, limit)
+                    .map(|x| x.0);
                 if sp + 2 < stack.len() {
-                    stack[sp] = left;
-                    stack[sp + 1] = left + 1;
-                    sp += 2;
+                    match (l_hit, r_hit) {
+                        (Some(tl), Some(tr)) => {
+                            if tl <= tr {
+                                stack[sp] = right as u32;
+                                stack[sp + 1] = left as u32;
+                            } else {
+                                stack[sp] = left as u32;
+                                stack[sp + 1] = right as u32;
+                            }
+                            sp += 2;
+                        }
+                        (Some(_), None) => {
+                            stack[sp] = left as u32;
+                            sp += 1;
+                        }
+                        (None, Some(_)) => {
+                            stack[sp] = right as u32;
+                            sp += 1;
+                        }
+                        (None, None) => {}
+                    }
                 }
             }
         }
         best
+    }
+
+    pub fn intersect_any(&self, tris: &[Triangle], ray: Ray, t_max: f32) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let inv_dir = Aabb::ray_inv_dir(ray.dir);
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = self.nodes[stack[sp] as usize];
+            if node
+                .bounds
+                .intersect_ray_inv(ray.origin, inv_dir, t_max)
+                .is_none()
+            {
+                continue;
+            }
+            if node.count > 0 {
+                let start = node.left_first as usize;
+                for &tri_id in &self.order[start..start + node.count as usize] {
+                    if tris[tri_id as usize].intersect(ray, t_max).is_some() {
+                        return true;
+                    }
+                }
+            } else if sp + 2 < stack.len() {
+                let left = node.left_first;
+                stack[sp] = left;
+                stack[sp + 1] = left + 1;
+                sp += 2;
+            }
+        }
+        false
     }
 
     pub fn node_count(&self) -> usize {
@@ -1035,6 +1103,7 @@ impl Bvh8 {
         if self.nodes.is_empty() {
             return None;
         }
+        let inv_dir = Aabb::ray_inv_dir(ray.dir);
         let mut stack = [0u32; 96];
         let mut sp = 1usize;
         stack[0] = 0;
@@ -1048,7 +1117,7 @@ impl Bvh8 {
             let mut hits = [(0usize, 0.0f32); 8];
             let mut hit_n = 0usize;
             for (i, b) in node.bounds.iter().enumerate().take(count) {
-                if let Some((t_near, _)) = b.intersect_ray(ray, limit) {
+                if let Some((t_near, _)) = b.intersect_ray_inv(ray.origin, inv_dir, limit) {
                     hits[hit_n] = (i, t_near);
                     hit_n += 1;
                 }
@@ -1074,6 +1143,39 @@ impl Bvh8 {
             }
         }
         best
+    }
+
+    pub fn intersect_any(&self, tris: &[Triangle], ray: Ray, t_max: f32) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let inv_dir = Aabb::ray_inv_dir(ray.dir);
+        let mut stack = [0u32; 96];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            let count = node.valid as usize;
+            for (i, b) in node.bounds.iter().enumerate().take(count) {
+                if b.intersect_ray_inv(ray.origin, inv_dir, t_max).is_none() {
+                    continue;
+                }
+                if node.counts[i] > 0 {
+                    let start = node.child_or_first[i] as usize;
+                    for &tri_id in &self.order[start..start + node.counts[i] as usize] {
+                        if tris[tri_id as usize].intersect(ray, t_max).is_some() {
+                            return true;
+                        }
+                    }
+                } else if sp < stack.len() {
+                    stack[sp] = node.child_or_first[i];
+                    sp += 1;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -1241,6 +1343,7 @@ impl Tlas {
         if self.nodes.is_empty() {
             return None;
         }
+        let inv_dir = Aabb::ray_inv_dir(ray.dir);
         let mut stack = [0u32; 64];
         let mut sp = 1usize;
         stack[0] = 0;
@@ -1250,7 +1353,8 @@ impl Tlas {
         while sp > 0 {
             sp -= 1;
             let node = self.nodes[stack[sp] as usize];
-            let Some((t_node, _)) = node.bounds.intersect_ray(ray, limit) else {
+            let Some((t_node, _)) = node.bounds.intersect_ray_inv(ray.origin, inv_dir, limit)
+            else {
                 continue;
             };
             if t_node > limit {
@@ -1260,7 +1364,12 @@ impl Tlas {
                 let start = node.left_first as usize;
                 for &inst_id in &self.order[start..start + node.count as usize] {
                     let inst = &self.instances[inst_id as usize];
-                    if inst.singular || inst.world_bounds.intersect_ray(ray, limit).is_none() {
+                    if inst.singular
+                        || inst
+                            .world_bounds
+                            .intersect_ray_inv(ray.origin, inv_dir, limit)
+                            .is_none()
+                    {
                         continue;
                     }
                     let Some(blas) = blases.get(inst.blas_id as usize) else {
@@ -1289,11 +1398,11 @@ impl Tlas {
                 let right = left + 1;
                 let l_hit = self.nodes[left]
                     .bounds
-                    .intersect_ray(ray, limit)
+                    .intersect_ray_inv(ray.origin, inv_dir, limit)
                     .map(|x| x.0);
                 let r_hit = self.nodes[right]
                     .bounds
-                    .intersect_ray(ray, limit)
+                    .intersect_ray_inv(ray.origin, inv_dir, limit)
                     .map(|x| x.0);
                 if sp + 2 < stack.len() {
                     match (l_hit, r_hit) {
@@ -1322,6 +1431,61 @@ impl Tlas {
             }
         }
         best
+    }
+
+    pub fn intersect_any(&self, blases: &[Blas], ray: Ray, t_max: f32) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let inv_dir = Aabb::ray_inv_dir(ray.dir);
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = self.nodes[stack[sp] as usize];
+            if node
+                .bounds
+                .intersect_ray_inv(ray.origin, inv_dir, t_max)
+                .is_none()
+            {
+                continue;
+            }
+            if node.count > 0 {
+                let start = node.left_first as usize;
+                for &inst_id in &self.order[start..start + node.count as usize] {
+                    let inst = &self.instances[inst_id as usize];
+                    if inst.singular
+                        || inst
+                            .world_bounds
+                            .intersect_ray_inv(ray.origin, inv_dir, t_max)
+                            .is_none()
+                    {
+                        continue;
+                    }
+                    let Some(blas) = blases.get(inst.blas_id as usize) else {
+                        continue;
+                    };
+                    if blas.tris.is_empty() {
+                        continue;
+                    }
+                    let local_ray = Ray::new(
+                        inst.inv_transform.transform_point(ray.origin),
+                        inst.inv_transform.transform_vec(ray.dir),
+                    );
+                    if blas.bvh8.intersect_any(&blas.tris, local_ray, t_max) {
+                        return true;
+                    }
+                }
+            } else if sp + 2 < stack.len() {
+                let left = node.left_first;
+                stack[sp] = left;
+                stack[sp + 1] = left + 1;
+                sp += 2;
+            }
+        }
+        false
     }
 }
 

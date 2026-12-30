@@ -6,12 +6,15 @@ Binary: `umbra` (crate `umbra_cli`). Stable contract version: `umbra/report/v1`.
 
 | Command | Description |
 |---|---|
-| `umbra check <file.umbra> [--json]` | Parse, evaluate, and validate scene; prints diagnostics, never renders |
-| `umbra render <file.umbra> [-o out.png] [--preview] [flags] [--json]` | Validate then render a still image |
-| `umbra info <file.umbra> [--json]` | Summarize scene stats (nodes, triangles, lights, materials, camera) |
+| `umbra spec` | Print live <900-token DSL + CLI specification from parser tables |
+| `umbra check <file.umbra> [--strict] [--json]` | Parse, evaluate, validate scene, and emit spatial/visibility audit (`camera_clearance`, penetrations, floating, near-miss, coverage) |
+| `umbra render <file.umbra> [-o out.png] [--preview] [--strict] [flags] [--json]` | Validate then render a still image with luminance/coverage quality telemetry |
+| `umbra info <file.umbra> [--json]` | Summarize scene stats (nodes, triangles, lights, materials, camera) and spatial audit |
 | `umbra export <file.umbra> --format glb\|obj\|stl\|3mf\|usda\|ply\|fbx\|usdc\|abc -o out.glb [--scene] [--json]` | Compile scene and write interchange file (`usdc`/`abc` are Umbra-specific container subsets; `glb`/`obj`/`stl`/`3mf`/`usda`/`ply`/`fbx` target standard open formats) |
 | `umbra pack <file.umbra> [-o out.upkg] [--json]` | Bundle script + referenced assets + SHA-256 `umbra_manifest.json` |
 | `umbra batch <a.umbra> <b.umbra> -o out_dir [--json]` | Deterministically render multiple scenes in one batch |
+| `umbra mcp` | Run slim stdio JSON-RPC 2.0 MCP server (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_export`) |
+| `umbra worker` | Run persistent JSON-lines warm worker keeping the `wgpu` device/pipelines hot across requests |
 
 ### Common flags
 - `--json`: machine-readable single JSON object on **stdout**, nothing else. Human progress/diagnostics go to stderr.
@@ -22,7 +25,9 @@ Binary: `umbra` (crate `umbra_cli`). Stable contract version: `umbra/report/v1`.
 - `--backend cpu|gpu|raster|gpu-raster`: select `RenderBackend` (`cpu` path tracer, `gpu` wgpu compute path tracer, `raster` CPU shadow-mapped PBR rasterizer, `gpu-raster` wgpu hardware raster preview).
 - `--post-pass <name>`: apply deterministic post-process plugin (`bloom`, `vignette`).
 - `--tonemap agx|aces|none`.
-- `--denoise`: apply deterministic edge-preserving À-Trous denoising before tonemapping.
+- `--exposure EV`: photographic exposure compensation in EV (`-20..20`), applied consistently across `cpu`, `gpu`, `raster`, and `gpu-raster`.
+- `--strict`: promote severe spatial/visibility/quality oracle issues (`SCN007`, camera inside solid, 0 visible hero geometry, penetrations, non-finite/clipped render failures) to validation errors.
+- `--denoise`: apply deterministic edge-preserving À-Trous denoising before tonemapping (`cpu` and `gpu`).
 - `--restir`: enable RIS / reservoir candidate resampling across multiple scene lights.
 - `--frame N`: evaluate keyframe animation at frame `N` before `check`, `info`, `export`, or single-frame `render`.
 - `--frames START:END`: render a deterministic frame sequence (up to `1000` frames; writes `<stem>_0000.png` or substitutes `{frame}` in `-o`) and report each frame in `render.frames`.
@@ -62,25 +67,21 @@ Agents should treat non-zero codes as hard signals and read the JSON `diagnostic
     }
   ],
   "scene": {
-    "nodes": 8,
-    "triangles": 1022,
-    "materials": 6,
-    "blas_count": 7,
-    "tlas_instances": 7,
-    "lights": 12,
+    "nodes": 9,
+    "triangles": 428,
+    "materials": 5,
+    "lights": 1,
     "camera": "main",
-    "bounds": { "min": [-4.0, 0.0, -4.0], "max": [4.0, 3.0, 4.0] }
+    "bounds": { "min": [-1.25, 0.0, -1.55], "max": [1.25, 3.0, 1.5] }
   },
   "render": {
     "backend": "cpu",
-    "width": 480,
-    "height": 270,
-    "samples": 16,
+    "width": 640,
+    "height": 480,
+    "samples": 64,
     "seed": 42,
     "tonemap": "agx",
-    "denoise": true,
-    "frame": 0.0,
-    "rays": 2073600,
+    "rays": 19660800,
     "duration_ms": 1234,
     "output": "render.png",
     "output_sha256": "..."
@@ -88,7 +89,7 @@ Agents should treat non-zero codes as hard signals and read the JSON `diagnostic
 }
 ```
 
-Example values are illustrative. Fields omitted for commands where they don't apply. `export` reports add an `export` object (`format`, `scene`, `output`, `output_sha256`, `bytes`); `pack` adds `package`; `batch` adds `batch` with per-file reports. `status` ∈ `ok | warning | error`. On parse errors, `scene` and `render` may be omitted.
+Fields omitted for commands where they don't apply. `status` ∈ `ok | warning | error`. On parse errors, `scene` and `render` may be omitted.
 
 ## Diagnostic code namespaces
 - `DSL###` — lexing/parsing/syntax

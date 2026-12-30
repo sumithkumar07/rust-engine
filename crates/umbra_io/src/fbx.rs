@@ -147,6 +147,7 @@ pub fn import_fbx(path: &str) -> Result<ImportedAsset, IoError> {
     let normals = vec![Vec3::Y; positions.len()];
     let uvs = vec![Vec2::new(0.0, 0.0); positions.len()];
     Ok(ImportedAsset {
+        lights: Vec::new(),
         meshes: vec![ImportedMesh {
             name: "fbx_mesh".into(),
             positions,

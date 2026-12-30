@@ -26,6 +26,7 @@ pub struct Framebuffer {
     pub height: u32,
     pub rgb: Vec<u8>,
     pub rays: u64,
+    pub non_finite_pixels: u64,
 }
 
 pub trait RenderBackend: Send + Sync {
@@ -41,10 +42,15 @@ pub trait RenderBackend: Send + Sync {
 pub struct CpuPathTracer;
 
 #[derive(Clone, Copy, Debug, Default)]
-struct PixelAccum {
-    color: Vec3,
-    albedo: Vec3,
-    normal: Vec3,
+pub struct PixelAccum {
+    pub color: Vec3,
+    pub albedo: Vec3,
+    pub normal: Vec3,
+}
+
+struct TraceCtx<'a> {
+    env_cdf: Option<&'a EnvCdf>,
+    has_transmissive: bool,
 }
 
 struct TraceResult {
@@ -178,6 +184,14 @@ impl RenderBackend for CpuPathTracer {
             .hdri
             .and_then(|id| scene.textures.get(id))
             .and_then(EnvCdf::build);
+        let has_transmissive = scene
+            .materials
+            .iter()
+            .any(|m| m.transmission > 0.5 && m.metallic < 0.1);
+        let ctx = TraceCtx {
+            env_cdf: env_cdf.as_ref(),
+            has_transmissive,
+        };
         let mut accum = vec![PixelAccum::default(); w * h];
 
         accum.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
@@ -202,7 +216,7 @@ impl RenderBackend for CpuPathTracer {
                     } else {
                         scene.camera.ray(ndc_x, ndc_y, aspect)
                     };
-                    let res = trace(scene, env_cdf.as_ref(), ray, settings, &mut rng);
+                    let res = trace(scene, &ctx, ray, settings, &mut rng);
                     acc_c += res.radiance.min(Vec3::splat(16.0));
                     acc_a += res.albedo;
                     acc_n += res.normal;
@@ -222,11 +236,14 @@ impl RenderBackend for CpuPathTracer {
             accum.into_iter().map(|p| p.color).collect()
         };
 
+        let non_finite_pixels = final_colors.iter().filter(|c| !c.is_finite()).count() as u64;
+        let exp_scale = 2.0f32.powf(settings.exposure.clamp(-20.0, 20.0));
+
         let mut rgb = vec![0u8; w * h * 3];
         rgb.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
             let src = &final_colors[y * w..(y + 1) * w];
             for (x, &color) in src.iter().enumerate() {
-                let mapped = tonemap(color, settings.tonemap);
+                let mapped = tonemap(color * exp_scale, settings.tonemap);
                 let base = x * 3;
                 row[base] = to_byte(mapped.x);
                 row[base + 1] = to_byte(mapped.y);
@@ -239,11 +256,12 @@ impl RenderBackend for CpuPathTracer {
             height: settings.height,
             rgb,
             rays: (w as u64) * (h as u64) * (samples as u64),
+            non_finite_pixels,
         })
     }
 }
 
-fn atrous_denoise(buf: &[PixelAccum], w: usize, h: usize) -> Vec<Vec3> {
+pub fn atrous_denoise(buf: &[PixelAccum], w: usize, h: usize) -> Vec<Vec3> {
     const KERNEL: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
     let mut curr: Vec<Vec3> = (0..w * h)
         .into_par_iter()
@@ -364,7 +382,7 @@ fn env_radiance(scene: &CompiledScene, dir: Vec3) -> Vec3 {
 
 fn trace(
     scene: &CompiledScene,
-    env_cdf: Option<&EnvCdf>,
+    ctx: &TraceCtx<'_>,
     ray: Ray,
     settings: &RenderSettings,
     rng: &mut Rng,
@@ -394,7 +412,13 @@ fn trace(
                         LightKind::Directional { direction, .. } => (-direction).normalize(),
                         _ => (lt.position - scatter_p).normalize_or(Vec3::Y),
                     };
-                    let vis = trace_shadow_transmittance(scene, scatter_p, to_l, 40.0);
+                    let vis = trace_shadow_transmittance(
+                        scene,
+                        ctx.has_transmissive,
+                        scatter_p,
+                        to_l,
+                        40.0,
+                    );
                     let trans = (-sig * 2.0).exp();
                     radiance += throughput
                         * lt.radiance
@@ -418,7 +442,7 @@ fn trace(
         let Some(hit) = hit_opt else {
             let bg = env_radiance(scene, ray.dir);
             let w_env = if bounce > 0 && !prev_was_delta {
-                if let (Some(cdf), Some(tex_id)) = (env_cdf, scene.environment.hdri) {
+                if let (Some(cdf), Some(tex_id)) = (ctx.env_cdf, scene.environment.hdri) {
                     if let Some(tex) = scene.textures.get(tex_id) {
                         power_heuristic(prev_bsdf_pdf, cdf.pdf(tex, ray.dir))
                     } else {
@@ -526,19 +550,35 @@ fn trace(
         let origin = p + sn * 1e-4;
         if !scene.lights.is_empty() {
             if settings.restir && scene.lights.len() > 1 {
-                radiance += throughput * sample_light_ris(scene, origin, sn, wo, &bsdf, rng);
+                radiance += throughput
+                    * sample_light_ris(scene, ctx.has_transmissive, origin, sn, wo, &bsdf, rng);
             } else {
                 let light_idx = rng.next_u32() as usize % scene.lights.len();
-                let direct = sample_light(scene, light_idx, origin, sn, wo, &bsdf, rng);
+                let direct = sample_light(
+                    scene,
+                    ctx.has_transmissive,
+                    light_idx,
+                    origin,
+                    sn,
+                    wo,
+                    &bsdf,
+                    rng,
+                );
                 radiance += throughput * direct * (scene.lights.len() as f32);
             }
         }
-        if let (Some(cdf), Some(tex_id)) = (env_cdf, scene.environment.hdri) {
+        if let (Some(cdf), Some(tex_id)) = (ctx.env_cdf, scene.environment.hdri) {
             if let Some(tex) = scene.textures.get(tex_id) {
                 let (wi, rad, pdf_env) = cdf.sample(tex, rng.next_f32(), rng.next_f32());
                 let cos_i = sn.dot(wi);
                 if cos_i > 1e-4 {
-                    let vis = trace_shadow_transmittance(scene, origin, wi, f32::MAX);
+                    let vis = trace_shadow_transmittance(
+                        scene,
+                        ctx.has_transmissive,
+                        origin,
+                        wi,
+                        f32::MAX,
+                    );
                     if vis.max_elem() > 1e-5 {
                         let (f, pdf_bsdf) = eval_bsdf(wo, wi, sn, &bsdf);
                         let w_env = power_heuristic(pdf_env, pdf_bsdf);
@@ -664,6 +704,27 @@ fn sample_surface(
     sn: Vec3,
     wo: Vec3,
 ) -> (Bsdf, Vec3, Vec3, Vec3) {
+    if mat.base_texture.is_none()
+        && mat.roughness_texture.is_none()
+        && mat.metallic_texture.is_none()
+        && mat.emission_texture.is_none()
+        && mat.normal_texture.is_none()
+        && mat.graph.is_none()
+    {
+        let emission = mat.radiance();
+        return (
+            Bsdf::from_params(
+                mat.base,
+                mat.metallic,
+                mat.roughness,
+                mat.clearcoat,
+                mat.clearcoat_roughness,
+            ),
+            emission,
+            sn,
+            mat.base,
+        );
+    }
     let uv = Vec2::new(
         tri.uv0.x * (1.0 - hit_u - hit_v) + tri.uv1.x * hit_u + tri.uv2.x * hit_v,
         tri.uv0.y * (1.0 - hit_u - hit_v) + tri.uv1.y * hit_u + tri.uv2.y * hit_v,
@@ -841,12 +902,28 @@ fn intersect_scene(scene: &CompiledScene, ray: Ray, max_dist: f32) -> Option<Sce
     }
 }
 
+fn intersect_scene_any(scene: &CompiledScene, ray: Ray, max_dist: f32) -> bool {
+    if scene.use_tlas {
+        scene.tlas.intersect_any(&scene.blases, ray, max_dist)
+    } else {
+        scene.bvh.intersect_any(&scene.triangles, ray, max_dist)
+    }
+}
+
 fn trace_shadow_transmittance(
     scene: &CompiledScene,
+    has_transmissive: bool,
     mut origin: Vec3,
     wi: Vec3,
     mut max_dist: f32,
 ) -> Vec3 {
+    if !has_transmissive {
+        return if intersect_scene_any(scene, Ray::new(origin, wi), max_dist) {
+            Vec3::ZERO
+        } else {
+            Vec3::ONE
+        };
+    }
     let mut transmittance = Vec3::ONE;
     for _ in 0..4 {
         let Some(hit) = intersect_scene(scene, Ray::new(origin, wi), max_dist) else {
@@ -882,6 +959,7 @@ fn uniform_sphere(u1: f32, u2: f32) -> Vec3 {
 
 fn sample_light_ris(
     scene: &CompiledScene,
+    has_transmissive: bool,
     p: Vec3,
     n: Vec3,
     wo: Vec3,
@@ -916,11 +994,13 @@ fn sample_light_ris(
         return Vec3::ZERO;
     }
     let ris_weight = w_sum / ((m as f32) * sel_target);
-    sample_light(scene, sel_idx, p, n, wo, bsdf, rng) * ris_weight
+    sample_light(scene, has_transmissive, sel_idx, p, n, wo, bsdf, rng) * ris_weight
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sample_light(
     scene: &CompiledScene,
+    has_transmissive: bool,
     idx: usize,
     p: Vec3,
     n: Vec3,
@@ -1022,13 +1102,8 @@ fn sample_light(
             let r = (1.0 - z * z).max(0.0).sqrt();
             let phi = 2.0 * std::f32::consts::PI * rng.next_f32();
             let wi = onb.to_world(Vec3::new(r * phi.cos(), r * phi.sin(), z));
-            let solid = 2.0 * std::f32::consts::PI * (1.0 - max_cos);
-            let rad = if solid > 1e-4 {
-                light.radiance / solid
-            } else {
-                light.radiance
-            };
-            (wi, rad, 1.0, 0.0, f32::MAX, false)
+            // Irradiance over the cone integrates to `light.radiance`; L / pdf cancels the cone solid angle.
+            (wi, light.radiance, 1.0, 0.0, f32::MAX, false)
         }
     };
 
@@ -1036,7 +1111,7 @@ fn sample_light(
     if cos_i <= 1e-4 || shadow_max <= 0.0 {
         return Vec3::ZERO;
     }
-    let vis = trace_shadow_transmittance(scene, p, wi, shadow_max);
+    let vis = trace_shadow_transmittance(scene, has_transmissive, p, wi, shadow_max);
     if vis.max_elem() <= 1e-5 {
         return Vec3::ZERO;
     }
@@ -1455,5 +1530,53 @@ mod tests {
         assert_eq!(a.rgb, b.rgb);
         let mean: f64 = a.rgb.iter().map(|&v| v as f64).sum::<f64>() / a.rgb.len() as f64;
         assert!(mean > 20.0 && mean < 250.0, "phase4 mean {mean}");
+    }
+
+    #[test]
+    fn atrous_denoiser_improves_psnr_against_reference() {
+        let cornell_src = include_str!("../../../examples/cornell.umbra");
+        let doc = umbra_dsl::parse(cornell_src).unwrap();
+        let (graph, _) = build_from_document(&doc);
+        let scene = compile(&graph).unwrap();
+
+        let mut base = scene.render.clone();
+        base.width = 96;
+        base.height = 54;
+        base.seed = 42;
+
+        let mut s_noisy = base.clone();
+        s_noisy.samples = 8;
+        s_noisy.denoise = false;
+        let noisy = CpuPathTracer.render(&scene, &s_noisy).unwrap();
+
+        let mut s_den = base.clone();
+        s_den.samples = 8;
+        s_den.denoise = true;
+        let denoised = CpuPathTracer.render(&scene, &s_den).unwrap();
+
+        let mut s_ref = base;
+        s_ref.samples = 128;
+        s_ref.denoise = false;
+        let reference = CpuPathTracer.render(&scene, &s_ref).unwrap();
+
+        let psnr = |img: &[u8]| -> f64 {
+            let mse = img
+                .iter()
+                .zip(&reference.rgb)
+                .map(|(&a, &b)| {
+                    let d = a as f64 - b as f64;
+                    d * d
+                })
+                .sum::<f64>()
+                / reference.rgb.len() as f64;
+            10.0 * (255.0_f64 * 255.0_f64 / mse.max(1e-9)).log10()
+        };
+
+        let p_noisy = psnr(&noisy.rgb);
+        let p_den = psnr(&denoised.rgb);
+        assert!(
+            p_den > p_noisy + 2.0,
+            "expected À-Trous denoiser to raise PSNR: noisy={p_noisy:.2}dB, denoised={p_den:.2}dB"
+        );
     }
 }

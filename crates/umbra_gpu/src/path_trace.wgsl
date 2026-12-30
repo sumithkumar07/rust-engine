@@ -9,6 +9,8 @@ struct Params {
     focus_distance: f32,
     env_color: vec3<f32>,
     env_strength: f32,
+    sun_dir: vec3<f32>,
+    turbidity: f32,
     width: u32,
     height: u32,
     samples: u32,
@@ -20,12 +22,19 @@ struct Params {
     tri_count: u32,
     hdri_tex_id: i32,
     has_ortho: u32,
+    env_sky: u32,
     mat_offset: u32,
     light_offset: u32,
     tex_meta_offset: u32,
     tex_pix_offset: u32,
+    mat_node_offset: u32,
+    fog_density: f32,
+    denoise_mode: u32,
+    restir_mode: u32,
     sample_start: u32,
     chunk_samples: u32,
+    pad_a: u32,
+    pad_b: u32,
 };
 
 struct BvhNode {
@@ -61,7 +70,8 @@ struct Material {
     ior: f32,
     rough_metal_cc_ccr: vec4<f32>, // x: roughness, y: metallic, z: clearcoat, w: clearcoat_roughness
     trans_flags: vec4<f32>,        // x: transmission, y: base_tex, z: rough_tex, w: metal_tex
-    tex_extra: vec4<f32>,          // x: normal_tex, y: emission_tex, z: emission_strength, w: 0
+    tex_extra: vec4<f32>,          // x: normal_tex, y: emission_tex, z: emission_strength, w: dispersion
+    graph_meta: vec4<f32>,         // x: start_v4, y: count, z/w: 0
 };
 
 struct Light {
@@ -79,7 +89,7 @@ struct Light {
 @group(0) @binding(4) var<storage, read_write> accum_pixels: array<vec4<f32>>;
 
 fn load_mat(id: u32) -> Material {
-    let b = params.mat_offset + id * 5u;
+    let b = params.mat_offset + id * 6u;
     let c0 = scene_data[b];
     let c1 = scene_data[b + 1u];
     return Material(
@@ -90,6 +100,7 @@ fn load_mat(id: u32) -> Material {
         scene_data[b + 2u],
         scene_data[b + 3u],
         scene_data[b + 4u],
+        scene_data[b + 5u],
     );
 }
 
@@ -129,6 +140,14 @@ fn safe_norm(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     return fallback;
 }
 
+fn tex_at(offset: u32, width: u32, height: u32, ix: i32, iy: i32) -> vec4<f32> {
+    let iw = i32(width);
+    let ih = i32(height);
+    let ux = u32(((ix % iw) + iw) % iw);
+    let uy = u32(((iy % ih) + ih) % ih);
+    return scene_data[params.tex_pix_offset + offset + uy * width + ux];
+}
+
 fn sample_tex(tex_idx: i32, uv: vec2<f32>) -> vec4<f32> {
     if tex_idx < 0 {
         return vec4<f32>(1.0);
@@ -140,21 +159,244 @@ fn sample_tex(tex_idx: i32, uv: vec2<f32>) -> vec4<f32> {
     if width == 0u || height == 0u {
         return vec4<f32>(1.0);
     }
-    let u = fract(uv.x);
-    let v = fract(1.0 - uv.y);
-    let x = min(u32(u * f32(width)), width - 1u);
-    let y = min(u32(v * f32(height)), height - 1u);
-    return scene_data[params.tex_pix_offset + offset + y * width + x];
+    let u = uv.x - floor(uv.x);
+    let vv = 1.0 - uv.y;
+    let v = vv - floor(vv);
+    let fx = u * f32(width) - 0.5;
+    let fy = v * f32(height) - 0.5;
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let c00 = tex_at(offset, width, height, x0, y0);
+    let c10 = tex_at(offset, width, height, x0 + 1, y0);
+    let c01 = tex_at(offset, width, height, x0, y0 + 1);
+    let c11 = tex_at(offset, width, height, x0 + 1, y0 + 1);
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+fn eval_physical_sky(dir: vec3<f32>, sun_dir: vec3<f32>, turbidity: f32) -> vec3<f32> {
+    let d = safe_norm(dir, vec3<f32>(0.0, 1.0, 0.0));
+    let s = safe_norm(sun_dir, vec3<f32>(0.0, 1.0, 0.0));
+    let elev = max(d.y, 0.0);
+    let horizon = pow(1.0 - elev, 4.0);
+    let zenith = vec3<f32>(0.14, 0.34, 0.85) * (1.0 / (0.6 + 0.15 * turbidity));
+    let haze = vec3<f32>(0.65, 0.72, 0.82) * (0.22 * turbidity);
+    let rayleigh = zenith * (1.0 - horizon) + haze * horizon;
+    let cos_sun = clamp(dot(d, s), -1.0, 1.0);
+    let g = 0.76;
+    let mie = ((1.0 - g * g) / max(pow(1.0 + g * g - 2.0 * g * cos_sun, 1.5), 1e-4)) * 0.08;
+    let sun_glow = vec3<f32>(1.0, 0.9, 0.75) * mie;
+    var sun_disk = vec3<f32>(0.0);
+    if cos_sun > 0.9994 {
+        sun_disk = vec3<f32>(14.0, 12.5, 9.5);
+    }
+    if d.y < 0.0 {
+        return vec3<f32>(0.08, 0.075, 0.07) * max(1.0 + d.y * 0.5, 0.2);
+    }
+    return max(rayleigh + sun_glow + sun_disk, vec3<f32>(0.0));
 }
 
 fn env_radiance(dir: vec3<f32>) -> vec3<f32> {
+    if params.env_sky != 0u {
+        return eval_physical_sky(dir, params.sun_dir, params.turbidity) * params.env_color * params.env_strength;
+    }
     if params.hdri_tex_id >= 0 {
         let u = atan2(dir.z, dir.x) / (2.0 * PI) + 0.5;
-        let v = 1.0 - acos(clamp(dir.y, -1.0, 1.0)) / PI;
+        let v = asin(clamp(dir.y, -1.0, 1.0)) / PI + 0.5;
         let c = sample_tex(params.hdri_tex_id, vec2<f32>(u, v)).xyz;
         return c * params.env_color * params.env_strength;
     }
     return params.env_color * params.env_strength;
+}
+
+// Procedural material-node noise matching umbra_scene::material_nodes.
+fn hash3(x: i32, y: i32, z: i32) -> f32 {
+    var h = (u32(x) * 374761393u) ^ (u32(y) * 668265263u) ^ (u32(z) * 2147483647u);
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return f32((h ^ (h >> 16u)) & 0x00ffffffu) / 16777215.0;
+}
+
+fn value_noise_3d(p: vec3<f32>) -> f32 {
+    let f = floor(p);
+    let ix = i32(f.x);
+    let iy = i32(f.y);
+    let iz = i32(f.z);
+    let t = clamp(p - f, vec3<f32>(0.0), vec3<f32>(1.0));
+    let s = t * t * (vec3<f32>(3.0) - 2.0 * t);
+
+    let c000 = hash3(ix, iy, iz);
+    let c100 = hash3(ix + 1, iy, iz);
+    let c010 = hash3(ix, iy + 1, iz);
+    let c110 = hash3(ix + 1, iy + 1, iz);
+    let c001 = hash3(ix, iy, iz + 1);
+    let c101 = hash3(ix + 1, iy, iz + 1);
+    let c011 = hash3(ix, iy + 1, iz + 1);
+    let c111 = hash3(ix + 1, iy + 1, iz + 1);
+
+    let x00 = mix(c000, c100, s.x);
+    let x10 = mix(c010, c110, s.x);
+    let x01 = mix(c001, c101, s.x);
+    let x11 = mix(c011, c111, s.x);
+    return mix(mix(x00, x10, s.y), mix(x01, x11, s.y), s.z);
+}
+
+fn fbm_3d(p_in: vec3<f32>, octaves_in: u32) -> f32 {
+    let oct = clamp(octaves_in, 1u, 8u);
+    var p = p_in;
+    var sum = 0.0;
+    var amp = 0.5;
+    var norm = 0.0;
+    for (var i = 0u; i < oct; i += 1u) {
+        sum += amp * value_noise_3d(p);
+        norm += amp;
+        p = p * 2.03 + vec3<f32>(13.7, 7.1, 19.3);
+        amp *= 0.5;
+    }
+    if norm > 0.0 {
+        return clamp(sum / norm, 0.0, 1.0);
+    }
+    return 0.0;
+}
+
+fn voronoi_3d(p: vec3<f32>) -> f32 {
+    let ix = i32(floor(p.x));
+    let iy = i32(floor(p.y));
+    let iz = i32(floor(p.z));
+    var min_d2 = 9.0;
+    for (var dz = -1; dz <= 1; dz += 1) {
+        for (var dy = -1; dy <= 1; dy += 1) {
+            for (var dx = -1; dx <= 1; dx += 1) {
+                let cx = ix + dx;
+                let cy = iy + dy;
+                let cz = iz + dz;
+                let jx = hash3(cx, cy, cz);
+                let jy = hash3(cx + 17, cy + 31, cz + 7);
+                let jz = hash3(cx + 43, cy + 11, cz + 59);
+                let diff = vec3<f32>(f32(cx) + jx, f32(cy) + jy, f32(cz) + jz) - p;
+                min_d2 = min(min_d2, dot(diff, diff));
+            }
+        }
+    }
+    return clamp(sqrt(min_d2), 0.0, 1.0);
+}
+
+fn eval_pattern_scalar(kind: u32, p: vec3<f32>, scale: f32, octaves: u32, distortion: f32) -> f32 {
+    let q = p * max(scale, 1e-4);
+    if kind == 0u {
+        let s = i32(floor(q.x + 1e-4)) + i32(floor(q.y + 1e-4)) + i32(floor(q.z + 1e-4));
+        return select(1.0, 0.0, (s & 1) == 0);
+    }
+    if kind == 1u {
+        return fbm_3d(q, octaves);
+    }
+    if kind == 2u {
+        let phase = q.x + distortion * (fbm_3d(q, octaves) * 2.0 - 1.0);
+        return 0.5 + 0.5 * sin(phase * PI);
+    }
+    return voronoi_3d(q);
+}
+
+struct SurfProps {
+    base: vec3<f32>,
+    rough: f32,
+    metal: f32,
+    emission: vec3<f32>,
+    normal: vec3<f32>,
+};
+
+fn eval_mat_graph(mat: Material, p: vec3<f32>, wo: vec3<f32>, props_in: SurfProps) -> SurfProps {
+    var s = props_in;
+    let count = u32(mat.graph_meta.y + 0.5);
+    if count == 0u {
+        return s;
+    }
+    var cursor = params.mat_node_offset + u32(mat.graph_meta.x + 0.5);
+    for (var ni = 0u; ni < count; ni += 1u) {
+        let h = scene_data[cursor];
+        let op = u32(h.x + 0.5);
+        let slot = u32(h.y + 0.5);
+        if op == 0u {
+            let v1 = scene_data[cursor + 1u];
+            let v2 = scene_data[cursor + 2u];
+            let kind = u32(h.z + 0.5);
+            let t = eval_pattern_scalar(kind, p, h.w, u32(v1.x + 0.5), v1.y);
+            let ca = vec3<f32>(v1.z, v1.w, v2.x);
+            let cb = vec3<f32>(v2.y, v2.z, v2.w);
+            let col = mix(ca, cb, t);
+            if slot == 0u { s.base = col; }
+            else if slot == 3u { s.emission = col; }
+            else if slot == 1u { s.rough = clamp((col.x + col.y + col.z) / 3.0, 0.04, 1.0); }
+            else if slot == 2u { s.metal = clamp((col.x + col.y + col.z) / 3.0, 0.0, 1.0); }
+            cursor += 3u;
+        } else if op == 1u {
+            let sc = scene_data[cursor + 1u];
+            let n_stops = u32(sc.x + 0.5);
+            if n_stops > 0u {
+                let t = fbm_3d(p * max(h.w, 1e-4), u32(h.z + 0.5));
+                let first = scene_data[cursor + 2u];
+                let last = scene_data[cursor + 1u + n_stops];
+                var col = first.yzw;
+                if t >= last.x {
+                    col = last.yzw;
+                } else if n_stops > 1u && t > first.x {
+                    for (var k = 0u; k + 1u < n_stops; k += 1u) {
+                        let st0 = scene_data[cursor + 2u + k];
+                        let st1 = scene_data[cursor + 3u + k];
+                        if t >= st0.x && t <= st1.x {
+                            let f = clamp((t - st0.x) / max(st1.x - st0.x, 1e-6), 0.0, 1.0);
+                            col = mix(st0.yzw, st1.yzw, f);
+                            break;
+                        }
+                    }
+                }
+                if slot == 0u { s.base = col; }
+                else if slot == 3u { s.emission = col; }
+            }
+            cursor += 2u + n_stops;
+        } else if op == 2u {
+            let v1 = scene_data[cursor + 1u];
+            let v2 = scene_data[cursor + 2u];
+            let f0_val = pow((1.0 - h.z) / (1.0 + h.z), 2.0);
+            let cos_t = clamp(dot(props_in.normal, wo), 0.0, 1.0);
+            let f = clamp(f0_val + (1.0 - f0_val) * pow(1.0 - cos_t, 5.0), 0.0, 1.0);
+            let ca = vec3<f32>(v1.z, v1.w, v2.x);
+            let cb = vec3<f32>(v2.y, v2.z, v2.w);
+            let col = mix(ca, cb, f);
+            if slot == 0u { s.base = col; }
+            else if slot == 3u { s.emission = col; }
+            cursor += 3u;
+        } else if op == 3u {
+            let v1 = scene_data[cursor + 1u];
+            let kind = u32(h.z + 0.5);
+            let t = eval_pattern_scalar(kind, p, h.w, u32(v1.x + 0.5), 2.0);
+            let val = mix(v1.y, v1.z, t);
+            if slot == 1u { s.rough = clamp(val, 0.04, 1.0); }
+            else if slot == 2u { s.metal = clamp(val, 0.0, 1.0); }
+            else if slot == 0u { s.base = vec3<f32>(max(val, 0.0)); }
+            else if slot == 3u { s.emission = vec3<f32>(max(val, 0.0)); }
+            cursor += 2u;
+        } else {
+            let v1 = scene_data[cursor + 1u];
+            let kind = u32(h.z + 0.5);
+            let oct = u32(v1.x + 0.5);
+            let eps = 0.002;
+            let hx = eval_pattern_scalar(kind, p + vec3<f32>(eps, 0.0, 0.0), h.w, oct, 2.0)
+                   - eval_pattern_scalar(kind, p - vec3<f32>(eps, 0.0, 0.0), h.w, oct, 2.0);
+            let hy = eval_pattern_scalar(kind, p + vec3<f32>(0.0, eps, 0.0), h.w, oct, 2.0)
+                   - eval_pattern_scalar(kind, p - vec3<f32>(0.0, eps, 0.0), h.w, oct, 2.0);
+            let hz = eval_pattern_scalar(kind, p + vec3<f32>(0.0, 0.0, eps), h.w, oct, 2.0)
+                   - eval_pattern_scalar(kind, p - vec3<f32>(0.0, 0.0, eps), h.w, oct, 2.0);
+            let grad = vec3<f32>(hx, hy, hz) * (v1.y / (2.0 * eps));
+            let tang = grad - props_in.normal * dot(props_in.normal, grad);
+            let pert = safe_norm(props_in.normal - tang, s.normal);
+            if dot(pert, wo) > 0.05 {
+                s.normal = pert;
+            }
+            cursor += 2u;
+        }
+    }
+    return s;
 }
 
 fn aabb_hit(bmin: vec3<f32>, bmax: vec3<f32>, orig: vec3<f32>, inv_dir: vec3<f32>, t_max: f32) -> bool {
@@ -355,30 +597,83 @@ fn shadow_transmittance(orig_in: vec3<f32>, wi: vec3<f32>, max_dist_in: f32) -> 
     return vec3<f32>(0.0);
 }
 
-fn aces(x: f32) -> f32 {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-}
+fn eval_nee_light(
+    l_idx: u32,
+    origin_off: vec3<f32>,
+    sn: vec3<f32>,
+    wo: vec3<f32>,
+    bsdf: Bsdf,
+    rng: ptr<function, u32>,
+) -> vec3<f32> {
+    let lt = load_light(l_idx);
+    let kind = u32(lt.kind_pos.x + 0.5);
+    var wi = vec3<f32>(0.0, 1.0, 0.0);
+    var geom = 1.0;
+    var pdf_l = 0.0;
+    var sh_max = 1e30;
+    var use_mis = false;
 
-fn agx(x_in: vec3<f32>) -> vec3<f32> {
-    let x = max(x_in, vec3<f32>(0.0));
-    var v = vec3<f32>(
-        0.842479 * x.x + 0.078434 * x.y + 0.079224 * x.z,
-        0.042328 * x.x + 0.878469 * x.y + 0.079166 * x.z,
-        0.042376 * x.x + 0.078434 * x.y + 0.879143 * x.z
-    );
-    v = clamp((log2(v + vec3<f32>(1e-6)) + 12.47393) / 16.5, vec3<f32>(0.0), vec3<f32>(1.0));
-    let v2 = v * v;
-    let v3 = v2 * v;
-    let v4 = v2 * v2;
-    let v5 = v4 * v;
-    let v6 = v3 * v3;
-    let p = 15.5 * v6 - 40.14 * v5 + 31.96 * v4 - 6.868 * v3 + 0.4298 * v2 + 0.1191 * v - 0.00232;
-    let out = vec3<f32>(
-        1.196879 * p.x - 0.052897 * p.y - 0.052972 * p.z,
-        -0.098021 * p.x + 1.151903 * p.y - 0.098043 * p.z,
-        -0.099030 * p.x - 0.098961 * p.y + 1.151074 * p.z
-    );
-    return pow(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    if kind == 4u {
+        wi = safe_norm(-lt.dir_power.xyz, vec3<f32>(0.0, 1.0, 0.0));
+    } else if kind == 3u {
+        let to_l = lt.kind_pos.yzw - origin_off;
+        let d2 = max(dot(to_l, to_l), 1e-6);
+        let dist = sqrt(d2);
+        wi = to_l / dist;
+        geom = 1.0 / d2;
+        sh_max = dist - 2e-4;
+    } else {
+        let u1 = pcg_next(rng);
+        let u2 = pcg_next(rng);
+        var sp = lt.kind_pos.yzw;
+        if kind == 0u {
+            sp = lt.kind_pos.yzw + lt.u_pad.xyz * (u1 - 0.5) + lt.v_pad.xyz * (u2 - 0.5);
+        } else if kind == 1u {
+            let rr = sqrt(u1);
+            let ph = 2.0 * PI * u2;
+            sp = lt.kind_pos.yzw + lt.u_pad.xyz * (rr * cos(ph)) + lt.v_pad.xyz * (rr * sin(ph));
+        } else {
+            let su = sqrt(u1);
+            let b1 = 1.0 - su;
+            let b2 = u2 * su;
+            sp = lt.kind_pos.yzw + lt.u_pad.xyz * b1 + lt.v_pad.xyz * b2;
+        }
+        let to_l = sp - origin_off;
+        let d2 = max(dot(to_l, to_l), 1e-8);
+        let dist = sqrt(d2);
+        wi = to_l / dist;
+        let ln = lt.dir_power.xyz;
+        var cos_l = dot(ln, -wi);
+        if kind == 2u {
+            cos_l = abs(cos_l);
+        } else {
+            cos_l = max(cos_l, 0.0);
+        }
+        let area = max(lt.dir_power.w, 1e-8);
+        if cos_l > 1e-5 && dist > 2e-4 {
+            pdf_l = d2 / (f32(params.light_count) * area * cos_l);
+            geom = area * cos_l / d2;
+            sh_max = dist - 2e-4;
+            use_mis = true;
+        } else {
+            sh_max = -1.0;
+        }
+    }
+
+    let cos_i = dot(sn, wi);
+    if cos_i <= 1e-4 || sh_max <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let vis = shadow_transmittance(origin_off, wi, sh_max);
+    if max(vis.x, max(vis.y, vis.z)) <= 1e-5 {
+        return vec3<f32>(0.0);
+    }
+    let fp = eval_bsdf_rgb(wo, wi, sn, bsdf);
+    var w_mis = 1.0;
+    if use_mis {
+        w_mis = power_heuristic(pdf_l, fp.w);
+    }
+    return fp.xyz * lt.color_area.xyz * vis * (cos_i * geom * w_mis);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -389,6 +684,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let aspect = f32(params.width) / f32(params.height);
     let spp_chunk = max(params.chunk_samples, 1u);
     var acc = vec3<f32>(0.0);
+    var acc_a = vec3<f32>(0.0);
+    var acc_n = vec3<f32>(0.0);
 
     for (var local_s = 0u; local_s < spp_chunk; local_s += 1u) {
         let s = params.sample_start + local_s;
@@ -423,11 +720,51 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var rad = vec3<f32>(0.0);
         var prev_pdf = 0.0;
         var prev_delta = false;
+        var first_a = vec3<f32>(0.0);
+        var first_n = vec3<f32>(0.0, 1.0, 0.0);
 
         for (var bounce = 0u; bounce <= params.max_bounces; bounce += 1u) {
             var hit: Hit;
-            if !intersect_bvh(orig, dir, 1e30, &hit) {
-                rad += throughput * env_radiance(dir);
+            let has_hit = intersect_bvh(orig, dir, 1e30, &hit);
+            if params.fog_density > 1e-6 {
+                let sig = params.fog_density;
+                let hit_dist = select(50.0, hit.t, has_hit);
+                let t_free = -log(max(pcg_next(&rng), 1e-6)) / sig;
+                if t_free < hit_dist {
+                    let scatter_p = orig + dir * t_free;
+                    let phase = 1.0 / (4.0 * PI);
+                    throughput *= vec3<f32>(0.85);
+                    if params.light_count > 0u {
+                        let li = u32(pcg_next(&rng) * f32(params.light_count)) % params.light_count;
+                        let lt = load_light(li);
+                        let kind = u32(lt.kind_pos.x + 0.5);
+                        var to_l = safe_norm(lt.kind_pos.yzw - scatter_p, vec3<f32>(0.0, 1.0, 0.0));
+                        if kind == 4u {
+                            to_l = safe_norm(-lt.dir_power.xyz, vec3<f32>(0.0, 1.0, 0.0));
+                        }
+                        let vis = shadow_transmittance(scatter_p, to_l, 40.0);
+                        let trans = exp(-sig * 2.0);
+                        let fog_rad = select(lt.color_area.xyz, lt.u_pad.xyz, kind == 3u);
+                        rad += throughput * fog_rad * vis * (phase * trans * f32(params.light_count));
+                    } else if params.env_sky != 0u {
+                        rad += throughput * eval_physical_sky(vec3<f32>(0.0, 1.0, 0.0), params.sun_dir, params.turbidity) * (phase * params.env_strength);
+                    }
+                    let z_s = 1.0 - 2.0 * pcg_next(&rng);
+                    let r_s = sqrt(max(0.0, 1.0 - z_s * z_s));
+                    let ph_s = 2.0 * PI * pcg_next(&rng);
+                    dir = vec3<f32>(r_s * cos(ph_s), z_s, r_s * sin(ph_s));
+                    orig = scatter_p;
+                    prev_delta = true;
+                    continue;
+                }
+            }
+            if !has_hit {
+                let bg = env_radiance(dir);
+                if bounce == 0u {
+                    first_a = min(bg, vec3<f32>(1.0));
+                    first_n = -dir;
+                }
+                rad += throughput * bg;
                 break;
             }
             let tri = tris[hit.tri_id];
@@ -459,7 +796,39 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             var emission = mat.emission;
             if mat.tex_extra.y >= 0.0 {
-                emission = sample_tex(i32(mat.tex_extra.y), uv).xyz * mat.tex_extra.z;
+                emission *= sample_tex(i32(mat.tex_extra.y), uv).xyz;
+            }
+            if mat.tex_extra.x >= 0.0 {
+                let nc = sample_tex(i32(mat.tex_extra.x), uv).xyz * 2.0 - vec3<f32>(1.0);
+                let ts = safe_norm(nc, vec3<f32>(0.0, 0.0, 1.0));
+                let du1 = tri.uv1.x - tri.uv0.x;
+                let dv1 = tri.uv1.y - tri.uv0.y;
+                let du2 = tri.uv2.x - tri.uv0.x;
+                let dv2 = tri.uv2.y - tri.uv0.y;
+                let det = du1 * dv2 - du2 * dv1;
+                if abs(det) > 1e-8 {
+                    let inv = 1.0 / det;
+                    let t_raw = (tri.e1 * dv2 - tri.e2 * dv1) * inv;
+                    let b_raw = (tri.e2 * du1 - tri.e1 * du2) * inv;
+                    let t_vec = safe_norm(t_raw - sn * dot(sn, t_raw), onb_to_world(sn, vec3<f32>(1.0, 0.0, 0.0)));
+                    let b_vec = safe_norm(b_raw - sn * dot(b_raw, sn) - t_vec * dot(t_vec, b_raw), cross(sn, t_vec));
+                    let mapped = safe_norm(t_vec * ts.x + b_vec * ts.y + sn * ts.z, sn);
+                    if dot(mapped, wo) > 0.05 {
+                        sn = mapped;
+                    }
+                }
+            }
+            if mat.graph_meta.y > 0.5 {
+                let gs = eval_mat_graph(mat, p, wo, SurfProps(base, rough, metal, emission, sn));
+                base = gs.base;
+                rough = gs.rough;
+                metal = gs.metal;
+                emission = gs.emission;
+                sn = gs.normal;
+            }
+            if bounce == 0u {
+                first_a = base;
+                first_n = sn;
             }
 
             if max(emission.x, max(emission.y, emission.z)) > 1e-4 && entering {
@@ -473,10 +842,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
 
             if mat.trans_flags.x > 0.0 && pcg_next(&rng) < mat.trans_flags.x {
-                let eta = select(mat.ior, 1.0 / mat.ior, entering);
+                var base_ior = mat.ior;
+                if mat.tex_extra.w > 1e-4 {
+                    let ch = u32(pcg_next(&rng) * 3.0) % 3u;
+                    var shift = 0.0;
+                    if ch == 0u { shift = -0.03 * mat.tex_extra.w; throughput *= vec3<f32>(3.0, 0.0, 0.0); }
+                    else if ch == 1u { throughput *= vec3<f32>(0.0, 3.0, 0.0); }
+                    else { shift = 0.04 * mat.tex_extra.w; throughput *= vec3<f32>(0.0, 0.0, 3.0); }
+                    base_ior = max(1.01, base_ior + shift);
+                }
+                let eta = select(base_ior, 1.0 / base_ior, entering);
                 var h_vec = sn;
                 if rough > 0.06 {
-                    h_vec = sample_ggx(sn, rough * rough, pcg_next(&rng), pcg_next(&rng));
+                    let mh = sample_ggx(sn, rough * rough, pcg_next(&rng), pcg_next(&rng));
+                    if dot(mh, wo) > 0.0 {
+                        h_vec = mh;
+                    }
                 }
                 let cos_i = clamp(dot(wo, h_vec), 0.0, 1.0);
                 let sin2_t = eta * eta * max(0.0, 1.0 - cos_i * cos_i);
@@ -514,73 +895,39 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             let origin_off = p + sn * 1e-4;
             if params.light_count > 0u {
-                let l_idx = rng % params.light_count;
-                let lt = load_light(l_idx);
-                let kind = u32(lt.kind_pos.x + 0.5);
-                var wi = vec3<f32>(0.0, 1.0, 0.0);
-                var geom = 1.0;
-                var pdf_l = 0.0;
-                var sh_max = 1e30;
-                var use_mis = false;
-
-                if kind == 4u {
-                    wi = safe_norm(-lt.dir_power.xyz, vec3<f32>(0.0, 1.0, 0.0));
-                } else if kind == 3u {
-                    let to_l = lt.kind_pos.yzw - origin_off;
-                    let d2 = max(dot(to_l, to_l), 1e-6);
-                    let dist = sqrt(d2);
-                    wi = to_l / dist;
-                    geom = 1.0 / d2;
-                    sh_max = dist - 2e-4;
-                } else {
-                    let u1 = pcg_next(&rng);
-                    let u2 = pcg_next(&rng);
-                    var sp = lt.kind_pos.yzw;
-                    if kind == 0u {
-                        sp = lt.kind_pos.yzw + lt.u_pad.xyz * (u1 - 0.5) + lt.v_pad.xyz * (u2 - 0.5);
-                    } else if kind == 1u {
-                        let rr = sqrt(u1);
-                        let ph = 2.0 * PI * u2;
-                        sp = lt.kind_pos.yzw + lt.u_pad.xyz * (rr * cos(ph)) + lt.v_pad.xyz * (rr * sin(ph));
-                    } else {
-                        let su = sqrt(u1);
-                        let b1 = 1.0 - su;
-                        let b2 = u2 * su;
-                        sp = lt.kind_pos.yzw + lt.u_pad.xyz * b1 + lt.v_pad.xyz * b2;
-                    }
-                    let to_l = sp - origin_off;
-                    let d2 = max(dot(to_l, to_l), 1e-8);
-                    let dist = sqrt(d2);
-                    wi = to_l / dist;
-                    let ln = lt.dir_power.xyz;
-                    var cos_l = dot(ln, -wi);
-                    if kind == 2u {
-                        cos_l = abs(cos_l);
-                    } else {
-                        cos_l = max(cos_l, 0.0);
-                    }
-                    let area = max(lt.dir_power.w, 1e-8);
-                    if cos_l > 1e-5 && dist > 2e-4 {
-                        pdf_l = d2 / (f32(params.light_count) * area * cos_l);
-                        geom = area * cos_l / d2;
-                        sh_max = dist - 2e-4;
-                        use_mis = true;
-                    } else {
-                        sh_max = -1.0;
-                    }
-                }
-
-                let cos_i = dot(sn, wi);
-                if cos_i > 1e-4 && sh_max > 0.0 {
-                    let vis = shadow_transmittance(origin_off, wi, sh_max);
-                    if max(vis.x, max(vis.y, vis.z)) > 1e-5 {
-                        let fp = eval_bsdf_rgb(wo, wi, sn, bsdf);
-                        var w_mis = 1.0;
-                        if use_mis {
-                            w_mis = power_heuristic(pdf_l, fp.w);
+                if params.restir_mode != 0u && params.light_count > 1u {
+                    let m = min(params.light_count, 6u);
+                    var w_sum = 0.0;
+                    var sel_idx = 0u;
+                    var sel_target = 0.0;
+                    for (var k = 0u; k < m; k += 1u) {
+                        let ci = u32(pcg_next(&rng) * f32(params.light_count)) % params.light_count;
+                        let lt = load_light(ci);
+                        let kind = u32(lt.kind_pos.x + 0.5);
+                        var to_l = safe_norm(lt.kind_pos.yzw - origin_off, vec3<f32>(0.0, 1.0, 0.0));
+                        let diff_v = lt.kind_pos.yzw - origin_off;
+                        var dist2 = max(dot(diff_v, diff_v), 0.05);
+                        if kind == 4u {
+                            to_l = safe_norm(-lt.dir_power.xyz, vec3<f32>(0.0, 1.0, 0.0));
+                            dist2 = 1.0;
                         }
-                        rad += throughput * fp.xyz * lt.color_area.xyz * vis * (cos_i * geom * w_mis) * f32(params.light_count);
+                        let cos_ci = max(dot(sn, to_l), 0.0);
+                        let rad_c = lt.color_area.xyz;
+                        let p_hat = max((rad_c.x + rad_c.y + rad_c.z) * cos_ci / dist2, 1e-6);
+                        let w_cand = p_hat * f32(params.light_count);
+                        w_sum += w_cand;
+                        if pcg_next(&rng) * w_sum < w_cand {
+                            sel_idx = ci;
+                            sel_target = p_hat;
+                        }
                     }
+                    if sel_target > 1e-8 && w_sum > 0.0 {
+                        let ris_weight = w_sum / (f32(m) * sel_target);
+                        rad += throughput * eval_nee_light(sel_idx, origin_off, sn, wo, bsdf, &rng) * ris_weight;
+                    }
+                } else {
+                    let l_idx = u32(pcg_next(&rng) * f32(params.light_count)) % params.light_count;
+                    rad += throughput * eval_nee_light(l_idx, origin_off, sn, wo, bsdf, &rng) * f32(params.light_count);
                 }
             }
 
@@ -619,10 +966,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         acc += min(rad, vec3<f32>(16.0));
+        acc_a += first_a;
+        acc_n += first_n;
     }
 
     let idx = gid.y * params.width + gid.x;
-    if params.sample_start == 0u {
+    if params.denoise_mode != 0u {
+        let base = idx * 3u;
+        if params.sample_start == 0u {
+            accum_pixels[base] = vec4<f32>(acc, 1.0);
+            accum_pixels[base + 1u] = vec4<f32>(acc_a, 0.0);
+            accum_pixels[base + 2u] = vec4<f32>(acc_n, 0.0);
+        } else {
+            accum_pixels[base] = vec4<f32>(accum_pixels[base].xyz + acc, 1.0);
+            accum_pixels[base + 1u] = vec4<f32>(accum_pixels[base + 1u].xyz + acc_a, 0.0);
+            accum_pixels[base + 2u] = vec4<f32>(accum_pixels[base + 2u].xyz + acc_n, 0.0);
+        }
+    } else if params.sample_start == 0u {
         accum_pixels[idx] = vec4<f32>(acc, 1.0);
     } else {
         let prev = accum_pixels[idx];
