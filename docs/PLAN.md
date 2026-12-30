@@ -1,6 +1,6 @@
 # Umbra — Full Development Plan
 
-Design first, code second. This is the complete roadmap; Phase 0 is the first build target. Each phase has explicit acceptance criteria — do not advance until the current phase's criteria pass ([RULES.md](../RULES.md)).
+Design first, code second. This is the complete roadmap; Phase 0 is the first build target. Each phase has explicit acceptance criteria — do not advance until the current phase's criteria pass.
 
 ## Guiding constraints
 - Primary user: AI agent in a generate → check → render → inspect loop. Human usability is a shared consequence, not a separate product.

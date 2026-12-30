@@ -47,4 +47,4 @@ cargo run --release --bin umbra -- render examples/cornell.umbra --preview --den
 cargo run --release --bin umbra -- export examples/mechanical.umbra --format glb -o mech.glb --json
 ```
 
-See [docs/PLAN.md](docs/PLAN.md), [docs/DSL.md](docs/DSL.md), [docs/CLI.md](docs/CLI.md), and [RULES.md](RULES.md).
+See [docs/PLAN.md](docs/PLAN.md), [docs/DSL.md](docs/DSL.md), [docs/CLI.md](docs/CLI.md).

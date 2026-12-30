@@ -1,6 +1,6 @@
 # Umbra — Dependencies & Libraries
 
-Policy: write our own architecture, algorithms, language, scene graph, geometry kernel, and renderers. Use small, well-maintained libraries for commodity tasks (math types, image codecs, thread pool, CLI parsing). All dependencies must be MIT or Apache-2.0 (dual-license preferred) so the engine can be distributed freely. Any new dependency must be added to this table with a justification before use ([RULES.md](../RULES.md)).
+Policy: write our own architecture, algorithms, language, scene graph, geometry kernel, and renderers. Use small, well-maintained libraries for commodity tasks (math types, image codecs, thread pool, CLI parsing). All dependencies must be MIT or Apache-2.0 (dual-license preferred) so the engine can be distributed freely. Any new dependency must be added to this table with a justification before use.
 
 ## Actual dependencies (v0.1, verified from Cargo.toml files)
 

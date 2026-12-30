@@ -78,7 +78,6 @@ Framebuffer<f32 RGBA> -> denoise -> tonemap -> encode (PNG / EXR)
 ```
 umbra/
   Cargo.toml                  # workspace manifest
-  RULES.md                    # engineering + agent-contract rules
   docs/
     ARCHITECTURE.md           # this file
     PLAN.md                   # phases, milestones, acceptance criteria
