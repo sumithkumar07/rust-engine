@@ -1,0 +1,15 @@
+[package]
+name = "umbra_gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+umbra_math = { path = "../umbra_math" }
+umbra_geom = { path = "../umbra_geom" }
+umbra_scene = { path = "../umbra_scene" }
+umbra_render = { path = "../umbra_render" }
+wgpu = "24"
+
+[dev-dependencies]
+umbra_dsl = { path = "../umbra_dsl" }

@@ -1,0 +1,21 @@
+[package]
+name = "umbra_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "umbra"
+path = "src/main.rs"
+
+[dependencies]
+umbra_math = { path = "../umbra_math" }
+umbra_dsl = { path = "../umbra_dsl" }
+umbra_geom = { path = "../umbra_geom" }
+umbra_scene = { path = "../umbra_scene" }
+umbra_io = { path = "../umbra_io" }
+umbra_render = { path = "../umbra_render" }
+umbra_gpu = { path = "../umbra_gpu" }
+umbra_plugin = { path = "../umbra_plugin" }
+clap.workspace = true
+serde_json.workspace = true

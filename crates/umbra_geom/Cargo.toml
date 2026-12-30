@@ -1,0 +1,9 @@
+[package]
+name = "umbra_geom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+umbra_math = { path = "../umbra_math" }
+umbra_dsl = { path = "../umbra_dsl" }

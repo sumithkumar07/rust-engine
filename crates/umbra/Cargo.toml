@@ -1,0 +1,15 @@
+[package]
+name = "umbra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-headless, deterministic 3D engine for AI agents: write -> check -> render/export -> inspect"
+
+[dependencies]
+umbra_math = { path = "../umbra_math" }
+umbra_dsl = { path = "../umbra_dsl" }
+umbra_geom = { path = "../umbra_geom" }
+umbra_scene = { path = "../umbra_scene" }
+umbra_render = { path = "../umbra_render" }
+umbra_gpu = { path = "../umbra_gpu" }
+umbra_io = { path = "../umbra_io" }
