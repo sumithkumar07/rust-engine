@@ -36,6 +36,14 @@ pub struct SpatialAudit {
     pub camera_clearance: f32,
     pub camera_inside_solid: bool,
     pub visible_hero_parts: usize,
+    /// Parts eligible for pairwise penetration/near-miss checks.
+    pub pair_total_parts: usize,
+    /// Candidate pairs actually evaluated after broadphase pruning.
+    pub pair_checked: usize,
+    /// True when the pair-evaluation budget was exhausted before every
+    /// broadphase candidate could be checked (never silent: an
+    /// `audit_truncated` issue is also emitted).
+    pub audit_truncated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -216,79 +224,121 @@ pub fn audit_scene(scene: &CompiledScene, aspect: f32) -> SpatialAudit {
         }
     }
 
-    let pair_limit = count.min(128);
-    let mut world_tri_cache: Vec<Option<Vec<Triangle>>> = vec![None; pair_limit];
-    for i in 0..pair_limit {
-        if parts[i].is_ground || scene.tlas.instances[i].singular {
-            continue;
+    // Pairwise penetration / near-miss checks. Broadphase: sweep parts
+    // sorted by min.x, keeping only those whose x-interval (plus the
+    // near-miss margin) can still reach the current part. There is no
+    // silent part cap; a generous pair-evaluation budget guards pathological
+    // scenes and reports `audit_truncated` instead of skipping quietly.
+    const NEAR_MISS_MARGIN: f32 = 0.015;
+    const MAX_PAIR_EVALUATIONS: usize = 2_000_000;
+    let eligible: Vec<usize> = (0..count)
+        .filter(|&i| !parts[i].is_ground && !scene.tlas.instances[i].singular)
+        .collect();
+    let pair_total_parts = eligible.len();
+    let mut sweep: Vec<usize> = eligible.clone();
+    sweep.sort_by(|&a, &b| {
+        world_bounds_list[a]
+            .min
+            .x
+            .total_cmp(&world_bounds_list[b].min.x)
+            .then(a.cmp(&b))
+    });
+    let mut candidate_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut active: Vec<usize> = Vec::new();
+    for &idx in &sweep {
+        let min_x = world_bounds_list[idx].min.x;
+        active.retain(|&a| world_bounds_list[a].max.x + NEAR_MISS_MARGIN >= min_x);
+        for &a in &active {
+            candidate_pairs.push((a.min(idx), a.max(idx)));
         }
+        active.push(idx);
+    }
+    // Deterministic issue order regardless of sweep order.
+    candidate_pairs.sort_unstable();
+    candidate_pairs.dedup();
+    let audit_truncated = candidate_pairs.len() > MAX_PAIR_EVALUATIONS;
+    if audit_truncated {
+        candidate_pairs.truncate(MAX_PAIR_EVALUATIONS);
+    }
+    let pair_checked = candidate_pairs.len();
+    if audit_truncated {
+        issues.push(SpatialIssue {
+            kind: "audit_truncated",
+            severity: "warning",
+            parts: Vec::new(),
+            value: pair_total_parts as f32,
+            mtv: None,
+            message: format!(
+                "spatial audit pair budget exhausted: checked {pair_checked} candidate pairs across {pair_total_parts} parts; remaining pairs were not penetration-checked"
+            ),
+            hint: "split the scene into assemblies or reduce part count for a complete audit"
+                .into(),
+        });
+    }
+    let mut world_tri_cache: Vec<Option<Vec<Triangle>>> = vec![None; count];
+    for (i, j) in candidate_pairs {
         let a = world_bounds_list[i];
-        for j in (i + 1)..pair_limit {
-            if parts[j].is_ground || scene.tlas.instances[j].singular {
-                continue;
-            }
-            let b = world_bounds_list[j];
-            let ov_x = a.max.x.min(b.max.x) - a.min.x.max(b.min.x);
-            let ov_y = a.max.y.min(b.max.y) - a.min.y.max(b.min.y);
-            let ov_z = a.max.z.min(b.max.z) - a.min.z.max(b.min.z);
+        let b = world_bounds_list[j];
+        let ov_x = a.max.x.min(b.max.x) - a.min.x.max(b.min.x);
+        let ov_y = a.max.y.min(b.max.y) - a.min.y.max(b.min.y);
+        let ov_z = a.max.z.min(b.max.z) - a.min.z.max(b.min.z);
 
-            if ov_x > 0.002 && ov_y > 0.002 && ov_z > 0.002 {
-                let inter = Aabb {
-                    min: Vec3::new(
-                        a.min.x.max(b.min.x),
-                        a.min.y.max(b.min.y),
-                        a.min.z.max(b.min.z),
+        if ov_x > 0.002 && ov_y > 0.002 && ov_z > 0.002 {
+            let inter = Aabb {
+                min: Vec3::new(
+                    a.min.x.max(b.min.x),
+                    a.min.y.max(b.min.y),
+                    a.min.z.max(b.min.z),
+                ),
+                max: Vec3::new(
+                    a.max.x.min(b.max.x),
+                    a.max.y.min(b.max.y),
+                    a.max.z.min(b.max.z),
+                ),
+            };
+            if world_tri_cache[i].is_none() {
+                world_tri_cache[i] = Some(extract_world_tris(scene, i));
+            }
+            if world_tri_cache[j].is_none() {
+                world_tri_cache[j] = Some(extract_world_tris(scene, j));
+            }
+            let ta = world_tri_cache[i].as_deref().unwrap_or(&[]);
+            let tb = world_tri_cache[j].as_deref().unwrap_or(&[]);
+            if narrowphase_pierce(ta, tb, inter) {
+                let (depth, mtv) = min_overlap_mtv(a, b, ov_x, ov_y, ov_z);
+                issues.push(SpatialIssue {
+                    kind: "penetration",
+                    severity: "warning",
+                    parts: vec![parts[i].name.clone(), parts[j].name.clone()],
+                    value: depth,
+                    mtv: Some(mtv),
+                    message: format!(
+                        "'{}' intersects '{}' (penetration {depth:.4}m, MTV=[{:.4}, {:.4}, {:.4}])",
+                        parts[i].name, parts[j].name, mtv[0], mtv[1], mtv[2]
                     ),
-                    max: Vec3::new(
-                        a.max.x.min(b.max.x),
-                        a.max.y.min(b.max.y),
-                        a.max.z.min(b.max.z),
+                    hint: "separate parts along the MTV or combine them with CSG union/subtract"
+                        .into(),
+                });
+            }
+        } else {
+            let gx = (a.min.x.max(b.min.x) - a.max.x.min(b.max.x)).max(0.0);
+            let gy = (a.min.y.max(b.min.y) - a.max.y.min(b.max.y)).max(0.0);
+            let gz = (a.min.z.max(b.min.z) - a.max.z.min(b.max.z)).max(0.0);
+            let gap = (gx * gx + gy * gy + gz * gz).sqrt();
+            if gap > 0.0005 && gap < NEAR_MISS_MARGIN {
+                issues.push(SpatialIssue {
+                    kind: "near_miss",
+                    severity: "warning",
+                    parts: vec![parts[i].name.clone(), parts[j].name.clone()],
+                    value: gap,
+                    mtv: None,
+                    message: format!(
+                        "'{}' and '{}' nearly touch (gap {gap:.4}m)",
+                        parts[i].name, parts[j].name
                     ),
-                };
-                if world_tri_cache[i].is_none() {
-                    world_tri_cache[i] = Some(extract_world_tris(scene, i));
-                }
-                if world_tri_cache[j].is_none() {
-                    world_tri_cache[j] = Some(extract_world_tris(scene, j));
-                }
-                let ta = world_tri_cache[i].as_deref().unwrap_or(&[]);
-                let tb = world_tri_cache[j].as_deref().unwrap_or(&[]);
-                if narrowphase_pierce(ta, tb, inter) {
-                    let (depth, mtv) = min_overlap_mtv(a, b, ov_x, ov_y, ov_z);
-                    issues.push(SpatialIssue {
-                        kind: "penetration",
-                        severity: "warning",
-                        parts: vec![parts[i].name.clone(), parts[j].name.clone()],
-                        value: depth,
-                        mtv: Some(mtv),
-                        message: format!(
-                            "'{}' intersects '{}' (penetration {depth:.4}m, MTV=[{:.4}, {:.4}, {:.4}])",
-                            parts[i].name, parts[j].name, mtv[0], mtv[1], mtv[2]
-                        ),
-                        hint: "separate parts along the MTV or combine them with CSG union/subtract"
-                            .into(),
-                    });
-                }
-            } else {
-                let gx = (a.min.x.max(b.min.x) - a.max.x.min(b.max.x)).max(0.0);
-                let gy = (a.min.y.max(b.min.y) - a.max.y.min(b.max.y)).max(0.0);
-                let gz = (a.min.z.max(b.min.z) - a.max.z.min(b.max.z)).max(0.0);
-                let gap = (gx * gx + gy * gy + gz * gz).sqrt();
-                if gap > 0.0005 && gap < 0.015 {
-                    issues.push(SpatialIssue {
-                        kind: "near_miss",
-                        severity: "warning",
-                        parts: vec![parts[i].name.clone(), parts[j].name.clone()],
-                        value: gap,
-                        mtv: None,
-                        message: format!(
-                            "'{}' and '{}' nearly touch (gap {gap:.4}m)",
-                            parts[i].name, parts[j].name
-                        ),
-                        hint: "overlap slightly and CSG union if intended as one solid, or widen the clearance"
-                            .into(),
-                    });
-                }
+                    hint: "overlap slightly and CSG union if intended as one solid, or widen the clearance"
+                        .into(),
+                });
             }
         }
     }
@@ -352,6 +402,9 @@ pub fn audit_scene(scene: &CompiledScene, aspect: f32) -> SpatialAudit {
         camera_clearance,
         camera_inside_solid,
         visible_hero_parts,
+        pair_total_parts,
+        pair_checked,
+        audit_truncated,
     }
 }
 

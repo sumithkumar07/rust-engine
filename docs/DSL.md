@@ -150,7 +150,7 @@ light ceiling {
   - `skeleton <name> { bone <bname> <parent|none> [px, py, pz] [rx, ry, rz]; ... }`
   - `part` keys: `skeleton <name>;`, `skin auto;`, `morph <mname> [dx, dy, dz];`
   - `animate "<skel>.<bone>" { rot <f> [rx, ry, rz]; }` and `animate "<part>" { morph <mname> <f> <weight>; }`
-- Phase 4 physical sky, participating media, dispersion & RIS:
+- Phase 4 stylised analytic sky (Rayleigh/Mie-inspired, not a physical atmosphere), participating media, dispersion & RIS:
   - `environment`: `sky true;`, `sun_direction [x, y, z];`, `turbidity 2.5;`, `fog_density 0.02;`
   - `material`: `dispersion 0.6;` (chromatic refractive dispersion on `transmission > 0`)
   - `render`: `restir true;`

@@ -70,7 +70,7 @@ Acceptance criteria:
 - Full scene (modeling → rig → animate → render) works headlessly with deterministic output and identical results across backends.
 
 ## Phase 4 — Hardening & ecosystem (ongoing)
-- Broad asset format support (FBX, Alembic, VDB volumes), spectral/volumetric rendering, physically based sky, GPU path-tracing optimizations (ReSTIR, spectral), documentation site, language bindings, reproducible release builds.
+- Broad asset format support (FBX, Alembic, VDB volumes), spectral/volumetric rendering, physically based sky, GPU path-tracing optimizations (true temporal/spatial ReSTIR, spectral), documentation site, language bindings, reproducible release builds.
 
 ## Decision gates
 | Gate | Decision required | Timing |
@@ -88,9 +88,9 @@ Acceptance criteria:
 - Does **not** aim to match all of Blender/UE5 or run external binaries (`Sculta`, Blender, OpenUSD C++, etc.) in v1.
 
 ## Current status & honest scope (2026-12-30)
-- **Built & passing CI gates (11 crates, 91 workspace tests pass; `fmt`/`clippy` clean, `LICENSE` Apache-2.0 and `.gitignore` at repo root, stripped `thin`-LTO `umbra.exe` = `8.35 MB`):**
+- **Built (11 crates; test count at that milestone was 91 workspace tests — see Phase D note for current count; `fmt`/`clippy` clean, `LICENSE` Apache-2.0 and `.gitignore` at repo root, stripped `thin`-LTO `umbra.exe` = `8.35 MB`):**
   - Core facade & crates: `umbra` (`gpu` feature-gated unified Rust facade), `umbra_math`, `umbra_dsl` (`let` variables, arithmetic, live `dsl_spec_text()`), `umbra_geom` (BVH `intersect_any`, T-junction BSP CSG, modeling/repair), `umbra_scene` (spatial/visibility `audit`, `on`/`ground` alignment, `exposure`, rigging), `umbra_render`, `umbra_gpu`, `umbra_io`, `umbra_plugin`, `umbra_py`, `umbra_cli`.
-  - Rendering: deterministic `CpuPathTracer` (NEE + MIS, RIS/ReSTIR, GGX, clearcoat, dielectric transmission + dispersion, HDRI CDF sampling, physical sky, volumetric fog, EV exposure, pure-Rust edge-preserving **À-Trous denoiser** replacing native `oidn` in v1, AgX/ACES/None), scanline-binned `SoftRasterBackend`, and cached-device headless `GpuPathTracer` (with `MaterialGraph`, physical sky, volumetric fog, dispersion, RIS, EV exposure, and `--denoise`) + `GpuRasterPreview`.
+  - Rendering: deterministic `CpuPathTracer` (NEE + MIS, single-point RIS (`--restir` flag), GGX, clearcoat, dielectric transmission + dispersion, HDRI CDF sampling, stylised analytic sky, volumetric fog, EV exposure, pure-Rust edge-preserving **À-Trous denoiser** replacing native `oidn` in v1, AgX/ACES/None), scanline-binned `SoftRasterBackend`, and cached-device headless `GpuPathTracer` (with `MaterialGraph`, stylised analytic sky, volumetric fog, dispersion, RIS, EV exposure, and `--denoise`) + `GpuRasterPreview`.
   - Agent interfaces: `umbra spec` (`2182` chars / `311` words live spec), `umbra check --json` spatial/visibility audit, `umbra render --strict --json` luminance/coverage telemetry, stdio `umbra mcp` JSON-RPC 2.0 server (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_export`), and persistent `umbra worker` mode keeping GPU hot (`122–135 ms` warm 480×270×16 vs `1,126 ms` cold).
   - Standard interchange formats: **glTF 2.0 (`.glb`/`.gltf` incl. `KHR_lights_punctual`), OBJ + MTL, STL (ASCII/binary), `.3mf`, `.usda` (USD ASCII w/ `MaterialBindingAPI`, `faceVarying` normals/UVs, nested `Xform` + lights), ASCII `.ply`, FBX 7.4 ASCII**, and PNG/EXR/HDR/JPEG textures.
   - Umbra-specific container subsets (not OpenUSD Crate / OpenVDB / Alembic Ogawa binary): **`.usdc` (`UMBRUSDC`), `.vdb` (`UMB_UVDB` with trilinear sampling), `.abc` (`umbra/abc/v1` JSON)**, and **`.upkg` (`umbra/package/v1`)**.
@@ -188,6 +188,22 @@ temporal reprojection. Overlaps reconciled: his audio/overlay engine
 with Phase C dialogue timing/SRT; his IK with Phase B clips (biped
 preset includes arm/leg IK chains). CPU-side features verified in the
 merge; GPU temporal/parity/speed claims remain unverified until run on
-real GPU hardware. Next: Phase D trust fixes (strict-validation
-consistency, audit cap, MCP image content, emitter-light grouping,
-documentation truth pass).
+real GPU hardware.
+
+## Phase D trust & loop closure (2026-12-31)
+
+External-review fixes, verified in workspace: one strict-validation
+contract across check/render/frames/storyboard/movie (spatial findings
+are `SCN008` warnings non-strict, `SCN007` errors strict, with a
+0.1 m intentional-contact tolerance on strict penetration); spatial
+audit broadphase sweep with no silent 128-part cap (pair budget
+exhaustion reports `audit_truncated`); MCP render/storyboard return
+base64 PNG image content blocks and a `umbra_movie` tool exists;
+emissive meshes group into one area-sampled mesh light on CPU (GPU
+still expands per-triangle internally); documentation truth pass
+(RIS not ReSTIR, stylised sky, GPU software-fallback behaviour);
+`render_frames` empty range is a typed error, not a panic. Verified:
+131/131 workspace tests (release, `--locked`), fmt/clippy clean;
+Cornell golden hash changed with grouped emitter sampling. CI workflow
+still needs the repo owner to add `.github/workflows/ci.yml` (the
+agent's GitHub app lacks workflows permission).

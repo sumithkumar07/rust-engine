@@ -34,6 +34,10 @@ pub struct Shot {
     pub frames: RangeInclusive<u32>,
     /// Optional human/agent note describing the intended framing.
     pub camera_note: Option<String>,
+    /// Per-shot asset root: relative import/texture/audio paths in this
+    /// shot resolve (sandboxed) against this directory instead of the
+    /// movie-level `SceneOptions::base_dir`.
+    pub base_dir: Option<PathBuf>,
 }
 
 impl Shot {
@@ -47,12 +51,26 @@ impl Shot {
             scene: scene.into(),
             frames,
             camera_note: None,
+            base_dir: None,
         }
     }
 
     pub fn with_camera_note(mut self, note: impl Into<String>) -> Self {
         self.camera_note = Some(note.into());
         self
+    }
+
+    pub fn with_base_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.base_dir = Some(dir.into());
+        self
+    }
+
+    fn scene_options(&self, opts: &SceneOptions) -> SceneOptions {
+        let mut effective = opts.clone();
+        if self.base_dir.is_some() {
+            effective.base_dir = self.base_dir.clone();
+        }
+        effective
     }
 
     /// Number of frames this shot contributes (0 for an empty range).
@@ -238,7 +256,7 @@ pub fn render_movie(
 ) -> Result<MovieOutput, UmbraError> {
     movie.validate()?;
     for shot in &movie.shots {
-        check(&shot.scene, opts).map_err(|mut e| {
+        check(&shot.scene, &shot.scene_options(opts)).map_err(|mut e| {
             // Tag diagnostics with the shot so an agent knows which scene to fix.
             let diags = match &mut e {
                 UmbraError::Validation { diagnostics, .. }
@@ -266,7 +284,7 @@ pub fn render_movie(
         let staging = frames_dir.join(format!(".shot{index:02}_{{frame}}.png"));
         let seq = render_frames(
             &shot.scene,
-            opts,
+            &shot.scene_options(opts),
             render_opts,
             shot.frames.clone(),
             &staging,
@@ -721,7 +739,8 @@ pub fn parse_movie(source: &str, base_dir: &Path) -> Result<MovieDsl, UmbraError
                             d.start_seconds += shot_seconds;
                             dialogue.push(d);
                         }
-                        let mut shot = Shot::new(name, scene_src, a..=b);
+                        let mut shot =
+                            Shot::new(name, scene_src, a..=b).with_base_dir(base_dir.to_path_buf());
                         if let Some(note) = camera {
                             shot = shot.with_camera_note(note);
                         }

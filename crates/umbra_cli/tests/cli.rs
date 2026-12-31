@@ -30,7 +30,9 @@ fn check_and_info_report_valid_scene() {
     let (code, v) = run_cli(&["check", EXAMPLE, "--json"]);
     assert_eq!(code, 0);
     assert_eq!(v["schema"], "umbra/report/v1");
-    assert_eq!(v["status"], "ok");
+    // Phase D: Cornell wall corners interpenetrate 0.05m; that surfaces
+    // as SCN008 warnings, so status is "warning", not a clean "ok".
+    assert_eq!(v["status"], "warning");
     assert!(v["scene"]["triangles"].as_u64().unwrap() > 100);
     let (code, v) = run_cli(&["info", EXAMPLE, "--json"]);
     assert_eq!(code, 0);
@@ -107,7 +109,7 @@ fn cornell_golden_and_thread_determinism() {
     assert_eq!(a, 0);
     assert_eq!(
         v1["render"]["output_sha256"],
-        "299289ab38b150969809d7f5b2cfd9bc5043dfb7c174ad5c5a82fb760682a711"
+        "ff62aa1c095bf6536d4737d383298db769a70767f0973e2f47a53fdf19bf6d27" // Phase D: grouped emissive-mesh light sampling changes the Cornell bulb draw sequence
     );
 
     let st_out = Command::new(env!("CARGO_BIN_EXE_umbra"))
@@ -134,7 +136,9 @@ fn cornell_golden_and_thread_determinism() {
 fn mechanical_example_checks_and_renders() {
     let (code, v) = run_cli(&["check", MECHANICAL, "--json"]);
     assert_eq!(code, 0);
-    assert_eq!(v["status"], "ok");
+    // Phase D: assembled parts interpenetrate; SCN008 warnings surface
+    // in top-level diagnostics, so status is "warning" (exit still 0).
+    assert_eq!(v["status"], "warning");
     assert!(v["scene"]["triangles"].as_u64().unwrap() > 1000);
 
     let out = std::env::temp_dir().join("umbra_cli_mechanical.png");
@@ -1326,13 +1330,21 @@ fn mcp_stdio_and_warm_worker_modes_work() {
     assert_eq!(mcp_lines.len(), 8);
     assert_eq!(mcp_lines[0]["result"]["serverInfo"]["name"], "umbra");
     let tools = mcp_lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7); // Phase D added umbra_movie
     for (idx, line) in mcp_lines.iter().enumerate().skip(2).take(6) {
         assert_eq!(
             line["result"]["isError"],
             serde_json::json!(false),
             "MCP call {idx} returned error: {line}"
         );
+    }
+    // Phase D: render (line 4) and storyboard (line 6) return MCP image blocks.
+    for idx in [4usize, 6] {
+        let content = mcp_lines[idx]["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "line {idx}: {content:?}");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        assert!(content[1]["data"].as_str().unwrap().len() > 100);
     }
     assert!(mcp_png.exists());
     assert!(mcp_glb.exists());

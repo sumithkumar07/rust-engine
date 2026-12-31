@@ -357,6 +357,45 @@ fn dense_base_light_id(ids: &[i32]) -> Option<i32> {
     Some(first)
 }
 
+/// Expand grouped mesh lights (Phase D) back to per-triangle GPU lights:
+/// the WGSL sampler is unchanged, so GPU light count still scales with
+/// emissive triangles (documented limitation), while CPU sampling uses
+/// the grouped mesh light. Returns (lights, base index per scene light).
+fn expand_gpu_lights(scene: &CompiledScene) -> (Vec<umbra_scene::Light>, Vec<i32>) {
+    let mut out = Vec::new();
+    let mut bases = Vec::with_capacity(scene.lights.len());
+    for lt in &scene.lights {
+        bases.push(out.len() as i32);
+        match &lt.kind {
+            LightKind::Area {
+                shape: AreaShape::Mesh { triangles, .. },
+                ..
+            } => {
+                for tri in triangles.iter() {
+                    out.push(umbra_scene::Light {
+                        name: lt.name.clone(),
+                        position: tri.centroid(),
+                        kind: LightKind::Area {
+                            shape: AreaShape::Triangle {
+                                v0: tri.v0,
+                                e1: tri.e1,
+                                e2: tri.e2,
+                                area: tri.area,
+                            },
+                            normal: tri.normal(),
+                        },
+                        color: lt.color,
+                        power: lt.power,
+                        radiance: lt.radiance,
+                    });
+                }
+            }
+            _ => out.push(lt.clone()),
+        }
+    }
+    (out, bases)
+}
+
 fn can_use_gpu_tlas(scene: &CompiledScene) -> bool {
     if !scene.use_tlas || scene.tlas.instances.is_empty() || scene.blases.is_empty() {
         return false;
@@ -365,7 +404,12 @@ fn can_use_gpu_tlas(scene: &CompiledScene) -> bool {
         inst.singular
             || !inst.emissive
             || (inst.emissive_tri_light_ids.len() == scene.blases[inst.blas_id as usize].tris.len()
-                && dense_base_light_id(&inst.emissive_tri_light_ids).is_some())
+                && (dense_base_light_id(&inst.emissive_tri_light_ids).is_some()
+                    || (inst.emissive_tri_light_ids.first().is_some_and(|&f| f >= 0)
+                        && inst
+                            .emissive_tri_light_ids
+                            .iter()
+                            .all(|&id| id == inst.emissive_tri_light_ids[0]))))
     })
 }
 
@@ -411,12 +455,25 @@ fn push_mat3_rows(w: &mut ByteWriter, m: &umbra_math::Mat3) {
 }
 
 fn flatten_gpu_geometry(scene: &CompiledScene) -> (Vec<Triangle>, Vec<i32>, Bvh) {
+    let (_gpu_lights, bases) = expand_gpu_lights(scene);
     if !scene.use_tlas && !scene.triangles.is_empty() {
-        return (
-            scene.triangles.clone(),
-            scene.tri_light_ids.clone(),
-            scene.bvh.clone(),
-        );
+        // Remap grouped ids to expanded per-triangle ids by occurrence.
+        let mut seen: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
+        let remapped: Vec<i32> = scene
+            .tri_light_ids
+            .iter()
+            .map(|&id| {
+                if id < 0 {
+                    -1
+                } else {
+                    let n = seen.entry(id).or_insert(0);
+                    let expanded = bases.get(id as usize).copied().unwrap_or(-1) + *n;
+                    *n += 1;
+                    expanded
+                }
+            })
+            .collect();
+        return (scene.triangles.clone(), remapped, scene.bvh.clone());
     }
     let mut tris = Vec::new();
     let mut tri_light_ids = Vec::new();
@@ -447,7 +504,19 @@ fn flatten_gpu_geometry(scene: &CompiledScene) -> (Vec<Triangle>, Vec<i32>, Bvh)
                 .normal_matrix
                 .transform_vec(local.n2)
                 .normalize_or(Vec3::Y);
-            let light_id = inst.emissive_tri_light_ids.get(li).copied().unwrap_or(-1);
+            let group_id = inst.emissive_tri_light_ids.get(li).copied().unwrap_or(-1);
+            let light_id = if group_id < 0 {
+                -1
+            } else {
+                // Position among this instance's kept emissive triangles.
+                let kept_before = inst
+                    .emissive_tri_light_ids
+                    .iter()
+                    .take(li)
+                    .filter(|&&id| id == group_id)
+                    .count() as i32;
+                bases.get(group_id as usize).copied().unwrap_or(-1) + kept_before
+            };
             tri_light_ids.push(light_id);
             tris.push(Triangle {
                 v0,
@@ -1059,9 +1128,10 @@ fn dispatch_pt_into_output_locked(
         mat_graph_ranges.push((0, 0));
     }
 
+    let (gpu_lights, gpu_light_bases) = expand_gpu_lights(scene);
     let mat_offset_v4 = 0u32;
     let light_offset_v4 = (scene.materials.len() as u32) * 6;
-    let tex_meta_offset_v4 = light_offset_v4 + (scene.lights.len() as u32) * 5;
+    let tex_meta_offset_v4 = light_offset_v4 + (gpu_lights.len() as u32) * 5;
     let tex_pix_offset_v4 = tex_meta_offset_v4 + (scene.textures.len() as u32);
     let tex_pix_total_v4: u32 = scene.textures.iter().map(|t| t.pixels.len() as u32).sum();
     let mat_node_offset_v4 = tex_pix_offset_v4 + tex_pix_total_v4;
@@ -1090,44 +1160,55 @@ fn dispatch_pt_into_output_locked(
         scene_w.push_f32(0.0);
         scene_w.push_f32(0.0);
     }
-    for lt in &scene.lights {
-        match lt.kind {
+    for lt in &gpu_lights {
+        match &lt.kind {
             LightKind::Area { shape, normal } => match shape {
                 AreaShape::Rect { u, v, area } => {
                     scene_w.push_f32(0.0);
                     scene_w.push_vec3(lt.position);
-                    scene_w.push_vec3(normal);
-                    scene_w.push_f32(area);
+                    scene_w.push_vec3(*normal);
+                    scene_w.push_f32(*area);
                     scene_w.push_vec3(lt.radiance);
                     scene_w.push_f32(0.0);
-                    scene_w.push_vec3(u);
+                    scene_w.push_vec3(*u);
                     scene_w.push_f32(0.0);
-                    scene_w.push_vec3(v);
+                    scene_w.push_vec3(*v);
                     scene_w.push_f32(0.0);
                 }
                 AreaShape::Disk { u, v, area } => {
                     scene_w.push_f32(1.0);
                     scene_w.push_vec3(lt.position);
-                    scene_w.push_vec3(normal);
-                    scene_w.push_f32(area);
+                    scene_w.push_vec3(*normal);
+                    scene_w.push_f32(*area);
                     scene_w.push_vec3(lt.radiance);
                     scene_w.push_f32(0.0);
-                    scene_w.push_vec3(u);
+                    scene_w.push_vec3(*u);
                     scene_w.push_f32(0.0);
-                    scene_w.push_vec3(v);
+                    scene_w.push_vec3(*v);
                     scene_w.push_f32(0.0);
                 }
                 AreaShape::Triangle { v0, e1, e2, area } => {
                     scene_w.push_f32(2.0);
-                    scene_w.push_vec3(v0);
-                    scene_w.push_vec3(normal);
-                    scene_w.push_f32(area);
+                    scene_w.push_vec3(*v0);
+                    scene_w.push_vec3(*normal);
+                    scene_w.push_f32(*area);
                     scene_w.push_vec3(lt.radiance);
                     scene_w.push_f32(0.0);
-                    scene_w.push_vec3(e1);
+                    scene_w.push_vec3(*e1);
                     scene_w.push_f32(0.0);
-                    scene_w.push_vec3(e2);
+                    scene_w.push_vec3(*e2);
                     scene_w.push_f32(0.0);
+                }
+                AreaShape::Mesh { .. } => {
+                    // Unreachable: expand_gpu_lights splits mesh groups.
+                    scene_w.push_f32(3.0);
+                    scene_w.push_vec3(lt.position);
+                    scene_w.push_vec3(Vec3::Y);
+                    scene_w.push_f32(0.0);
+                    scene_w.push_vec3(Vec3::ZERO);
+                    for _ in 0..9 {
+                        scene_w.push_f32(0.0);
+                    }
                 }
             },
             LightKind::Point { .. } => {
@@ -1145,7 +1226,7 @@ fn dispatch_pt_into_output_locked(
             LightKind::Directional { direction, .. } => {
                 scene_w.push_f32(4.0);
                 scene_w.push_vec3(Vec3::ZERO);
-                scene_w.push_vec3(direction);
+                scene_w.push_vec3(*direction);
                 scene_w.push_f32(0.0);
                 scene_w.push_vec3(lt.radiance);
                 for _ in 0..9 {
@@ -1203,7 +1284,12 @@ fn dispatch_pt_into_output_locked(
             let inst = valid_insts[orig_inst_idx as usize];
             let span = blas_spans[inst.blas_id as usize];
             let base_light = if inst.emissive {
-                dense_base_light_id(&inst.emissive_tri_light_ids).unwrap_or(-1)
+                match inst.emissive_tri_light_ids.first() {
+                    Some(&gid) if gid >= 0 => {
+                        gpu_light_bases.get(gid as usize).copied().unwrap_or(-1)
+                    }
+                    _ => -1,
+                }
             } else {
                 -1
             };
@@ -1272,7 +1358,7 @@ fn dispatch_pt_into_output_locked(
         Tonemap::Aces => 1,
         Tonemap::None => 2,
     });
-    params_w.push_u32(scene.lights.len() as u32);
+    params_w.push_u32(gpu_lights.len() as u32);
     params_w.push_u32(node_count);
     params_w.push_u32(tri_count);
     params_w.push_i32(scene.environment.hdri.map(|i| i as i32).unwrap_or(-1));
@@ -1285,22 +1371,13 @@ fn dispatch_pt_into_output_locked(
     params_w.push_u32(mat_node_offset_v4);
     params_w.push_f32(scene.environment.fog_density);
     params_w.push_u32(u32::from(do_denoise));
-    params_w.push_u32(u32::from(settings.restir && scene.lights.len() > 1));
+    params_w.push_u32(u32::from(settings.restir && gpu_lights.len() > 1));
     params_w.push_u32(0); // sample_start at byte 176..180
     params_w.push_u32(0); // chunk_samples at byte 180..184
     params_w.push_f32(scene.environment.ground_fade); // 184..188
-    let explicit_light_count = scene
-        .lights
+    let explicit_light_count = gpu_lights
         .iter()
-        .take_while(|l| {
-            !matches!(
-                l.kind,
-                LightKind::Area {
-                    shape: AreaShape::Triangle { .. },
-                    ..
-                }
-            )
-        })
+        .take_while(|l| !l.name.ends_with(":emitter"))
         .count() as u32;
     params_w.push_u32(tlas_node_count); // 188..192
     params_w.push_u32(tlas_node_offset_v4); // 192..196
@@ -1894,7 +1971,7 @@ fn camera_view_proj(scene: &CompiledScene, aspect: f32) -> Mat4 {
 
 fn primary_light(scene: &CompiledScene) -> (Vec3, Vec3) {
     for lt in &scene.lights {
-        if let LightKind::Directional { direction, .. } = lt.kind {
+        if let LightKind::Directional { direction, .. } = &lt.kind {
             return (direction.normalize_or(-Vec3::Y), lt.radiance);
         }
     }

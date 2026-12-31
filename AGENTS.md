@@ -126,7 +126,7 @@ cargo run --release --bin umbra -- spec   --json
 cargo run --release --bin umbra -- render scene.umbra --frames 0:59 --storyboard 6 -o board.png --json
 cargo run --release --bin umbra -- render scene.umbra --frames 0:59 --fps 12 -o movie.mp4 --json # needs ffmpeg on PATH
 cargo run --release --bin umbra -- movie  film.movie -o film.mp4 --json # shots+dialogue -> MP4, needs ffmpeg
-cargo run --release --bin umbra -- mcp    # stdio MCP server, 6 tools: umbra_spec/check/render/render_sequence/storyboard/export
+cargo run --release --bin umbra -- mcp    # stdio MCP server, 7 tools: umbra_spec/check/render/render_sequence/storyboard/movie/export (render/storyboard return PNG image blocks)
 cargo run --release --bin umbra -- worker # persistent worker, keeps GPU state warm
 ```
 
@@ -153,9 +153,26 @@ full schema and [docs/DSL.md](docs/DSL.md) for the scene language.
   16 samples. Always denoise previews. Raise samples/resolution only for
   final renders.
 - **Backends:** `cpu` (deterministic path tracer, default), `raster` (fast
-  CPU rasterizer, lighting differs from path tracer), `gpu` / `gpu-raster`
-  (headless wgpu; fails cleanly with `RND003` when no adapter exists — never
-  silently falls back).
+  CPU rasterizer, lighting differs from path tracer — framing/blocking
+  preview, not look-development), `gpu` / `gpu-raster` (headless wgpu;
+  tries a hardware adapter first, then a wgpu software fallback adapter,
+  and fails cleanly with `RND003` only when neither exists — a fallback
+  adapter is much slower and is not GPU performance evidence).
+- **Strict means one thing everywhere:** `strict: true` / `--strict`
+  applies the same spatial-audit gate (penetration, camera-inside-solid,
+  nothing visible, truncated audit) plus render-quality gate in check,
+  render, frame sequences, storyboard, and movie — same scene, same
+  verdict. Non-strict, those spatial findings are `SCN008` warnings in
+  top-level diagnostics (status `warning`), because assembled parts
+  legitimately interpenetrate; strict is the opt-in hard gate and
+  tolerates intentional contact up to 0.1 m penetration depth (wall
+  corners, seated bolts), rejecting only deeper interpenetration.
+- **Emitter lights are grouped:** each emissive mesh is one mesh light
+  sampled area-proportionally on CPU (light count scales with emissive
+  meshes, not triangles). The GPU path still expands groups to
+  per-triangle lights internally. `--restir` is single-point RIS
+  candidate resampling, not temporal/spatial ReSTIR; the sky is a
+  stylised analytic model, not a physical atmosphere.
 - **Formats:** `glb`, `obj`, `stl`, `3mf`, `usda`, `ply`, `fbx` target
   standard open interchange (fbx = 7.4 ASCII mesh subset). `usdc` and `abc`
   are Umbra-specific container subsets, not OpenUSD Crate / Alembic Ogawa.

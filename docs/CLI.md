@@ -29,7 +29,7 @@ Binary: `umbra` (crate `umbra_cli`). Stable contract version: `umbra/report/v1`.
 - `--exposure EV`: photographic exposure compensation in EV (`-20..20`), applied consistently across `cpu`, `gpu`, `raster`, and `gpu-raster`.
 - `--strict`: promote severe spatial/visibility/quality oracle issues (`SCN007`, camera inside solid, 0 visible hero geometry, penetrations, non-finite/clipped render failures) to validation errors.
 - `--denoise`: apply deterministic edge-preserving À-Trous denoising before tonemapping (`cpu`, and pure-WGSL GPU À-Trous + variance-clipped temporal reprojection on `--backend gpu` sequences).
-- `--restir`: enable RIS / reservoir candidate resampling across multiple scene lights.
+- `--restir`: enable single-point RIS candidate resampling across multiple scene lights (flag name kept for compatibility; this is not temporal/spatial ReSTIR).
 - `--frame N`: evaluate keyframe animation, rigid-body physics, particles, and 2-bone IK at frame `N` before `check`, `info`, `export`, or single-frame `render`.
 - `--frames START:END`: render a deterministic sequence (up to `1000` frames; writes `<stem>_0000.png`, substitutes `{frame}` in `-o`, writes `-o mix.wav`, or muxes H.264+AAC `-o movie.mp4` using `ffmpeg` side-by-side or on PATH) and report each frame in `render.frames`.
 - `--storyboard COUNT`: with `--frames START:END`, sample `COUNT` (`1..=64`) frames evenly into one labeled contact-sheet PNG (`render.columns`, `render.rows`, `render.tiles`).

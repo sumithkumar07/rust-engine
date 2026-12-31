@@ -536,9 +536,9 @@ fn trace(
                             )
                         };
                     let lt = &scene.lights[li];
-                    let (to_l, sh_max, atten_rad, trans) = match lt.kind {
+                    let (to_l, sh_max, atten_rad, trans) = match &lt.kind {
                         LightKind::Directional { direction, .. } => (
-                            (-direction).normalize(),
+                            (-*direction).normalize(),
                             40.0,
                             lt.radiance,
                             (-sig * 2.0).exp(),
@@ -645,8 +645,16 @@ fn trace(
                 let light_id = hit.light_id;
                 if light_id >= 0 && !scene.lights.is_empty() {
                     let cos_light = (-ray.dir).dot(gn_raw).max(1e-6);
-                    let pdf_light = (hit.t * hit.t)
-                        / (scene.lights.len() as f32 * tri.area.max(1e-8) * cos_light);
+                    // Grouped mesh lights sample area-uniformly over the
+                    // whole mesh, so the pdf uses total mesh area.
+                    let light_area = scene
+                        .lights
+                        .get(light_id as usize)
+                        .map(|l| l.source_area())
+                        .unwrap_or(tri.area)
+                        .max(1e-8);
+                    let pdf_light =
+                        (hit.t * hit.t) / (scene.lights.len() as f32 * light_area * cos_light);
                     power_heuristic(prev_bsdf_pdf, pdf_light)
                 } else {
                     1.0
@@ -1160,7 +1168,8 @@ fn sample_light_ris(
             !matches!(
                 l.kind,
                 LightKind::Area {
-                    shape: umbra_scene::AreaShape::Triangle { .. },
+                    shape: umbra_scene::AreaShape::Triangle { .. }
+                        | umbra_scene::AreaShape::Mesh { .. },
                     ..
                 }
             )
@@ -1188,9 +1197,9 @@ fn sample_light_ris(
             ((rng.next_u32() as usize) % n_lights, n_lights as f32)
         };
         let lt = &scene.lights[idx];
-        let (to_l, dist2, power_vec) = match lt.kind {
+        let (to_l, dist2, power_vec) = match &lt.kind {
             LightKind::Directional { direction, .. } => {
-                ((-direction).normalize_or(Vec3::Y), 1.0, lt.radiance)
+                ((-*direction).normalize_or(Vec3::Y), 1.0, lt.radiance)
             }
             LightKind::Point { .. } => (
                 (lt.position - p).normalize_or(Vec3::Y),
@@ -1198,11 +1207,7 @@ fn sample_light_ris(
                 lt.color * lt.power / (4.0 * std::f32::consts::PI),
             ),
             LightKind::Area { shape, .. } => {
-                let a = match shape {
-                    umbra_scene::AreaShape::Rect { area, .. }
-                    | umbra_scene::AreaShape::Disk { area, .. }
-                    | umbra_scene::AreaShape::Triangle { area, .. } => area.max(1e-6),
-                };
+                let a = shape.area().max(1e-6);
                 (
                     (lt.position - p).normalize_or(Vec3::Y),
                     (lt.position - p).length_squared().max(0.05),
@@ -1239,19 +1244,21 @@ fn sample_light(
 ) -> Vec3 {
     let light = &scene.lights[idx];
     let num_lights = scene.lights.len() as f32;
-    let (wi, radiance, geometry, pdf_light, shadow_max, use_mis) = match light.kind {
+    let (wi, radiance, geometry, pdf_light, shadow_max, use_mis) = match &light.kind {
         LightKind::Area { shape, normal } => {
             let (u1, u2) = (rng.next_f32(), rng.next_f32());
-            let (sample_pos, area) = match shape {
+            let (sample_pos, sample_normal, area) = match shape {
                 umbra_scene::AreaShape::Rect { u, v, area } => (
-                    light.position + u * (u1 - 0.5) + v * (u2 - 0.5),
+                    light.position + *u * (u1 - 0.5) + *v * (u2 - 0.5),
+                    *normal,
                     area.max(1e-8),
                 ),
                 umbra_scene::AreaShape::Disk { u, v, area } => {
                     let r = u1.sqrt();
                     let phi = 2.0 * std::f32::consts::PI * u2;
                     (
-                        light.position + u * (r * phi.cos()) + v * (r * phi.sin()),
+                        light.position + *u * (r * phi.cos()) + *v * (r * phi.sin()),
+                        *normal,
                         area.max(1e-8),
                     )
                 }
@@ -1261,7 +1268,16 @@ fn sample_light(
                     } else {
                         (u1, u2)
                     };
-                    (v0 + e1 * bu + e2 * bv, area.max(1e-8))
+                    (*v0 + *e1 * bu + *e2 * bv, *normal, area.max(1e-8))
+                }
+                umbra_scene::AreaShape::Mesh { area, .. } => {
+                    // Area-CDF triangle pick + barycentric point; pdf is
+                    // 1/total_area, matching the MIS hit pdf.
+                    let u3 = rng.next_f32();
+                    match shape.sample_mesh(u1, u2, u3) {
+                        Some((pos, n)) => (pos, n, area.max(1e-8)),
+                        None => return Vec3::ZERO,
+                    }
                 }
             };
             let to_light = sample_pos - p;
@@ -1271,7 +1287,7 @@ fn sample_light(
             }
             let dist = dist2.sqrt();
             let wi = to_light / dist;
-            let cos_light = normal.dot(-wi);
+            let cos_light = sample_normal.dot(-wi);
             if cos_light <= 1e-4 {
                 return Vec3::ZERO;
             }
@@ -1286,6 +1302,7 @@ fn sample_light(
             )
         }
         LightKind::Point { radius } => {
+            let radius = *radius;
             let to_center = light.position - p;
             let d_center = to_center.length();
             if d_center <= radius + 1e-4 {
@@ -1324,7 +1341,7 @@ fn sample_light(
             )
         }
         LightKind::Directional { direction, angle } => {
-            let base = (-direction).normalize();
+            let base = (-*direction).normalize();
             let onb = Onb::from_normal(base);
             let max_cos = angle.to_radians().min(std::f32::consts::FRAC_PI_2).cos();
             let z = max_cos + (1.0 - max_cos) * rng.next_f32();

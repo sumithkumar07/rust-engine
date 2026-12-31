@@ -65,10 +65,7 @@ pub fn run_mcp_stdio() -> i32 {
                     "id": id,
                     "result": {
                         "isError": is_err,
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
-                        }]
+                        "content": tool_result_content(name, &args, is_err, &payload)
                     }
                 })
             }
@@ -83,6 +80,60 @@ pub fn run_mcp_stdio() -> i32 {
         }
     }
     0
+}
+
+/// MCP content blocks for a tool result: always the JSON text block,
+/// plus a base64 PNG `image` block for render/storyboard so a connected
+/// model can actually see what it rendered without filesystem access.
+fn tool_result_content(name: &str, args: &Value, is_err: bool, payload: &Value) -> Value {
+    let mut content = vec![json!({
+        "type": "text",
+        "text": serde_json::to_string(payload).unwrap_or_else(|_| "{}".into())
+    })];
+    if !is_err && matches!(name, "umbra_render" | "umbra_storyboard") {
+        let path = payload
+            .get("output")
+            .and_then(Value::as_str)
+            .or_else(|| args.get("out_path").and_then(Value::as_str));
+        if let Some(path) = path {
+            if let Ok(bytes) = std::fs::read(path) {
+                if bytes.starts_with(b"\x89PNG") {
+                    content.push(json!({
+                        "type": "image",
+                        "data": base64_encode(&bytes),
+                        "mimeType": "image/png"
+                    }));
+                }
+            }
+        }
+    }
+    Value::Array(content)
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn tool_defs() -> Value {
@@ -108,7 +159,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "umbra_render",
-            "description": "Render .umbra script/file (CPU or warm GPU) to PNG and return quality telemetry.",
+            "description": "Render .umbra script/file to PNG; returns quality telemetry JSON plus the PNG as an MCP image content block.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -154,7 +205,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "umbra_storyboard",
-            "description": "Render a compact contact-sheet storyboard PNG with labeled keyframe tiles across start_frame..=end_frame.",
+            "description": "Render a compact contact-sheet storyboard PNG with labeled keyframe tiles; returns JSON plus the sheet as an MCP image content block.",
             "inputSchema": {
                 "type": "object",
                 "required": ["start_frame", "end_frame", "out_path"],
@@ -172,7 +223,25 @@ fn tool_defs() -> Value {
                     "backend": { "type": "string", "enum": ["cpu", "gpu", "raster", "gpu-raster"] },
                     "exposure": { "type": "number" },
                     "shutter": { "type": "number" },
-                    "denoise": { "type": "boolean" }
+                    "denoise": { "type": "boolean" },
+                    "strict": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "umbra_movie",
+            "description": "Render a .movie file (shots + timed dialogue) to MP4 with burned-in subtitles and muxed audio (needs ffmpeg).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["file", "out_path"],
+                "properties": {
+                    "file": { "type": "string" },
+                    "out_path": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "samples": { "type": "integer" },
+                    "backend": { "type": "string", "enum": ["cpu", "gpu", "raster", "gpu-raster"] },
+                    "strict": { "type": "boolean" }
                 }
             }
         },
@@ -271,7 +340,17 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
-            let out_path = args.get("out_path").and_then(Value::as_str);
+            let owned_out;
+            let out_path = match args.get("out_path").and_then(Value::as_str) {
+                Some(p) => Some(p),
+                None => {
+                    owned_out = std::env::temp_dir()
+                        .join("umbra_mcp_preview.png")
+                        .to_string_lossy()
+                        .to_string();
+                    Some(owned_out.as_str())
+                }
+            };
             if let Some(p) = out_path {
                 match umbra::render_to_png(&src, &opts, &ropts, Path::new(p)) {
                     Ok((out, sha)) => (
@@ -369,6 +448,7 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                 .unwrap_or("frame.png");
             let opts = SceneOptions {
                 base_dir,
+                strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
                 ..Default::default()
             };
             match umbra::render_frames(
@@ -444,6 +524,7 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                 .unwrap_or("storyboard.png");
             let opts = SceneOptions {
                 base_dir,
+                strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
                 ..Default::default()
             };
             match umbra::render_storyboard(
@@ -488,6 +569,45 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                 }
                 Err(e) => {
                     let (_, v) = err_to_report("render", &label, &e);
+                    (true, v)
+                }
+            }
+        }
+        "umbra_movie" => {
+            let Some(file) = args.get("file").and_then(Value::as_str) else {
+                return (
+                    true,
+                    json!({ "error": "missing string 'file' (.movie path)" }),
+                );
+            };
+            let out_path = args
+                .get("out_path")
+                .and_then(Value::as_str)
+                .unwrap_or("movie.mp4");
+            let ropts = match parse_render_args(args) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let opts = SceneOptions {
+                strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
+                ..Default::default()
+            };
+            match umbra::render_movie_dsl(Path::new(file), Path::new(out_path), &opts, &ropts) {
+                Ok(out) => (
+                    false,
+                    json!({
+                        "status": "ok",
+                        "title": out.title,
+                        "fps": out.fps,
+                        "total_frames": out.total_frames,
+                        "duration_seconds": out.duration_seconds,
+                        "dialogue_lines": out.dialogue.len(),
+                        "output": out_path,
+                        "manifest": out.manifest_path.to_string_lossy(),
+                    }),
+                ),
+                Err(e) => {
+                    let (_, v) = err_to_report("movie", file, &e);
                     (true, v)
                 }
             }
@@ -545,4 +665,50 @@ fn parse_mcp_frame_range(args: &Value) -> Result<(u32, u32), (bool, Value)> {
         ));
     }
     Ok((start as u32, end as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn render_result_includes_mcp_image_block() {
+        let dir = std::env::temp_dir().join("umbra_mcp_image_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("preview.png");
+        let scene = r#"scene "t" {
+            render { width 32; height 18; samples 1; seed 1; }
+            camera main { pos [0, 1, 4]; target [0, 0.5, 0]; fov 40; }
+            material m { base [0.8, 0.3, 0.2]; roughness 0.7; }
+            part "box" { mesh box 1 1 1; material m; pos [0, 0.5, 0]; }
+            light key { type directional; direction [-0.5, -1, -0.5]; power 3; }
+            environment { color [0.2, 0.25, 0.3]; strength 1.0; }
+        }"#;
+        let args = json!({ "script": scene, "out_path": out.to_string_lossy() });
+        let (is_err, payload) = dispatch_tool("umbra_render", &args);
+        assert!(!is_err, "render failed: {payload}");
+        let content = tool_result_content("umbra_render", &args, is_err, &payload);
+        let blocks = content.as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/png");
+        assert!(blocks[1]["data"].as_str().unwrap().len() > 100);
+        // Movie tool is advertised.
+        let defs = tool_defs();
+        assert!(defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "umbra_movie"));
+    }
 }

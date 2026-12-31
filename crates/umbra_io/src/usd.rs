@@ -283,7 +283,7 @@ def Xform "World"
                             lt.color.x, lt.color.y, lt.color.z, lt.power, w, h
                         );
                     }
-                    AreaShape::Triangle { area, .. } => {
+                    AreaShape::Triangle { area, .. } | AreaShape::Mesh { area, .. } => {
                         let side = area.max(1e-6).sqrt();
                         let onb = Onb::from_normal(-n);
                         let m = basis_pos_to_usd_matrix(

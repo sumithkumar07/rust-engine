@@ -271,7 +271,7 @@ fn build_shadow_map(scene: &CompiledScene, tris: &[umbra_scene::Triangle]) -> Op
     let mut key_dir = None;
     let mut key_rad = Vec3::ZERO;
     for lt in &scene.lights {
-        if let LightKind::Directional { direction, .. } = lt.kind {
+        if let LightKind::Directional { direction, .. } = &lt.kind {
             key_dir = Some(direction.normalize_or(-Vec3::Y));
             key_rad = lt.radiance;
             break;
@@ -400,7 +400,7 @@ fn shade_raster(
     }
 
     for lt in &scene.lights {
-        match lt.kind {
+        match &lt.kind {
             LightKind::Directional { .. } => {
                 // Already handled with shadow map when matching primary, add others lightly if multiple.
             }
@@ -418,11 +418,9 @@ fn shade_raster(
                 let d2 = to_l.length_squared().max(0.25);
                 let wi = to_l / d2.sqrt();
                 let cos_i = n.dot(wi).max(0.0);
-                let area = match shape {
-                    umbra_scene::AreaShape::Rect { area, .. }
-                    | umbra_scene::AreaShape::Disk { area, .. }
-                    | umbra_scene::AreaShape::Triangle { area, .. } => area,
-                };
+                // Grouped mesh light: centroid approximation with total
+                // area (raster is a framing preview, not look-dev).
+                let area = shape.area();
                 if cos_i > 1e-4 {
                     out += pbr_direct(n, wo, wi, bsdf) * (lt.radiance * (cos_i * area / d2));
                 }

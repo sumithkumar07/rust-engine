@@ -29,7 +29,16 @@ pub fn status_of(diags: &[Diagnostic]) -> &'static str {
 }
 
 pub fn diagnostics_json(diags: &[Diagnostic], input: &str) -> Vec<Value> {
-    diags
+    // Errors first (stable within severity) so diagnostics[0] is always
+    // the primary failure, even when SCN008 audit warnings precede it
+    // in the facade's diagnostic list.
+    let mut ordered: Vec<&Diagnostic> = diags.iter().collect();
+    ordered.sort_by_key(|d| match d.severity {
+        Severity::Error => 0,
+        Severity::Warning => 1,
+        _ => 2,
+    });
+    ordered
         .iter()
         .map(|d| {
             let mut v = json!({
@@ -84,6 +93,9 @@ pub fn audit_json(a: &SpatialAudit) -> Value {
         "camera_clearance": round3(a.camera_clearance),
         "camera_inside_solid": a.camera_inside_solid,
         "visible_hero_parts": a.visible_hero_parts,
+        "pair_total_parts": a.pair_total_parts,
+        "pair_checked": a.pair_checked,
+        "audit_truncated": a.audit_truncated,
         "parts": parts,
         "issues": issues,
     })

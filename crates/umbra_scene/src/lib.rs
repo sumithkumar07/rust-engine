@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub mod audit;
 pub mod character;
@@ -127,7 +128,25 @@ impl Material {
     }
 }
 
+/// One emissive triangle inside a grouped mesh light.
 #[derive(Clone, Copy, Debug)]
+pub struct EmitterTriangle {
+    pub v0: Vec3,
+    pub e1: Vec3,
+    pub e2: Vec3,
+    pub area: f32,
+}
+
+impl EmitterTriangle {
+    pub fn normal(&self) -> Vec3 {
+        self.e1.cross(self.e2).normalize_or(Vec3::Y)
+    }
+    pub fn centroid(&self) -> Vec3 {
+        self.v0 + (self.e1 + self.e2) * (1.0 / 3.0)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum AreaShape {
     Rect {
         u: Vec3,
@@ -145,9 +164,77 @@ pub enum AreaShape {
         e2: Vec3,
         area: f32,
     },
+    /// A whole emissive mesh as ONE light (Phase D): triangles are
+    /// sampled area-proportionally via `cumulative_area`, so light
+    /// count scales with emissive meshes, not triangles. The area pdf
+    /// of a sampled point is `1 / area` (total mesh area).
+    Mesh {
+        triangles: Arc<[EmitterTriangle]>,
+        cumulative_area: Arc<[f32]>,
+        area: f32,
+    },
 }
 
-#[derive(Clone, Copy, Debug)]
+impl AreaShape {
+    pub fn area(&self) -> f32 {
+        match self {
+            AreaShape::Rect { area, .. }
+            | AreaShape::Disk { area, .. }
+            | AreaShape::Triangle { area, .. }
+            | AreaShape::Mesh { area, .. } => *area,
+        }
+    }
+
+    /// Build a grouped mesh light shape from world-space triangles.
+    /// Returns `None` when every triangle is degenerate.
+    pub fn mesh_from_triangles(tris: Vec<EmitterTriangle>) -> Option<Self> {
+        let tris: Vec<EmitterTriangle> = tris.into_iter().filter(|t| t.area >= 1e-12).collect();
+        if tris.is_empty() {
+            return None;
+        }
+        let mut cumulative = Vec::with_capacity(tris.len());
+        let mut acc = 0.0f32;
+        for tri in &tris {
+            acc += tri.area;
+            cumulative.push(acc);
+        }
+        Some(AreaShape::Mesh {
+            triangles: tris.into(),
+            cumulative_area: cumulative.into(),
+            area: acc,
+        })
+    }
+
+    /// Area-weighted sample of a mesh light: `u` picks the triangle via
+    /// the area CDF, `v`/`w` are barycentric coordinates. Returns
+    /// (position, geometric normal). `None` for non-mesh shapes.
+    pub fn sample_mesh(&self, u: f32, v: f32, w: f32) -> Option<(Vec3, Vec3)> {
+        let AreaShape::Mesh {
+            triangles,
+            cumulative_area,
+            area,
+        } = self
+        else {
+            return None;
+        };
+        if triangles.is_empty() || *area <= 0.0 {
+            return None;
+        }
+        let target = u.clamp(0.0, 1.0 - f32::EPSILON) * area;
+        let idx = cumulative_area
+            .partition_point(|&c| c <= target)
+            .min(triangles.len() - 1);
+        let tri = &triangles[idx];
+        let (bu, bv) = if v + w > 1.0 {
+            (1.0 - v, 1.0 - w)
+        } else {
+            (v, w)
+        };
+        Some((tri.v0 + tri.e1 * bu + tri.e2 * bv, tri.normal()))
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum LightKind {
     Area { shape: AreaShape, normal: Vec3 },
     Directional { direction: Vec3, angle: f32 },
@@ -166,12 +253,8 @@ pub struct Light {
 
 impl Light {
     pub fn source_area(&self) -> f32 {
-        match self.kind {
-            LightKind::Area { shape, .. } => match shape {
-                AreaShape::Rect { area, .. }
-                | AreaShape::Disk { area, .. }
-                | AreaShape::Triangle { area, .. } => area,
-            },
+        match &self.kind {
+            LightKind::Area { shape, .. } => shape.area(),
             LightKind::Point { radius } => 4.0 * std::f32::consts::PI * radius * radius,
             LightKind::Directional { .. } => 1.0,
         }
@@ -2786,7 +2869,7 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
                                 *u = onb.tangent * ru;
                                 *v = onb.bitangent * rv;
                             }
-                            AreaShape::Triangle { .. } => {}
+                            AreaShape::Triangle { .. } | AreaShape::Mesh { .. } => {}
                         }
                     }
                     LightKind::Point { .. } => {}
@@ -3868,7 +3951,7 @@ fn key_opt_str(stmt: &Statement, key: &str) -> Option<String> {
 }
 
 fn compute_light_radiance(lt: &Light) -> Vec3 {
-    match lt.kind {
+    match &lt.kind {
         LightKind::Directional { .. } => lt.color * lt.power,
         _ => lt.color * lt.power / (lt.source_area() * std::f32::consts::PI).max(1e-5),
     }
@@ -3915,6 +3998,26 @@ fn transform_light(lt: &Light, world: Mat4) -> Light {
                         e2: ne2,
                         area: ne1.cross(ne2).length() * 0.5,
                     }
+                }
+                AreaShape::Mesh { triangles, .. } => {
+                    let moved: Vec<EmitterTriangle> = triangles
+                        .iter()
+                        .map(|tri| {
+                            let e1 = world.transform_vec(tri.e1);
+                            let e2 = world.transform_vec(tri.e2);
+                            EmitterTriangle {
+                                v0: world.transform_point(tri.v0),
+                                e1,
+                                e2,
+                                area: 0.5 * e1.cross(e2).length(),
+                            }
+                        })
+                        .collect();
+                    AreaShape::mesh_from_triangles(moved).unwrap_or(AreaShape::Rect {
+                        u: Vec3::X,
+                        v: Vec3::Y,
+                        area: 1.0,
+                    })
                 }
             };
             LightKind::Area {
@@ -4087,15 +4190,11 @@ fn read_light(stmt: &Statement, transform: Mat4, errors: &mut Vec<Diagnostic>) -
         }
     };
 
-    let source_area = Light {
-        name: String::new(),
-        position,
-        kind,
-        color,
-        power,
-        radiance: Vec3::ZERO,
-    }
-    .source_area();
+    let source_area = match &kind {
+        LightKind::Area { shape, .. } => shape.area(),
+        LightKind::Point { radius } => 4.0 * std::f32::consts::PI * radius * radius,
+        LightKind::Directional { .. } => 1.0,
+    };
     let radiance = match kind_name {
         "directional" => color * power,
         _ => color * power / (source_area * std::f32::consts::PI).max(1e-5),
@@ -4288,40 +4387,129 @@ pub fn compile(graph: &SceneGraph) -> Result<CompiledScene, Vec<Diagnostic>> {
                     if !tlas_inst.singular {
                         bounds = bounds.union(tlas_inst.world_bounds);
                         if emissive {
-                            tlas_inst.emissive_tri_light_ids.reserve(blas.tris.len());
+                            // Phase D: one grouped mesh light per emissive
+                            // mesh instance, not one light per triangle.
+                            let mut emitter_tris = Vec::with_capacity(blas.tris.len());
+                            let mut tri_slots: Vec<Option<usize>> =
+                                Vec::with_capacity(blas.tris.len());
                             for local_tri in &blas.tris {
                                 let p0 = node.transform.transform_point(local_tri.v0);
                                 let e1 = node.transform.transform_vec(local_tri.e1);
                                 let e2 = node.transform.transform_vec(local_tri.e2);
-                                let p1 = p0 + e1;
-                                let p2 = p0 + e2;
                                 let area = 0.5 * e1.cross(e2).length();
                                 if area < 1e-12 {
-                                    tlas_inst.emissive_tri_light_ids.push(-1);
+                                    tri_slots.push(None);
                                     continue;
                                 }
+                                tri_slots.push(Some(emitter_tris.len()));
+                                emitter_tris.push(EmitterTriangle {
+                                    v0: p0,
+                                    e1,
+                                    e2,
+                                    area,
+                                });
+                            }
+                            if let Some(shape) = AreaShape::mesh_from_triangles(emitter_tris) {
                                 let idx = lights.len() as i32;
+                                let centroid = match &shape {
+                                    AreaShape::Mesh {
+                                        triangles, area, ..
+                                    } => {
+                                        let mut c = Vec3::ZERO;
+                                        for tri in triangles.iter() {
+                                            c += tri.centroid() * tri.area;
+                                        }
+                                        c * (1.0 / area.max(1e-12))
+                                    }
+                                    _ => Vec3::ZERO,
+                                };
                                 lights.push(Light {
                                     name: format!("{}:emitter", node.name),
-                                    position: (p0 + p1 + p2) * (1.0 / 3.0),
+                                    position: centroid,
                                     kind: LightKind::Area {
-                                        shape: AreaShape::Triangle {
-                                            v0: p0,
-                                            e1,
-                                            e2,
-                                            area,
-                                        },
-                                        normal: e1.cross(e2).normalize_or(Vec3::Y),
+                                        shape,
+                                        normal: Vec3::Y,
                                     },
                                     color: Vec3::ONE,
                                     power: 1.0,
                                     radiance,
                                 });
-                                tlas_inst.emissive_tri_light_ids.push(idx);
+                                for slot in tri_slots {
+                                    tlas_inst.emissive_tri_light_ids.push(if slot.is_some() {
+                                        idx
+                                    } else {
+                                        -1
+                                    });
+                                }
+                            } else {
+                                for _ in tri_slots {
+                                    tlas_inst.emissive_tri_light_ids.push(-1);
+                                }
                             }
                         }
                     }
                 } else {
+                    // Phase D grouped mesh light for the flat path too.
+                    let flat_group_light_id: i32 = if emissive {
+                        let emitter_tris: Vec<EmitterTriangle> = mesh
+                            .indices
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .filter_map(|tri| {
+                                let p0 = node
+                                    .transform
+                                    .transform_point(mesh.positions[tri[0] as usize]);
+                                let p1 = node
+                                    .transform
+                                    .transform_point(mesh.positions[tri[1] as usize]);
+                                let p2 = node
+                                    .transform
+                                    .transform_point(mesh.positions[tri[2] as usize]);
+                                let e1 = p1 - p0;
+                                let e2 = p2 - p0;
+                                let area = 0.5 * e1.cross(e2).length();
+                                (area >= 1e-12).then_some(EmitterTriangle {
+                                    v0: p0,
+                                    e1,
+                                    e2,
+                                    area,
+                                })
+                            })
+                            .collect();
+                        match AreaShape::mesh_from_triangles(emitter_tris) {
+                            Some(shape) => {
+                                let centroid = match &shape {
+                                    AreaShape::Mesh {
+                                        triangles, area, ..
+                                    } => {
+                                        let mut c = Vec3::ZERO;
+                                        for tri in triangles.iter() {
+                                            c += tri.centroid() * tri.area;
+                                        }
+                                        c * (1.0 / area.max(1e-12))
+                                    }
+                                    _ => Vec3::ZERO,
+                                };
+                                let idx = lights.len() as i32;
+                                lights.push(Light {
+                                    name: format!("{}:emitter", node.name),
+                                    position: centroid,
+                                    kind: LightKind::Area {
+                                        shape,
+                                        normal: Vec3::Y,
+                                    },
+                                    color: Vec3::ONE,
+                                    power: 1.0,
+                                    radiance,
+                                });
+                                idx
+                            }
+                            None => -1,
+                        }
+                    } else {
+                        -1
+                    };
                     let normal_m = node.transform.normal_matrix();
                     for tri in mesh.indices.as_chunks::<3>().0 {
                         let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -4348,25 +4536,8 @@ pub fn compile(graph: &SceneGraph) -> Result<CompiledScene, Vec<Diagnostic>> {
                         }
                         bounds = bounds.expand_point(p0).expand_point(p1).expand_point(p2);
                         let light_id = if emissive {
-                            let idx = lights.len() as i32;
-                            lights.push(Light {
-                                name: format!("{}:emitter", node.name),
-                                position: (p0 + p1 + p2) * (1.0 / 3.0),
-                                kind: LightKind::Area {
-                                    shape: AreaShape::Triangle {
-                                        v0: p0,
-                                        e1,
-                                        e2,
-                                        area,
-                                    },
-                                    normal: e1.cross(e2).normalize_or(Vec3::Y),
-                                },
-                                color: Vec3::ONE,
-                                power: 1.0,
-                                radiance,
-                            });
-                            tlas_inst.emissive_tri_light_ids.push(idx);
-                            idx
+                            tlas_inst.emissive_tri_light_ids.push(flat_group_light_id);
+                            flat_group_light_id
                         } else {
                             -1
                         };
@@ -4681,7 +4852,9 @@ mod tests {
         assert_eq!(scene.stats.nodes, 3);
         assert!(scene.stats.materials >= 2);
         assert!(scene.stats.triangles > 0);
-        assert_eq!(scene.stats.lights, 12);
+        // Phase D: the emissive box's 12 triangles group into ONE
+        // mesh light (was 12 per-triangle lights).
+        assert_eq!(scene.stats.lights, 1);
         assert!(scene.lights.iter().all(|l| l.radiance.max_elem() > 0.0));
         assert_eq!(scene.render.width, 320);
         assert_eq!(scene.render.samples, 8);

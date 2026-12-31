@@ -248,7 +248,7 @@ pub fn export_glb(scene: &CompiledScene, path: &str) -> Result<(), IoError> {
         if light.name.ends_with(":emitter") {
             continue;
         }
-        let (kind, intensity) = match light.kind {
+        let (kind, intensity) = match &light.kind {
             umbra_scene::LightKind::Directional { .. } => ("directional", light.power),
             umbra_scene::LightKind::Point { .. } => {
                 ("point", light.power / (4.0 * std::f32::consts::PI))
@@ -267,7 +267,7 @@ pub fn export_glb(scene: &CompiledScene, path: &str) -> Result<(), IoError> {
             "translation": [light.position.x, light.position.y, light.position.z],
             "extensions": { "KHR_lights_punctual": { "light": idx } },
         });
-        if let umbra_scene::LightKind::Directional { direction, .. } = light.kind {
+        if let umbra_scene::LightKind::Directional { direction, .. } = &light.kind {
             let d = direction.normalize();
             let onb = Onb::from_normal(-d);
             node["rotation"] = json!(quat_from_basis(onb.tangent, onb.bitangent, onb.normal));

@@ -305,9 +305,13 @@ pub fn spec() -> String {
 pub fn check(source: &str, opts: &SceneOptions) -> Result<CheckReport, UmbraError> {
     let mut loaded = load_and_compile(source, opts, None)?;
     if opts.strict {
-        let mut strict_errs = strict_spatial_diagnostics(&loaded.audit);
+        let strict_errs = strict_spatial_diagnostics(&loaded.audit);
         if !strict_errs.is_empty() {
-            loaded.diagnostics.append(&mut strict_errs);
+            // One strict contract: the same spatial findings that are
+            // SCN008 warnings non-strict become SCN007 errors here, in
+            // render, render_frames, storyboard, and movie alike.
+            loaded.diagnostics.retain(|d| d.code != "SCN008");
+            loaded.diagnostics.extend(strict_errs);
             return Err(UmbraError::Validation {
                 diagnostics: loaded.diagnostics.clone(),
                 scene: Some(Box::new(loaded)),
@@ -351,13 +355,25 @@ pub fn render(
     let quality =
         analyze_framebuffer_quality(&fb.rgb, fb.width, fb.height, fb.non_finite_pixels, &audit);
 
-    if opts.strict && !quality.strict_passed {
+    let strict_errs = if opts.strict {
+        let mut errs = strict_spatial_diagnostics(&audit);
         for msg in &quality.strict_failures {
-            diags.push(
+            // Camera/visibility failures are already covered spatially.
+            if msg.contains("camera lies inside") || msg.contains("no non-ground") {
+                continue;
+            }
+            errs.push(
                 Diagnostic::error("RND005", msg.clone(), Span::default())
                     .with_hint("inspect render.quality and scene.audit fields in JSON report"),
             );
         }
+        errs
+    } else {
+        Vec::new()
+    };
+    if !strict_errs.is_empty() {
+        diags.retain(|d| d.code != "SCN008");
+        diags.extend(strict_errs);
         let scene_box = CheckReport {
             compiled: compiled.clone(),
             camera_name: cam_name.clone(),
@@ -492,6 +508,17 @@ pub fn render_frames(
     frames: RangeInclusive<u32>,
     base_out: &Path,
 ) -> Result<FrameSequenceOutput, UmbraError> {
+    if frames.is_empty() {
+        return Err(UmbraError::Usage {
+            diagnostics: vec![Diagnostic::error(
+                "SCN005",
+                format!("frame range {}..={} is empty", frames.start(), frames.end()),
+                Span::default(),
+            )
+            .with_hint("frame ranges are inclusive, e.g. 0..=59")],
+            scene: None,
+        });
+    }
     let ext = base_out
         .extension()
         .and_then(|e| e.to_str())
@@ -659,6 +686,37 @@ pub fn render_frames(
         }
         backend_name = bname;
         total_rays = total_rays.saturating_add(fb.rays);
+        if opts.strict {
+            let quality = analyze_framebuffer_quality(
+                &fb.rgb,
+                fb.width,
+                fb.height,
+                fb.non_finite_pixels,
+                &audit,
+            );
+            let mut errs = strict_spatial_diagnostics(&audit);
+            for msg in &quality.strict_failures {
+                if msg.contains("camera lies inside") || msg.contains("no non-ground") {
+                    continue;
+                }
+                errs.push(Diagnostic::error("RND005", msg.clone(), Span::default()));
+            }
+            if !errs.is_empty() {
+                if let Some(tmp_dir) = &mp4_tmp_dir {
+                    let _ = std::fs::remove_dir_all(tmp_dir);
+                }
+                diags.retain(|d| d.code != "SCN008");
+                for mut e in errs {
+                    e.message = format!("frame {f}: {}", e.message);
+                    diags.push(e);
+                }
+                return Err(UmbraError::Validation {
+                    diagnostics: diags,
+                    scene: first_scene.map(Box::new),
+                    render: None,
+                });
+            }
+        }
 
         let out_path = if let Some(tmp_dir) = &mp4_tmp_dir {
             tmp_dir.join(format!("frame_{f:04}.png"))
@@ -730,8 +788,19 @@ pub fn render_frames(
         };
 
         let pattern = tmp_dir.join("frame_%04d.png");
-        let ffmpeg_exe = ffmpeg_bin.expect("checked above");
-        let mut cmd = std::process::Command::new(&ffmpeg_exe);
+        let Some(ffmpeg_exe) = ffmpeg_bin.as_ref() else {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            diags.push(Diagnostic::error(
+                "IO003",
+                "ffmpeg not found for .mp4 video encoding",
+                Span::default(),
+            ));
+            return Err(UmbraError::Io {
+                diagnostics: diags,
+                scene: first_scene.map(Box::new),
+            });
+        };
+        let mut cmd = std::process::Command::new(ffmpeg_exe);
         cmd.args([
             "-y",
             "-framerate",
@@ -801,8 +870,18 @@ pub fn render_frames(
         (None, None, None, None)
     };
 
+    let Some(first_scene) = first_scene else {
+        return Err(UmbraError::Usage {
+            diagnostics: vec![Diagnostic::error(
+                "SCN005",
+                "frame range produced no frames",
+                Span::default(),
+            )],
+            scene: None,
+        });
+    };
     Ok(FrameSequenceOutput {
-        first_scene: first_scene.expect("non-empty frame range"),
+        first_scene,
         frames: entries,
         diagnostics: diags,
         total_rays,
@@ -992,7 +1071,7 @@ pub fn render_storyboard(
     let mut backend_name = "cpu";
 
     for (idx, f) in sampled.iter().copied().enumerate() {
-        let (compiled, _audit, fb, bname, frame_ms) = compile_and_render_step(
+        let (compiled, tile_audit, fb, bname, frame_ms) = compile_and_render_step(
             &mut graph,
             f as f32,
             &mut diags,
@@ -1002,6 +1081,21 @@ pub fn render_storyboard(
             &reg,
             None,
         )?;
+        if opts.strict {
+            let errs = strict_spatial_diagnostics(&tile_audit);
+            if !errs.is_empty() {
+                diags.retain(|d| d.code != "SCN008");
+                for mut e in errs {
+                    e.message = format!("frame {f}: {}", e.message);
+                    diags.push(e);
+                }
+                return Err(UmbraError::Validation {
+                    diagnostics: diags,
+                    scene: first_scene.map(Box::new),
+                    render: None,
+                });
+            }
+        }
         if sheet_rgb.is_empty() {
             tile_w = fb.width.max(1);
             tile_h = fb.height.max(1);
@@ -1037,7 +1131,16 @@ pub fn render_storyboard(
         });
     }
 
-    let first = first_scene.expect("non-empty storyboard");
+    let Some(first) = first_scene else {
+        return Err(UmbraError::Usage {
+            diagnostics: vec![Diagnostic::error(
+                "SCN005",
+                "storyboard produced no tiles",
+                Span::default(),
+            )],
+            scene: None,
+        });
+    };
     let sha = write_png_checked(
         out_path,
         sheet_w,
@@ -1125,6 +1228,7 @@ fn compile_and_render_step(
     let aspect = compiled.render.width as f32 / compiled.render.height.max(1) as f32;
     let audit = audit_scene(&compiled, aspect);
     if first_scene.is_none() {
+        diags.extend(audit_warning_diagnostics(&audit));
         *first_scene = Some(CheckReport {
             compiled: compiled.clone(),
             camera_name: cam_name.to_string(),
@@ -1523,6 +1627,7 @@ pub fn load_and_compile(
     })?;
     let aspect = compiled.render.width as f32 / compiled.render.height.max(1) as f32;
     let audit = audit_scene(&compiled, aspect);
+    diags.extend(audit_warning_diagnostics(&audit));
     Ok(CheckReport {
         compiled,
         camera_name: cam_name,
@@ -1824,6 +1929,52 @@ fn active_camera_name(graph: &SceneGraph) -> String {
         .unwrap_or_else(|| "default".into())
 }
 
+/// Non-strict surface for spatial-audit findings: warnings in the
+/// top-level diagnostics (status becomes "warning"), so an agent never
+/// sees a clean "ok" while the audit reports penetrations. The same
+/// findings are SCN007 errors under `strict` (see
+/// [`strict_spatial_diagnostics`]) in check/render/frames/movie alike.
+/// Penetration is a warning, not an error, non-strict because assembled
+/// mechanical parts legitimately interpenetrate; strict mode is the
+/// opt-in hard gate.
+fn audit_warning_diagnostics(audit: &SpatialAudit) -> Vec<Diagnostic> {
+    let mut warns = Vec::new();
+    if audit.camera_inside_solid {
+        warns.push(
+            Diagnostic::warning(
+                "SCN008",
+                "active camera position lies inside solid geometry",
+                Span::default(),
+            )
+            .with_hint("move camera.pos outside enclosing mesh bounds"),
+        );
+    }
+    let has_hero = audit.parts.iter().any(|p| !p.is_ground && !p.is_emissive);
+    if has_hero && audit.visible_hero_parts == 0 {
+        warns.push(Diagnostic::warning(
+            "SCN008",
+            "no non-ground geometry visible from active camera",
+            Span::default(),
+        ));
+    }
+    for iss in &audit.issues {
+        if iss.kind == "penetration" || iss.kind == "audit_truncated" {
+            warns.push(
+                Diagnostic::warning("SCN008", iss.message.clone(), Span::default())
+                    .with_hint(iss.hint.clone()),
+            );
+        }
+    }
+    warns
+}
+
+/// Intentional-contact tolerance for the strict penetration gate, in
+/// metres. Assembled parts legitimately seat into each other (Cornell
+/// wall corners overlap 0.05 m, bolted plates seat ~0.06 m); strict
+/// mode only rejects penetration deeper than this. Every penetration,
+/// shallow or deep, still surfaces non-strict as an SCN008 warning.
+const STRICT_PENETRATION_TOLERANCE_M: f32 = 0.1;
+
 fn strict_spatial_diagnostics(audit: &SpatialAudit) -> Vec<Diagnostic> {
     let mut errs = Vec::new();
     if audit.camera_inside_solid {
@@ -1842,7 +1993,9 @@ fn strict_spatial_diagnostics(audit: &SpatialAudit) -> Vec<Diagnostic> {
         ));
     }
     for iss in &audit.issues {
-        if iss.kind == "penetration" {
+        let deep_penetration =
+            iss.kind == "penetration" && iss.value > STRICT_PENETRATION_TOLERANCE_M;
+        if deep_penetration || iss.kind == "audit_truncated" {
             errs.push(
                 Diagnostic::error("SCN007", iss.message.clone(), Span::default())
                     .with_hint(iss.hint.clone()),
