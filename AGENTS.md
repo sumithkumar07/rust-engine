@@ -105,7 +105,13 @@ works immediately. Movie DSL: one `.movie` file with shots + timed dialogue,
 rendered end-to-end (burned subtitles, sidecar `.srt`, muxed audio; user WAV
 per line via `audio "line.wav"`, else placeholder tones — not speech):
 `umbra movie film.movie -o film.mp4 --json`. Example: `examples/lost_lamp/`.
-Honest scope: no IK, facial/lip-sync, cloth, or TTS yet.
+AI-Director Steps 1-3: scene `audio` tracks (WAV clip / synth, loudness-
+normalized mixer, `-o mix.wav`), `overlay` title/subtitle/fade/bars,
+`mesh sdf` sculpting, `physics dynamic|static` rigid bodies, particle
+`emitter` blocks, 2-bone `ik` chains (biped preset: arm_l/r, leg_l/r —
+`animate "<char>.arm_r" { pos F [x,y,z]; }`), squash morphs.
+Honest scope: no facial/lip-sync, cloth, or TTS yet; GPU temporal
+denoise/parity unverified on real GPU hardware.
 
 ## Use it as a CLI (any language)
 

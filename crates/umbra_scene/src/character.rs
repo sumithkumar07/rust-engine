@@ -124,9 +124,25 @@ pub fn biped_skeleton(name: &str, props: &BipedProportions, pos: Vec3, rot_deg: 
         bone("ankle_r", Some(16), Vec3::new(0.0, -shin, 0.0)),
     ];
     bones[0].rest_rot_deg = rot_deg;
+    // Phase B clips + Step 3 IK coexist: standard 2-bone chains so an
+    // agent can also drive limbs by target (animate "<char>.arm_r" pos).
+    let ik = |n: &str, u: usize, l: usize, e: usize, pole: Vec3| crate::rigging::IkChain {
+        name: n.to_string(),
+        upper_bone: u,
+        lower_bone: l,
+        end_bone: e,
+        pole,
+    };
+    let ik_chains = vec![
+        ik("arm_l", 6, 7, 8, Vec3::new(0.0, 0.0, -1.0)),
+        ik("arm_r", 9, 10, 11, Vec3::new(0.0, 0.0, -1.0)),
+        ik("leg_l", 12, 13, 14, Vec3::new(0.0, 0.0, 1.0)),
+        ik("leg_r", 15, 16, 17, Vec3::new(0.0, 0.0, 1.0)),
+    ];
     let mut skel = Skeleton {
         name: name.to_string(),
         bones,
+        ik_chains,
     };
     skel.recompute_bind_poses();
     // recompute_bind_poses resets local_rot_deg from rest; keep root rotation.

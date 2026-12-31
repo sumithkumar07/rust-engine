@@ -115,6 +115,7 @@ struct TraceCtx<'a> {
     env_cdf: Option<&'a EnvCdf>,
     has_transmissive: bool,
     has_alpha: bool,
+    explicit_count: usize,
 }
 
 struct TraceResult {
@@ -274,10 +275,16 @@ impl RenderBackend for CpuPathTracer {
             .iter()
             .any(|m| m.transmission > 0.5 && m.metallic < 0.1)
             || has_alpha;
+        let explicit_count = scene
+            .lights
+            .iter()
+            .take_while(|l| !l.name.ends_with(":emitter"))
+            .count();
         let ctx = TraceCtx {
             env_cdf: env_cdf.as_ref(),
             has_transmissive,
             has_alpha,
+            explicit_count,
         };
         let mut accum = vec![PixelAccum::default(); w * h];
 
@@ -502,26 +509,77 @@ fn trace(
             if t_free < hit_dist {
                 let scatter_p = ray.at(t_free);
                 let phase = 1.0 / (4.0 * std::f32::consts::PI);
+                if bounce == 0 {
+                    first_albedo = Vec3::splat(0.5);
+                    first_normal = -ray.dir;
+                }
                 throughput *= Vec3::splat(0.85);
                 if !scene.lights.is_empty() {
-                    let li = rng.next_u32() as usize % scene.lights.len();
+                    let (li, inv_prob) =
+                        if ctx.explicit_count > 0 && ctx.explicit_count < scene.lights.len() {
+                            if rng.next_f32() < 0.5 {
+                                (
+                                    rng.next_u32() as usize % ctx.explicit_count,
+                                    2.0 * ctx.explicit_count as f32,
+                                )
+                            } else {
+                                let tri_n = scene.lights.len() - ctx.explicit_count;
+                                (
+                                    ctx.explicit_count + (rng.next_u32() as usize % tri_n),
+                                    2.0 * tri_n as f32,
+                                )
+                            }
+                        } else {
+                            (
+                                rng.next_u32() as usize % scene.lights.len(),
+                                scene.lights.len() as f32,
+                            )
+                        };
                     let lt = &scene.lights[li];
-                    let to_l = match lt.kind {
-                        LightKind::Directional { direction, .. } => (-direction).normalize(),
-                        _ => (lt.position - scatter_p).normalize_or(Vec3::Y),
+                    let (to_l, sh_max, atten_rad, trans) = match lt.kind {
+                        LightKind::Directional { direction, .. } => (
+                            (-direction).normalize(),
+                            40.0,
+                            lt.radiance,
+                            (-sig * 2.0).exp(),
+                        ),
+                        LightKind::Point { .. } => {
+                            let diff = lt.position - scatter_p;
+                            let d2 = diff.length_squared().max(0.05);
+                            let d = d2.sqrt();
+                            let intensity = lt.color * (lt.power / (4.0 * std::f32::consts::PI));
+                            (
+                                diff / d,
+                                (d - 1e-3).max(0.0),
+                                intensity / d2,
+                                (-sig * d).exp(),
+                            )
+                        }
+                        LightKind::Area { normal, .. } => {
+                            let diff = lt.position - scatter_p;
+                            let d2 = diff.length_squared().max(0.05);
+                            let d = d2.sqrt();
+                            let wi = diff / d;
+                            let cos_l = normal.dot(-wi).max(0.0);
+                            let area = lt.source_area();
+                            (
+                                wi,
+                                (d - 1e-3).max(0.0),
+                                lt.radiance * (area * cos_l / d2),
+                                (-sig * d).exp(),
+                            )
+                        }
                     };
-                    let vis = trace_shadow_transmittance(
-                        scene,
-                        ctx.has_transmissive,
-                        scatter_p,
-                        to_l,
-                        40.0,
-                    );
-                    let trans = (-sig * 2.0).exp();
-                    radiance += throughput
-                        * lt.radiance
-                        * vis
-                        * (phase * trans * scene.lights.len() as f32);
+                    if sh_max > 0.0 && atten_rad.max_elem() > 1e-6 {
+                        let vis = trace_shadow_transmittance(
+                            scene,
+                            ctx.has_transmissive,
+                            scatter_p,
+                            to_l,
+                            sh_max,
+                        );
+                        radiance += throughput * atten_rad * vis * (phase * trans * inv_prob);
+                    }
                 } else if scene.environment.sky {
                     radiance += throughput
                         * eval_physical_sky(
@@ -1776,6 +1834,27 @@ mod tests {
         assert!(
             semi_mean > opaque_mean + 60.0,
             "expected partial opacity to reveal emissive backdrop: opaque={opaque_mean:.1}, semi={semi_mean:.1}"
+        );
+    }
+
+    #[test]
+    fn fog_with_emissive_sphere_does_not_explode() {
+        let src = r#"
+            render { width 48; height 32; samples 4; seed 7; }
+            camera main { pos [0, 1.5, 5.0]; target [0, 1.0, 0]; fov 45; }
+            material glow { base [0.2, 0.8, 1.0]; emission [0.2, 0.8, 1.0]; emission_strength 3.0; }
+            part core { mesh sphere 0.45; material glow; pos [0, 1.0, 0]; }
+            light rim { type directional; direction [-0.5, -0.7, -0.5]; power 3.0; }
+            environment { color [0.02, 0.03, 0.06]; strength 1.0; fog_density 0.025; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (graph, _) = build_from_document(&doc);
+        let scene = compile(&graph).unwrap();
+        let fb = CpuPathTracer.render(&scene, &scene.render).unwrap();
+        let mean: f64 = fb.rgb.iter().map(|&v| v as f64).sum::<f64>() / fb.rgb.len() as f64;
+        assert!(
+            mean > 5.0 && mean < 180.0,
+            "fog with multi-tri emitter should remain bounded, got mean={mean:.1}"
         );
     }
 }

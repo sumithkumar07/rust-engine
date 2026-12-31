@@ -38,7 +38,7 @@ struct Params {
     tlas_node_offset: u32,
     tlas_inst_offset: u32,
     explicit_light_count: u32,
-    pad_d: u32,
+    accum_mode: u32,
 };
 
 struct BvhNode {
@@ -851,6 +851,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var acc = vec3<f32>(0.0);
     var acc_a = vec3<f32>(0.0);
     var acc_n = vec3<f32>(0.0);
+    var acc_p = vec3<f32>(0.0);
+    var acc_hit = 0.0;
 
     for (var local_s = 0u; local_s < spp_chunk; local_s += 1u) {
         let s = params.sample_start + local_s;
@@ -887,6 +889,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var prev_delta = false;
         var first_a = vec3<f32>(0.0);
         var first_n = vec3<f32>(0.0, 1.0, 0.0);
+        var first_p = vec3<f32>(0.0);
+        var first_hit = 0.0;
 
         for (var bounce = 0u; bounce <= params.max_bounces; bounce += 1u) {
             var hit: Hit;
@@ -918,19 +922,66 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if t_free < hit_dist {
                     let scatter_p = orig + dir * t_free;
                     let phase = 1.0 / (4.0 * PI);
+                    if bounce == 0u {
+                        first_a = vec3<f32>(0.5);
+                        first_n = -dir;
+                        first_p = scatter_p;
+                        first_hit = 0.0;
+                    }
                     throughput *= vec3<f32>(0.85);
                     if params.light_count > 0u {
-                        let li = u32(pcg_next(&rng) * f32(params.light_count)) % params.light_count;
+                        var li = 0u;
+                        var inv_prob = f32(params.light_count);
+                        let exp_n = params.explicit_light_count;
+                        if exp_n > 0u && exp_n < params.light_count {
+                            if pcg_next(&rng) < 0.5 {
+                                li = u32(pcg_next(&rng) * f32(exp_n)) % exp_n;
+                                inv_prob = 2.0 * f32(exp_n);
+                            } else {
+                                let tri_n = params.light_count - exp_n;
+                                li = exp_n + (u32(pcg_next(&rng) * f32(tri_n)) % tri_n);
+                                inv_prob = 2.0 * f32(tri_n);
+                            }
+                        } else {
+                            li = u32(pcg_next(&rng) * f32(params.light_count)) % params.light_count;
+                        }
                         let lt = load_light(li);
                         let kind = u32(lt.kind_pos.x + 0.5);
-                        var to_l = safe_norm(lt.kind_pos.yzw - scatter_p, vec3<f32>(0.0, 1.0, 0.0));
+                        var to_l = vec3<f32>(0.0, 1.0, 0.0);
+                        var sh_max = 40.0;
+                        var atten_rad = vec3<f32>(0.0);
+                        var trans = exp(-sig * 2.0);
                         if kind == 4u {
                             to_l = safe_norm(-lt.dir_power.xyz, vec3<f32>(0.0, 1.0, 0.0));
+                            atten_rad = lt.color_area.xyz;
+                        } else if kind == 3u {
+                            let diff = lt.kind_pos.yzw - scatter_p;
+                            let d2 = max(dot(diff, diff), 0.05);
+                            let dist = sqrt(d2);
+                            to_l = diff / dist;
+                            sh_max = dist - 2e-4;
+                            atten_rad = lt.color_area.xyz / d2;
+                            trans = exp(-sig * dist);
+                        } else {
+                            let light_pos = select(
+                                lt.kind_pos.yzw,
+                                lt.kind_pos.yzw + (lt.u_pad.xyz + lt.v_pad.xyz) * 0.3333333,
+                                kind == 2u,
+                            );
+                            let diff = light_pos - scatter_p;
+                            let d2 = max(dot(diff, diff), 0.05);
+                            let dist = sqrt(d2);
+                            to_l = diff / dist;
+                            sh_max = dist - 2e-4;
+                            let cos_l = max(dot(lt.dir_power.xyz, -to_l), 0.0);
+                            let area = max(lt.dir_power.w, 1e-6);
+                            atten_rad = lt.color_area.xyz * (area * cos_l / d2);
+                            trans = exp(-sig * dist);
                         }
-                        let vis = shadow_transmittance(scatter_p, to_l, 40.0);
-                        let trans = exp(-sig * 2.0);
-                        let fog_rad = select(lt.color_area.xyz, lt.u_pad.xyz, kind == 3u);
-                        rad += throughput * fog_rad * vis * (phase * trans * f32(params.light_count));
+                        if sh_max > 0.0 && max(atten_rad.x, max(atten_rad.y, atten_rad.z)) > 1e-6 {
+                            let vis = shadow_transmittance(scatter_p, to_l, sh_max);
+                            rad += throughput * atten_rad * vis * (phase * trans * inv_prob);
+                        }
                     } else if params.env_sky != 0u {
                         rad += throughput * eval_physical_sky(vec3<f32>(0.0, 1.0, 0.0), params.sun_dir, params.turbidity) * (phase * params.env_strength);
                     }
@@ -948,6 +999,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if bounce == 0u {
                     first_a = min(bg, vec3<f32>(1.0));
                     first_n = -dir;
+                    first_p = orig + dir * 100.0;
+                    first_hit = 0.0;
                 }
                 rad += throughput * bg;
                 break;
@@ -1014,6 +1067,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if bounce == 0u {
                 first_a = base;
                 first_n = sn;
+                first_p = p;
+                first_hit = 1.0;
             }
 
             if max(emission.x, max(emission.y, emission.z)) > 1e-4 && entering {
@@ -1169,21 +1224,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         acc += min(rad, vec3<f32>(16.0));
         acc_a += first_a;
         acc_n += first_n;
+        acc_p += first_p;
+        acc_hit += first_hit;
     }
 
     let idx = gid.y * params.width + gid.x;
+    let additive = params.sample_start != 0u || params.accum_mode != 0u;
     if params.denoise_mode != 0u {
-        let base = idx * 3u;
-        if params.sample_start == 0u {
+        let base = idx * 4u;
+        if !additive {
             accum_pixels[base] = vec4<f32>(acc, 1.0);
             accum_pixels[base + 1u] = vec4<f32>(acc_a, 0.0);
             accum_pixels[base + 2u] = vec4<f32>(acc_n, 0.0);
+            accum_pixels[base + 3u] = vec4<f32>(acc_p, acc_hit);
         } else {
             accum_pixels[base] = vec4<f32>(accum_pixels[base].xyz + acc, 1.0);
             accum_pixels[base + 1u] = vec4<f32>(accum_pixels[base + 1u].xyz + acc_a, 0.0);
             accum_pixels[base + 2u] = vec4<f32>(accum_pixels[base + 2u].xyz + acc_n, 0.0);
+            accum_pixels[base + 3u] = accum_pixels[base + 3u] + vec4<f32>(acc_p, acc_hit);
         }
-    } else if params.sample_start == 0u {
+    } else if !additive {
         accum_pixels[idx] = vec4<f32>(acc, 1.0);
     } else {
         let prev = accum_pixels[idx];

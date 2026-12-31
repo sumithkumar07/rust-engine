@@ -2,13 +2,24 @@
 
 //! Composition root and public Rust facade for the headless **Umbra** engine.
 
+pub mod assets;
+pub use assets::{asset_dsl, expand_scene_assets, AssetParams, ASSET_PRESETS};
+pub mod movie;
+pub use movie::{
+    parse_movie, render_movie, render_movie_dsl, DialogueLine, Movie, MovieDsl, MovieOutput, Shot,
+    ShotOutput, MOVIE_MANIFEST_SCHEMA,
+};
+pub mod overlay;
+
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 pub use umbra_dsl::{dsl_spec_text, Diagnostic, Severity, Span};
 pub use umbra_geom::Mesh;
-pub use umbra_io::{sha256_hex, verify_and_unpack, write_png_rgb, IoError, PackageReport};
+pub use umbra_io::{
+    sha256_hex, verify_and_unpack, write_png_rgb, write_wav_pcm16, IoError, PackageReport,
+};
 pub use umbra_plugin::PluginRegistry;
 pub use umbra_render::{
     finalize_framebuffer, CpuPathTracer, Framebuffer, PixelAccum, RenderBackend, RenderError,
@@ -21,15 +32,12 @@ pub use umbra_scene::{
 };
 
 #[cfg(feature = "gpu")]
-pub use umbra_gpu::{GpuPathTracer, GpuRasterPreview};
+pub use umbra_gpu::{GpuPathTracer, GpuRasterPreview, GpuTemporalSession};
 
-pub mod assets;
-pub use assets::{asset_dsl, expand_scene_assets, AssetParams, ASSET_PRESETS};
-pub mod movie;
-pub use movie::{
-    parse_movie, render_movie, render_movie_dsl, DialogueLine, Movie, MovieDsl, MovieOutput, Shot,
-    ShotOutput, MOVIE_MANIFEST_SCHEMA,
-};
+#[cfg(feature = "gpu")]
+type GpuSessionArg<'a> = Option<&'a mut GpuTemporalSession>;
+#[cfg(not(feature = "gpu"))]
+type GpuSessionArg<'a> = Option<&'a mut ()>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -186,6 +194,10 @@ pub struct FrameSequenceOutput {
     pub backend: &'static str,
     pub video_output: Option<PathBuf>,
     pub video_sha256: Option<String>,
+    pub audio_output: Option<PathBuf>,
+    pub audio_sha256: Option<String>,
+    pub audio_lufs: Option<f32>,
+    pub audio_peak_db: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -333,6 +345,7 @@ pub fn render(
         &cam_name,
         render_opts,
         &reg,
+        None,
     )?;
 
     let quality =
@@ -430,13 +443,46 @@ pub fn sample_storyboard_frames(start: u32, end: u32, count: u32) -> Vec<u32> {
         .collect()
 }
 
-pub fn ffmpeg_available() -> bool {
-    std::process::Command::new("ffmpeg")
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let side = dir.join(bin_name);
+            if side.is_file() && check_ffmpeg_bin(&side) {
+                return Some(side);
+            }
+            if dir.file_name().is_some_and(|n| n == "deps") {
+                if let Some(parent) = dir.parent() {
+                    let parent_side = parent.join(bin_name);
+                    if parent_side.is_file() && check_ffmpeg_bin(&parent_side) {
+                        return Some(parent_side);
+                    }
+                }
+            }
+        }
+    }
+    let path_bin = Path::new(bin_name);
+    if check_ffmpeg_bin(path_bin) {
+        return Some(path_bin.to_path_buf());
+    }
+    None
+}
+
+fn check_ffmpeg_bin(bin: &Path) -> bool {
+    std::process::Command::new(bin)
         .arg("-version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+pub fn ffmpeg_available() -> bool {
+    find_ffmpeg().is_some()
 }
 
 pub fn render_frames(
@@ -446,24 +492,37 @@ pub fn render_frames(
     frames: RangeInclusive<u32>,
     base_out: &Path,
 ) -> Result<FrameSequenceOutput, UmbraError> {
-    let is_mp4 = base_out
+    let ext = base_out
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-    if is_mp4 && !ffmpeg_available() {
-        return Err(UmbraError::Io {
-            diagnostics: vec![Diagnostic::error(
-                "IO003",
-                "ffmpeg not found on PATH for .mp4 video encoding",
-                Span::default(),
-            )
-            .with_hint("install ffmpeg on PATH to export .mp4, or use .png output to write an image sequence")],
-            scene: None,
-        });
-    }
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_mp4 = ext == "mp4";
+    let is_wav = ext == "wav";
+    let ffmpeg_bin = if is_mp4 {
+        match find_ffmpeg() {
+            Some(p) => Some(p),
+            None => {
+                return Err(UmbraError::Io {
+                    diagnostics: vec![Diagnostic::error(
+                        "IO003",
+                        "ffmpeg not found on PATH or side-by-side next to umbra executable for .mp4 video encoding",
+                        Span::default(),
+                    )
+                    .with_hint(
+                        "place ffmpeg.exe next to umbra.exe or on PATH to export .mp4, or use .png / .wav output",
+                    )],
+                    scene: None,
+                });
+            }
+        }
+    } else {
+        None
+    };
 
     let (mut graph, mut diags) = build_sequence_graph(source, opts, render_opts)?;
     let fps = graph.render.fps.clamp(1, 120);
+    let bpm = graph.render.bpm.clamp(1.0, 300.0);
     let shutter = graph.render.shutter;
     let cam_name = active_camera_name(&graph);
     let reg = PluginRegistry::default();
@@ -471,16 +530,82 @@ pub fn render_frames(
     let mut entries = Vec::new();
     let mut first_scene: Option<CheckReport> = None;
     let mut total_rays = 0u64;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut samples = 0u32;
-    let mut seed = 0u64;
-    let mut tonemap = Tonemap::Agx;
-    let mut exposure = 0.0f32;
-    let mut denoise = false;
+    let mut width = graph.render.width;
+    let mut height = graph.render.height;
+    let mut samples = graph.render.samples;
+    let mut seed = graph.render.seed;
+    let mut tonemap = graph.render.tonemap;
+    let mut exposure = graph.render.exposure;
+    let mut denoise = graph.render.denoise;
     let mut backend_name = "cpu";
 
     let start_frame = *frames.start();
+    let end_frame = *frames.end();
+
+    if is_wav {
+        evaluate_at_frame(&mut graph, start_frame as f32);
+        let compiled = compile(&graph).map_err(|errs| {
+            diags.extend(errs);
+            UmbraError::Validation {
+                diagnostics: diags.clone(),
+                scene: None,
+                render: None,
+            }
+        })?;
+        let aspect = compiled.render.width as f32 / compiled.render.height.max(1) as f32;
+        let audit = audit_scene(&compiled, aspect);
+        let first = CheckReport {
+            compiled: compiled.clone(),
+            camera_name: cam_name,
+            diagnostics: diags.clone(),
+            audit,
+        };
+        let mixed = mix_scene_audio(
+            &compiled.audio_tracks,
+            start_frame,
+            end_frame,
+            fps,
+            bpm,
+            compiled.render.seed,
+            &mut diags,
+            Some(&first),
+        )?;
+        let out_str = base_out.to_string_lossy().to_string();
+        if let Err(e) = umbra_io::write_wav_pcm16(&out_str, mixed.sample_rate, &mixed.samples) {
+            diags.push(Diagnostic::error("IO003", e.to_string(), Span::default()));
+            return Err(UmbraError::Io {
+                diagnostics: diags,
+                scene: Some(Box::new(first)),
+            });
+        }
+        let sha = std::fs::read(base_out)
+            .map(|b| sha256_hex(&b))
+            .unwrap_or_default();
+        return Ok(FrameSequenceOutput {
+            first_scene: first,
+            frames: entries,
+            diagnostics: diags,
+            total_rays: 0,
+            total_duration_ms: total_t0.elapsed().as_millis() as u64,
+            width,
+            height,
+            samples,
+            seed,
+            tonemap,
+            exposure,
+            shutter,
+            fps,
+            denoise,
+            backend: backend_name,
+            video_output: None,
+            video_sha256: None,
+            audio_output: Some(base_out.to_path_buf()),
+            audio_sha256: Some(sha),
+            audio_lufs: Some(mixed.integrated_lufs),
+            audio_peak_db: Some(mixed.peak_dbfs),
+        });
+    }
+
     let mp4_tmp_dir = if is_mp4 {
         let d = std::env::temp_dir().join(format!(
             "umbra_mp4_{}_{}",
@@ -507,6 +632,11 @@ pub fn render_frames(
         None
     };
 
+    #[cfg(feature = "gpu")]
+    let mut gpu_session = GpuTemporalSession::new();
+    #[cfg(not(feature = "gpu"))]
+    let mut gpu_session = ();
+
     for f in frames {
         let (compiled, audit, fb, bname, frame_ms) = compile_and_render_step(
             &mut graph,
@@ -516,6 +646,7 @@ pub fn render_frames(
             &cam_name,
             render_opts,
             &reg,
+            Some(&mut gpu_session),
         )?;
         if entries.is_empty() {
             width = compiled.render.width;
@@ -546,7 +677,8 @@ pub fn render_frames(
         });
     }
 
-    let (video_output, video_sha256) = if let Some(tmp_dir) = mp4_tmp_dir {
+    let (video_output, video_sha256, audio_lufs, audio_peak_db) = if let Some(tmp_dir) = mp4_tmp_dir
+    {
         if let Some(parent) = base_out.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
@@ -563,34 +695,79 @@ pub fn render_frames(
                 }
             }
         }
+
+        let audio_info = if let Some(first) = first_scene.as_ref() {
+            if !first.compiled.audio_tracks.is_empty() {
+                let mixed = mix_scene_audio(
+                    &first.compiled.audio_tracks,
+                    start_frame,
+                    end_frame,
+                    fps,
+                    bpm,
+                    first.compiled.render.seed,
+                    &mut diags,
+                    Some(first),
+                )?;
+                let wav_path = tmp_dir.join("audio.wav");
+                if let Err(e) = umbra_io::write_wav_pcm16(
+                    &wav_path.to_string_lossy(),
+                    mixed.sample_rate,
+                    &mixed.samples,
+                ) {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    diags.push(Diagnostic::error("IO003", e.to_string(), Span::default()));
+                    return Err(UmbraError::Io {
+                        diagnostics: diags,
+                        scene: first_scene.map(Box::new),
+                    });
+                }
+                Some((wav_path, mixed.integrated_lufs, mixed.peak_dbfs))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let pattern = tmp_dir.join("frame_%04d.png");
-        let ffmpeg_res = std::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-framerate",
-                &fps.to_string(),
-                "-start_number",
-                &start_frame.to_string(),
-                "-i",
-                &pattern.to_string_lossy(),
-                "-vf",
-                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                &base_out.to_string_lossy(),
-            ])
-            .output();
+        let ffmpeg_exe = ffmpeg_bin.expect("checked above");
+        let mut cmd = std::process::Command::new(&ffmpeg_exe);
+        cmd.args([
+            "-y",
+            "-framerate",
+            &fps.to_string(),
+            "-start_number",
+            &start_frame.to_string(),
+            "-i",
+            &pattern.to_string_lossy(),
+        ]);
+        if let Some((wav_path, _, _)) = &audio_info {
+            cmd.args(["-i", &wav_path.to_string_lossy()]);
+        }
+        cmd.args([
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ]);
+        if audio_info.is_some() {
+            cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+        }
+        cmd.args(["-movflags", "+faststart", &base_out.to_string_lossy()]);
+
+        let ffmpeg_res = cmd.output();
         let _ = std::fs::remove_dir_all(&tmp_dir);
         match ffmpeg_res {
             Ok(out) if out.status.success() => {
                 let vsha = std::fs::read(base_out)
                     .map(|b| sha256_hex(&b))
                     .unwrap_or_default();
-                (Some(base_out.to_path_buf()), Some(vsha))
+                let (lufs, peak) = audio_info
+                    .map(|(_, l, p)| (Some(l), Some(p)))
+                    .unwrap_or((None, None));
+                (Some(base_out.to_path_buf()), Some(vsha), lufs, peak)
             }
             Ok(out) => {
                 let err_txt = String::from_utf8_lossy(&out.stderr);
@@ -621,7 +798,7 @@ pub fn render_frames(
             }
         }
     } else {
-        (None, None)
+        (None, None, None, None)
     };
 
     Ok(FrameSequenceOutput {
@@ -642,6 +819,114 @@ pub fn render_frames(
         backend: backend_name,
         video_output,
         video_sha256,
+        audio_output: None,
+        audio_sha256: None,
+        audio_lufs,
+        audio_peak_db,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_scene_audio(
+    tracks: &[umbra_scene::AudioTrack],
+    start_frame: u32,
+    end_frame: u32,
+    fps: u32,
+    bpm: f32,
+    seed: u64,
+    diags: &mut Vec<Diagnostic>,
+    first: Option<&CheckReport>,
+) -> Result<umbra_io::MixedAudio, UmbraError> {
+    let frame_count = end_frame
+        .saturating_sub(start_frame)
+        .saturating_add(1)
+        .max(1);
+    let duration_sec = (frame_count as f32) / (fps.max(1) as f32);
+    let mut clips = Vec::with_capacity(tracks.len());
+    let _ = bpm;
+
+    for (idx, tr) in tracks.iter().enumerate() {
+        let offset_sec = (tr.start_frame - start_frame as f32) / (fps.max(1) as f32);
+        let clip_start_sec = offset_sec.max(0.0);
+        let trim_front_sec = (-offset_sec).max(0.0);
+
+        let (source, eff_duration) = match tr.kind {
+            umbra_scene::AudioTrackKind::Clip => {
+                let Some(path) = &tr.resolved_path else {
+                    continue;
+                };
+                let mut decoded =
+                    umbra_io::read_wav_stereo_48k(&path.to_string_lossy()).map_err(|e| {
+                        diags.push(Diagnostic::error("IO001", e.to_string(), tr.span));
+                        UmbraError::Io {
+                            diagnostics: diags.clone(),
+                            scene: first.cloned().map(Box::new),
+                        }
+                    })?;
+                if trim_front_sec > 0.0 {
+                    let skip = (trim_front_sec * umbra_io::MIX_SAMPLE_RATE as f32).round() as usize;
+                    if skip >= decoded.len() {
+                        continue;
+                    }
+                    decoded.drain(..skip);
+                }
+                let dur = if tr.duration_sec > 0.0 {
+                    (tr.duration_sec - trim_front_sec).max(0.0)
+                } else {
+                    0.0
+                };
+                if tr.duration_sec > 0.0 && dur <= 1e-4 {
+                    continue;
+                }
+                (umbra_io::AudioSource::WavSamples(decoded), dur)
+            }
+            umbra_scene::AudioTrackKind::Synth => {
+                let kind = umbra_io::AudioSynthKind::from_name(&tr.synth)
+                    .unwrap_or(umbra_io::AudioSynthKind::Chime);
+                let full_dur = if tr.duration_sec > 0.0 {
+                    tr.duration_sec
+                } else {
+                    1.0
+                };
+                let mut synth = umbra_io::synthesize_sfx(
+                    kind,
+                    tr.freq,
+                    full_dur,
+                    seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                );
+                if trim_front_sec > 0.0 {
+                    let skip = (trim_front_sec * umbra_io::MIX_SAMPLE_RATE as f32).round() as usize;
+                    if skip >= synth.len() {
+                        continue;
+                    }
+                    synth.drain(..skip);
+                }
+                let rem_dur = (full_dur - trim_front_sec).max(0.0);
+                if rem_dur <= 1e-4 {
+                    continue;
+                }
+                (umbra_io::AudioSource::WavSamples(synth), rem_dur)
+            }
+        };
+
+        clips.push(umbra_io::AudioClipSpec {
+            name: tr.name.clone(),
+            start_sec: clip_start_sec,
+            duration_sec: eff_duration,
+            gain: tr.gain,
+            pan: tr.pan,
+            fade_in_sec: tr.fade_in_sec,
+            fade_out_sec: tr.fade_out_sec,
+            source,
+        });
+    }
+
+    umbra_io::mix_audio_timeline(duration_sec, -16.0, &clips).map_err(|e| {
+        diags.push(Diagnostic::error("IO003", e.to_string(), Span::default()));
+        UmbraError::Io {
+            diagnostics: diags.clone(),
+            scene: first.cloned().map(Box::new),
+        }
     })
 }
 
@@ -715,6 +1000,7 @@ pub fn render_storyboard(
             &cam_name,
             render_opts,
             &reg,
+            None,
         )?;
         if sheet_rgb.is_empty() {
             tile_w = fb.width.max(1);
@@ -816,6 +1102,7 @@ fn temporal_seed(base_seed: u64, frame: f32) -> u64 {
     x ^ (x >> 27)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_and_render_step(
     graph: &mut SceneGraph,
     frame: f32,
@@ -824,6 +1111,7 @@ fn compile_and_render_step(
     cam_name: &str,
     render_opts: &RenderOptions,
     reg: &PluginRegistry,
+    gpu_session: GpuSessionArg<'_>,
 ) -> Result<(CompiledScene, SpatialAudit, Framebuffer, &'static str, u64), UmbraError> {
     evaluate_at_frame(graph, frame);
     let compiled = compile(graph).map_err(|errs| {
@@ -877,9 +1165,65 @@ fn compile_and_render_step(
     };
 
     let shutter = compiled.render.shutter.clamp(0.0, 1.0);
-    let has_motion = !graph.animations.is_empty() || graph.nodes.iter().any(|n| n.track.is_some());
+    let has_motion = !graph.animations.is_empty()
+        || graph.nodes.iter().any(|n| {
+            n.track.is_some() || n.physics.mode == umbra_scene::physics::PhysicsMode::Dynamic
+        })
+        || !graph.emitters.is_empty();
 
-    let mut fb = if shutter > 1e-5 && has_motion {
+    #[cfg(not(feature = "gpu"))]
+    let _ = gpu_session;
+
+    let mut fb = if backend_choice == Backend::Gpu {
+        #[cfg(feature = "gpu")]
+        {
+            let mut sub_pairs: Vec<(CompiledScene, RenderSettings)> = Vec::new();
+            if shutter > 1e-5 && has_motion {
+                let steps = compiled.render.samples.clamp(2, 6);
+                let spp_per_step = (compiled.render.samples / steps).max(1);
+                for step in 0..steps {
+                    let sub_f = frame + shutter * ((step as f32 + 0.5) / steps as f32);
+                    evaluate_at_frame(graph, sub_f);
+                    let sub_compiled = compile(graph).map_err(|errs| {
+                        diags.extend(errs);
+                        UmbraError::Validation {
+                            diagnostics: diags.clone(),
+                            scene: first_scene.clone().map(Box::new),
+                            render: None,
+                        }
+                    })?;
+                    let mut sub_settings = sub_compiled.render.clone();
+                    sub_settings.samples = spp_per_step;
+                    sub_settings.denoise = false;
+                    sub_settings.seed = temporal_seed(sub_compiled.render.seed, frame)
+                        .wrapping_add((step as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+                    sub_pairs.push((sub_compiled, sub_settings));
+                }
+                evaluate_at_frame(graph, frame);
+            } else {
+                let mut single = compiled.render.clone();
+                single.seed = temporal_seed(single.seed, frame);
+                sub_pairs.push((compiled.clone(), single));
+            }
+            let refs: Vec<(&CompiledScene, RenderSettings)> =
+                sub_pairs.iter().map(|(c, s)| (c, s.clone())).collect();
+            let mut final_settings = compiled.render.clone();
+            final_settings.seed = temporal_seed(final_settings.seed, frame);
+            let res = match gpu_session {
+                Some(session) => session.render_frame(&refs, &final_settings),
+                None => GpuTemporalSession::render_stateless(&refs, &final_settings),
+            };
+            res.map_err(|e| {
+                map_render_err(e, diags);
+                UmbraError::Render {
+                    diagnostics: diags.clone(),
+                    scene: first_scene.clone().map(Box::new),
+                }
+            })?
+        }
+        #[cfg(not(feature = "gpu"))]
+        unreachable!()
+    } else if shutter > 1e-5 && has_motion {
         let steps = compiled.render.samples.clamp(2, 6);
         let spp_per_step = (compiled.render.samples / steps).max(1);
         let mut blended: Vec<PixelAccum> = Vec::new();
@@ -957,6 +1301,7 @@ fn compile_and_render_step(
             });
         }
     }
+    overlay::apply_overlays(&compiled.overlays, frame, &mut fb.rgb, fb.width, fb.height);
     let frame_ms = ft0.elapsed().as_millis() as u64;
     Ok((compiled, audit, fb, backend_name, frame_ms))
 }
@@ -1013,7 +1358,7 @@ fn draw_tile_separator_and_badge(
         }
     }
     for (ci, ch) in chars.iter().enumerate() {
-        let rows = glyph_5x7(*ch);
+        let rows = overlay::glyph_5x7(*ch);
         let gx0 = bx0 + pad + ci as u32 * step;
         let gy0 = by0 + pad;
         for (ry, bits) in rows.iter().enumerate() {
@@ -1028,24 +1373,6 @@ fn draw_tile_separator_and_badge(
                 }
             }
         }
-    }
-}
-
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch {
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
-        _ => [0; 7],
     }
 }
 
@@ -1177,7 +1504,10 @@ pub fn load_and_compile(
 
     if opts.frame.is_some()
         || !graph.animations.is_empty()
-        || graph.nodes.iter().any(|n| n.track.is_some())
+        || graph.nodes.iter().any(|n| {
+            n.track.is_some() || n.physics.mode == umbra_scene::physics::PhysicsMode::Dynamic
+        })
+        || !graph.emitters.is_empty()
     {
         evaluate_at_frame(&mut graph, opts.frame.unwrap_or(0.0));
     }
@@ -1414,6 +1744,10 @@ impl umbra_scene::AssetLoader for SandboxedAssetLoader {
             height,
             pixels,
         })
+    }
+
+    fn resolve_audio_path(&self, path: &str, span: Span) -> Result<PathBuf, Diagnostic> {
+        self.resolve_sandboxed(path, span)
     }
 }
 
@@ -1774,6 +2108,48 @@ mod tests {
             assert_eq!(err.exit_code(), 3);
             assert!(err.message().contains("IO003"));
         }
+
+        // Step 1: 2D overlays (title + letterbox bars) & deterministic WAV audio mixing.
+        let film_script = r#"
+            scene "Step1" {
+                render { width 128; height 72; samples 2; fps 24; bpm 120; }
+                camera main { pos [0, 1.0, 4.0]; target [0, 0.5, 0]; fov 45; }
+                material m { base [0.3, 0.5, 0.8]; roughness 0.4; }
+                part box1 { mesh box 1 1 1; material m; ground true; }
+                light sun { type directional; direction [-0.3, -1.0, -0.4]; power 3; }
+                audio bed { type synth; synth pad; beat 0; duration 1.0; gain 0.6; }
+                audio hit { type synth; synth chime; beat 1; duration 0.6; gain 0.9; pan 0.25; }
+                overlay title { type title; text "HELLO FILM"; color [1, 1, 1]; start_frame 0; end_frame 12; size 2; }
+                overlay scope { type bars; size 2.39; }
+            }
+        "#;
+        let wav_path = dir.join("mix.wav");
+        let wav_seq = render_frames(
+            film_script,
+            &SceneOptions::default(),
+            &RenderOptions::default(),
+            0..=23,
+            &wav_path,
+        )
+        .unwrap();
+        assert!(wav_path.exists());
+        assert!(wav_seq.audio_output.is_some());
+        let lufs = wav_seq.audio_lufs.unwrap();
+        assert!(lufs > -24.0 && lufs < -8.0, "lufs={lufs}");
+
+        let still_title = render(
+            film_script,
+            &SceneOptions {
+                frame: Some(0.0),
+                ..Default::default()
+            },
+            &RenderOptions::default(),
+        )
+        .unwrap();
+        // Top/bottom rows should be dark letterbox bars.
+        assert_eq!(still_title.framebuffer.rgb[0], 0);
+        assert_eq!(still_title.framebuffer.rgb[1], 0);
+        assert_eq!(still_title.framebuffer.rgb[2], 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -143,8 +143,9 @@ Build upward, no rewrite. Each phase ships something watchable.
 - Acceptance met: `examples/short_rigged/` remakes the 15 s short with real
   leg/arm swing, shoulder-pivot lift, and wave finale
   (`cargo run --release --example short_rigged -- <out_dir> [cpu|raster]`).
-- Honest scope: no IK foot planting, facial/lip-sync, cloth, or talk clip
-  yet; clips are procedural joint tracks, not motion capture.
+- Honest scope: no facial/lip-sync, cloth, or talk clip yet; clips are
+  procedural joint tracks, not motion capture. (2-bone IK arrived with
+  AI-Director Step 3; biped preset ships arm/leg IK chains.)
 
 ### Phase C — Asset library, movie DSL, dialogue/audio (done, 2026-12-31)
 - Asset library: `use robot|alien|star|tree|cottage|lamp|rock|signpost|
@@ -174,3 +175,19 @@ auto-focus, storyboard contact sheets, MCP 6 tools; M2 Catmull-Clark
 `.mp4` encoding via external `ffmpeg`. CPU-side features verified in the
 merge; GPU parity/speed claims remain unverified until run on real GPU
 hardware.
+
+## AI-Director Steps 1-3 (merged 2026-12-31)
+
+Sumith's source steps merged on top of Phases A/B/C: Step 1 pure-Rust
+audio decoder/synth/mixer (BS.1770 loudness, limiter, beat grid),
+overlay compositor (title/subtitle/fade/bars), muxed mp4/wav; Step 2
+SDF sculpting + marching cubes, deterministic rigid-body physics,
+instanced particle emitters; Step 3 2-bone IK, track on
+part/instance/group, squash morphs, BLAS caching, GPU WGSL denoise +
+temporal reprojection. Overlaps reconciled: his audio/overlay engine
+with Phase C dialogue timing/SRT; his IK with Phase B clips (biped
+preset includes arm/leg IK chains). CPU-side features verified in the
+merge; GPU temporal/parity/speed claims remain unverified until run on
+real GPU hardware. Next: Phase D trust fixes (strict-validation
+consistency, audit cap, MCP image content, emitter-light grouping,
+documentation truth pass).

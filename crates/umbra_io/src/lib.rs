@@ -4,6 +4,7 @@ use std::fmt;
 
 use image::{ImageBuffer, Rgb};
 
+pub mod audio;
 pub mod fbx;
 pub mod gltf;
 pub mod obj;
@@ -15,6 +16,11 @@ pub mod usd;
 pub mod volume;
 pub mod zip_store;
 
+pub use audio::{
+    decode_wav_stereo_48k, encode_wav_pcm16_bytes, measure_bs1770_lufs, mix_audio_timeline,
+    read_wav_stereo_48k, synthesize_sfx, write_wav_pcm16, AudioClipSpec, AudioSource,
+    AudioSynthKind, MixedAudio, MIX_SAMPLE_RATE,
+};
 pub use fbx::{export_fbx, import_fbx};
 pub use gltf::{
     export_glb, import_gltf, ImportedAsset, ImportedLight, ImportedLightKind, ImportedMaterial,

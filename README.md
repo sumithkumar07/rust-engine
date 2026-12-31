@@ -4,14 +4,15 @@ Pure-headless, deterministic Rust 3D engine designed for AI agents (`write -> ch
 
 ## What Umbra v1 Does
 
-- **Procedural, Movie & CSG Scene Engine:** `.umbra` DSL with `let` variables, arithmetic expressions (`+ - * /`), spatial alignment (`on "<part>.<face>"`, `ground`), span-tracked diagnostics (`DSL*`/`SCN*`/`MAT*`/`GEO*`), spatial/visibility audit (`umbra check --json`), parametric primitives, `cyclorama` studio cove, 3D Catmull-Rom spline `tube`, `extrude`, `lathe`/`revolve`, Catmull-Clark `subdiv 1..3`, `bevel`, `taper`, `bend`, `array`/`radial_array`, `mirror`, deterministic BSP + T-junction CSG (`union`/`subtract`/`intersect`), mesh repair, printability checks, procedural `MaterialGraph`, keyframe animation (`--frame`, `--frames`, `--storyboard`, `--shutter`, `--fps`) with easing (`linear|step|ease_in|ease_out|smooth|bounce`), `track` cameras/lights with auto-focus, animated lights & materials, and 4-bone auto-skinning + morph targets.
-- **Deterministic Rendering:**
+- **Procedural, Movie, Physics & CSG Scene Engine:** `.umbra` DSL with `let` variables, arithmetic expressions (`+ - * /`), spatial alignment (`on "<part>.<face>"`, `ground`), span-tracked diagnostics (`DSL*`/`SCN*`/`MAT*`/`GEO*`), spatial/visibility audit (`umbra check --json`), parametric primitives, smooth organic **SDF sculpting + 3D Marching Cubes** (`mesh sdf`), `cyclorama` studio cove, 3D Catmull-Rom spline `tube`, `extrude`, `lathe`/`revolve`, Catmull-Clark `subdiv 1..3`, `bevel`, `taper`, `bend`, `array`/`radial_array`, `mirror`, deterministic BSP + T-junction CSG (`union`/`subtract`/`intersect`), mesh repair, printability checks, procedural `MaterialGraph`, **fixed-timestep rigid-body `physics`**, deterministic **instanced particle `emitter`s**, keyframe animation (`--frame`, `--frames`, `--storyboard`, `--shutter`, `--fps`, `--bpm`) with easing (`linear|step|ease_in|ease_out|smooth|bounce`), `track` on cameras/lights/parts/groups, analytical **2-bone `ik` solver**, and 4-bone auto-skinning + localized/volume-preserving `squash` morph targets with **static `Blas` caching**.
+- **Deterministic Rendering & Audio/Video Finishing:**
   - `CpuPathTracer` (`--backend cpu`): zero-GPU SAH BVH with `intersect_any` fast shadow occlusion + two-level `Blas`/`Tlas` (`Bvh8`), NEE + MIS, 2-stratum explicit/emitter RIS/ReSTIR (`--restir`), GGX/Lambert, clearcoat, stochastic `opacity` cutouts/transparency, dielectric transmission + dispersion, HDRI CDF sampling, physical Rayleigh+Mie sky, volumetric fog, `ground_fade`, EV `--exposure`, shutter motion blur (`--shutter`), pure-Rust À-Trous denoiser (`--denoise`), AgX/ACES/None.
   - `SoftRasterBackend` (`--backend raster`): scanline-binned shadow-mapped CPU PBR rasterizer.
-  - `GpuPathTracer` (`--backend gpu`) & `GpuRasterPreview` (`--backend gpu-raster`): optional headless `wgpu` backend with cached device/pipelines, persistent BLAS/geometry & pooled output buffers, two-level GPU TLAS+BLAS instancing, procedural `MaterialGraph`, physical sky, volumetric fog, `ground_fade`, stochastic `opacity`, dispersion, RIS, EV exposure, shutter motion blur, and `--denoise`.
-- **Headless Agent Library, CLI, MCP & Worker:** Unified `crates/umbra` Rust facade (`gpu` feature-gated), CLI `umbra spec|check|info|render|export|pack|batch --json` (`umbra/report/v1` with `--strict` render quality telemetry, `--storyboard N` contact sheets, and optional `.mp4` output via `ffmpeg` on PATH), stdio `umbra mcp` server (6 tools: `umbra_spec`, `umbra_check`, `umbra_render`, `umbra_render_sequence`, `umbra_storyboard`, `umbra_export`), persistent `umbra worker` mode keeping GPU hot, in-process `umbra_plugin` post passes (`--post-pass bloom|vignette`), and `crates/umbra_py` Python bindings.
+  - `GpuPathTracer` (`--backend gpu`) & `GpuRasterPreview` (`--backend gpu-raster`): optional headless `wgpu` backend with cached device/pipelines, persistent BLAS/geometry & pooled output buffers, two-level GPU TLAS+BLAS instancing, **pure-WGSL GPU À-Trous denoiser + variance-clipped temporal reprojection (`GpuTemporalSession`)**, **in-VRAM sub-frame shutter accumulation**, procedural `MaterialGraph`, physical sky, volumetric fog, `ground_fade`, stochastic `opacity`, dispersion, RIS, and EV exposure.
+  - **Audio, Overlays & `.mp4` Muxing:** Deterministic `audio` (`clip` WAV 8/16/24/32/float32 + `synth` `boom|whoosh|chime|pad|kick|click`), BS.1770-4 loudness normalization + peak limiter, pure-Rust `5x7` bitmap `overlay` compositor (`title|subtitle|fade|bars`), `-o out.wav`, and muxed `-o out.mp4` (`H.264` + `AAC`) via `ffmpeg`.
+- **Headless Agent Library, CLI, MCP & Worker:** Unified `crates/umbra` Rust facade (`gpu` feature-gated), CLI `umbra spec|check|info|render|export|pack|batch --json` (`umbra/report/v1` with `--strict` render quality telemetry, `--storyboard N` contact sheets, and `.wav`/`.mp4` output), stdio `umbra mcp` server (6 tools: `umbra_spec`, `umbra_check`, `umbra_render`, `umbra_render_sequence`, `umbra_storyboard`, `umbra_export`), persistent `umbra worker` mode keeping GPU hot, in-process `umbra_plugin` post passes (`--post-pass bloom|vignette`), and `crates/umbra_py` Python bindings.
 
-## Movie Engine (Phase A + B)
+## Movie Engine (Phase A + B + C, AI-Director Steps 1-3)
 
 Direction: the engine an AI agent makes movies in — connect an agent via
 MCP/library, prompt in simple scenes, and it models, animates, and renders
@@ -37,10 +38,12 @@ rock|signpost|set_day|set_night as <name> { pos rot scale color }`), a
 `umbra movie film.movie -o film.mp4` — burned-in subtitles, sidecar `.srt`,
 and a muxed audio track (user WAV per line, else placeholder tones; no TTS
 yet). Acceptance short: `examples/lost_lamp/` (30 s, presets only).
-Honest scope: no IK, facial/lip-sync, cloth, or speech synthesis yet,
-see [docs/PLAN.md](docs/PLAN.md). M1-M3 movie upgrade (easing,
-track/auto-focus, storyboard, subdiv/tube/cyclorama, shutter, .mp4 via
-external ffmpeg) is merged; GPU parity/speed claims are not yet
+Honest scope: no facial/lip-sync, cloth, or speech synthesis yet;
+see [docs/PLAN.md](docs/PLAN.md). M1-M3 + AI-Director Steps 1-3 are merged: easing/track/storyboard,
+subdiv/tube/cyclorama, SDF sculpting, rigid-body physics, particle
+emitters, 2-bone IK (biped preset ships arm/leg IK chains), pure-Rust
+audio synth/mixer with loudness normalization, overlay compositor, and
+GPU temporal denoising. GPU parity/speed/temporal claims are not yet
 independently verified on real GPU hardware.
 
 ## Supported Formats (v1)

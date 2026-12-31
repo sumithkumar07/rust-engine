@@ -408,6 +408,9 @@ pub enum StatementKind {
     Import,
     Animate,
     Skeleton,
+    Audio,
+    Overlay,
+    Emitter,
     Character,
     Play,
 }
@@ -426,6 +429,9 @@ impl StatementKind {
         Self::Import,
         Self::Animate,
         Self::Skeleton,
+        Self::Audio,
+        Self::Overlay,
+        Self::Emitter,
         Self::Character,
         Self::Play,
     ];
@@ -444,6 +450,9 @@ impl StatementKind {
             Self::Import => "import",
             Self::Animate => "animate",
             Self::Skeleton => "skeleton",
+            Self::Audio => "audio",
+            Self::Overlay => "overlay",
+            Self::Emitter => "emitter",
             Self::Character => "character",
             Self::Play => "play",
         }
@@ -470,6 +479,7 @@ impl StatementKind {
                 "restir",
                 "shutter",
                 "fps",
+                "bpm",
             ],
             Self::Camera => &[
                 "type",
@@ -529,12 +539,18 @@ impl StatementKind {
                 "skeleton",
                 "skin",
                 "morph",
+                "physics",
+                "mass",
+                "restitution",
+                "friction",
+                "velocity",
+                "track",
                 "attach",
             ],
             Self::Instance => &[
-                "mesh", "material", "pos", "rot", "scale", "on", "ground", "visible",
+                "mesh", "material", "pos", "rot", "scale", "on", "ground", "visible", "track",
             ],
-            Self::Group => &["pos", "rot", "scale", "on", "ground", "attach"],
+            Self::Group => &["pos", "rot", "scale", "on", "ground", "track", "attach"],
             Self::Light => &[
                 "type",
                 "shape",
@@ -556,6 +572,7 @@ impl StatementKind {
                 "turbidity",
                 "fog_density",
                 "ground_fade",
+                "gravity",
             ],
             Self::Import => &["path", "as"],
             Self::Animate => &[
@@ -575,7 +592,40 @@ impl StatementKind {
                 "opacity",
                 "interpolation",
             ],
-            Self::Skeleton => &["bone"],
+            Self::Skeleton => &["bone", "ik"],
+            Self::Audio => &[
+                "type", "path", "synth", "freq", "frame", "beat", "duration", "gain", "pan",
+                "fade_in", "fade_out",
+            ],
+            Self::Overlay => &[
+                "type",
+                "text",
+                "color",
+                "bg",
+                "start_frame",
+                "end_frame",
+                "start_beat",
+                "end_beat",
+                "fade",
+                "size",
+                "pos",
+                "align",
+            ],
+            Self::Emitter => &[
+                "shape",
+                "size",
+                "material",
+                "pos",
+                "dir",
+                "spread",
+                "speed",
+                "gravity",
+                "rate",
+                "count",
+                "lifetime",
+                "start_frame",
+                "seed",
+            ],
             Self::Character => &[
                 "height",
                 "leg",
@@ -611,6 +661,9 @@ impl StatementKind {
                 | Self::Import
                 | Self::Animate
                 | Self::Skeleton
+                | Self::Audio
+                | Self::Overlay
+                | Self::Emitter
                 | Self::Character
                 | Self::Play
         )
@@ -1158,22 +1211,25 @@ pub fn dsl_spec_text() -> String {
     out.push_str(
         "Vars/Math: let w = 1.5; pos [w*0.5, (w+0.2)/2, -0.5];\n\
          Shapes (`mesh`): plane W [D] | box W H D | sphere R | cylinder R H | cone R H | torus R r | disk R | cyclorama W [H] [R]\n\
-         extrude H [x0,z0,...] | lathe SEGS [r0,y0,...] [DEG] | tube R [SEGS] [x0,y0,z0,...]\n\
-         Part ops (in order): pos [x,y,z]; rot [rx,ry,rz]; scale s|[sx,sy,sz];\n\
+         extrude H [x0,z0,...] | lathe SEGS [r0,y0,...] [DEG] | tube R [SEGS] [x0,y0,z0,...] | sdf [RES] sphere|box|capsule|torus ... (smooth_union|smooth_sub|union|sub|intersect)\n\
+         Part ops (in order): pos [x,y,z]; rot [rx,ry,rz]; scale s|[sx,sy,sz]; physics dynamic|static;\n\
          ground true|y; on \"earlier_part.top|bottom|left|right|front|back|center\" [gap];\n\
          subdiv 1..3; bevel w; taper k; bend deg; array N [dx,dy,dz]; radial_array N deg [ax,ay,az] ([ox,oy,oz]); mirror [nx,ny,nz];\n\
          union|subtract|intersect \"earlier\"; weld [eps]; repair true; manifold true|false; visible false;\n\
-         skeleton <skel>; skin auto; morph <name> [dx,dy,dz]; attach \"<character>.<joint>\";\n\
-         Character: character \"robot\" { height leg arm shoulder_width hip_width pos rot } biped joints root hips spine chest neck head shoulder/elbow/wrist_l/r hip/knee/ankle_l/r;\n\
-         Play: play \"robot\" { clip idle|walk|wave|point|lift|look_at; from F; to F; speed amplitude crossfade move [dx,dy,dz] yaw pitch };\n\
+         skeleton <skel>; skin auto; morph <name> [dx,dy,dz] ([cx,cy,cz] r | squash);\n\
+         Skeleton: bone <n> <parent|none> [p] [r]; ik <name> <u_b> <l_b> <e_b> ([pole]);\n\
          Animate <target>: interpolation linear|step|ease_in|ease_out|smooth|bounce; pos|rot|scale|target|fov|power|color|base|emission|emission_strength|roughness|metallic|opacity;\n\
          Lights: type area|directional|point; shape rect [w,h] | disk r | sphere r; direction [x,y,z]; angle deg; power W; track <node>;\n\
          Environment: ground_fade true|dist; sky true|false; sun_direction [x,y,z]; fog_density d;\n\
+         Audio: type clip|synth; path \"rel.wav\"; synth boom|whoosh|chime|pad|kick|click; frame F | beat B;\n\
+         Overlay: type title|subtitle|fade|bars; text \"...\"; start_frame A | start_beat B; end_frame C; align top|center|bottom;\n\
          Nodes: node base|roughness checker|fbm|marble|voronoi|ramp ...; node bump noise scale amt;\n\
          Imports: import \"rel.glb|gltf|obj|stl|usda|usdc|ply|fbx|abc\" as <alias>; instance <alias> { pos ...; };\n\
+         Character: character \"robot\" { height leg arm shoulder_width hip_width pos rot } biped joints root hips spine chest neck head shoulder/elbow/wrist_l/r hip/knee/ankle_l/r; attach \"<character>.<joint>\" on part/group;\n\
+         Play: play \"robot\" { clip idle|walk|wave|point|lift|look_at; from F; to F; speed amplitude crossfade move [dx,dy,dz] yaw pitch };\n\
          Assets: use robot|alien|star|tree|cottage|lamp|rock|signpost|set_day|set_night as <name> { pos [x,y,z]; rot yaw; scale s; color [r,g,b]; } (characters: play \"<name>\" clips);\n\
          Movie file (.movie): movie \"T\" { fps 12; width 480; height 270; samples 8; shot \"s\" { scene \"s.umbra\"; frames 0..59; camera \"wide\"; dialogue \"Hero\" at 1.0 for 2.5 \"Hi!\"; } } -> umbra movie file.movie -o out.mp4;\n\
-         CLI/MCP: umbra spec | check|render|export|pack|batch FILE [--json --preview --strict --exposure EV --shutter 0..1 --fps N --frames A:B --storyboard N --backend cpu|gpu|raster|gpu-raster --denoise] | mcp | worker | movie FILE -o out.mp4\n",
+         CLI/MCP: umbra spec | check|render|export|pack|batch FILE [--json --preview --strict --exposure EV --shutter 0..1 --fps N --frames A:B --storyboard N --backend cpu|gpu|raster|gpu-raster --denoise] [-o out.png|out.mp4|mix.wav] | mcp | worker | movie FILE -o out.mp4\n",
     );
     out
 }

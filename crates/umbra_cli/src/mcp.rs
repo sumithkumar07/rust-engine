@@ -130,7 +130,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "umbra_render_sequence",
-            "description": "Render an inclusive animation frame range to sequential PNG frames or .mp4 (if ffmpeg installed).",
+            "description": "Render an inclusive animation frame range to sequential PNG frames, muxed .mp4 (with audio tracks if defined and ffmpeg present), or mixed .wav audio track.",
             "inputSchema": {
                 "type": "object",
                 "required": ["start_frame", "end_frame", "out_path"],
@@ -405,6 +405,10 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                             "frames": frames_v,
                             "video_output": seq.video_output.as_ref().map(|p| p.to_string_lossy().to_string()),
                             "video_sha256": seq.video_sha256,
+                            "audio_output": seq.audio_output.as_ref().map(|p| p.to_string_lossy().to_string()),
+                            "audio_sha256": seq.audio_sha256,
+                            "audio_lufs": seq.audio_lufs.map(|v| (v * 100.0).round() / 100.0),
+                            "audio_peak_db": seq.audio_peak_db.map(|v| (v * 100.0).round() / 100.0),
                             "rays": seq.total_rays,
                             "duration_ms": seq.total_duration_ms,
                         }),

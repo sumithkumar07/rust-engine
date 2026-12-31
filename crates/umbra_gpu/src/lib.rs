@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod denoise;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
@@ -9,7 +11,7 @@ use umbra_geom::Bvh;
 use umbra_math::{Aabb, Mat4, Ray, Vec3};
 use umbra_render::{finalize_framebuffer, Framebuffer, PixelAccum, RenderBackend, RenderError};
 use umbra_scene::material_nodes::{NodeSlot, NoiseKind, ShaderNodeOp};
-use umbra_scene::{AreaShape, CompiledScene, LightKind, RenderSettings, Tonemap, Triangle};
+use umbra_scene::{AreaShape, Camera, CompiledScene, LightKind, RenderSettings, Tonemap, Triangle};
 use wgpu::util::DeviceExt;
 
 const PATH_TRACE_WGSL: &str = include_str!("path_trace.wgsl");
@@ -92,9 +94,12 @@ struct CachedSceneData {
     buf: Arc<wgpu::Buffer>,
 }
 
-struct CachedOutput {
+pub(crate) struct CachedOutput {
     capacity: u64,
+    hdr_capacity: u64,
     out_buf: Arc<wgpu::Buffer>,
+    ping_buf: Arc<wgpu::Buffer>,
+    pong_buf: Arc<wgpu::Buffer>,
     staging_buf: Arc<wgpu::Buffer>,
 }
 
@@ -111,13 +116,14 @@ struct GpuSceneCache {
     output_pool: Vec<CachedOutput>,
 }
 
-struct GpuState {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+pub(crate) struct GpuState {
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
     pt_layout: wgpu::BindGroupLayout,
     pt_pipeline: wgpu::ComputePipeline,
     raster_layout: wgpu::BindGroupLayout,
     raster_pipeline: wgpu::RenderPipeline,
+    pub(crate) denoise: denoise::DenoisePipelines,
     cache: Mutex<GpuSceneCache>,
     exec_lock: Mutex<()>,
 }
@@ -150,11 +156,13 @@ fn init_gpu_state() -> Result<GpuState, RenderError> {
     })
     .ok_or_else(|| RenderError("no headless wgpu GPU/fallback adapter available".into()))?;
 
+    let adapter_limits = adapter.limits();
+    let min_ubo_align = adapter_limits.min_uniform_buffer_offset_alignment;
     let (device, queue) = block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("umbra_headless_device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits),
             memory_hints: wgpu::MemoryHints::Performance,
         },
         None,
@@ -278,6 +286,7 @@ fn init_gpu_state() -> Result<GpuState, RenderError> {
         multiview: None,
         cache: None,
     });
+    let denoise = denoise::init_denoise_pipelines(&device, min_ubo_align);
     if let Some(err) = block_on(device.pop_error_scope()) {
         return Err(RenderError(format!("wgpu pipeline init error: {err}")));
     }
@@ -289,6 +298,7 @@ fn init_gpu_state() -> Result<GpuState, RenderError> {
         pt_pipeline,
         raster_layout,
         raster_pipeline,
+        denoise,
         cache: Mutex::new(GpuSceneCache::default()),
         exec_lock: Mutex::new(()),
     })
@@ -478,13 +488,69 @@ impl RenderBackend for GpuPathTracer {
         scene: &CompiledScene,
         settings: &RenderSettings,
     ) -> Result<Framebuffer, RenderError> {
-        let want_guides = settings.denoise && settings.width >= 3 && settings.height >= 3;
-        let (accum, rays, non_finite) = render_gpu_hdr(scene, settings, want_guides)?;
+        let do_denoise = settings.denoise && settings.width >= 3 && settings.height >= 3;
+        let w = settings.width;
+        let h = settings.height;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            return Err(RenderError("invalid render resolution".into()));
+        }
+        let samples = settings.samples.max(1);
+        let state = get_gpu_state()?;
+        let stride_v4 = if do_denoise { 4u64 } else { 1u64 };
+        let hdr_size = (w as u64) * (h as u64) * 16;
+        let out_size = (w as u64) * (h as u64) * stride_v4 * 16;
+        let out_slot = acquire_output_buffers(state, out_size, hdr_size);
+
+        let result = {
+            let _exec = state.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+            dispatch_pt_into_output_locked(
+                state,
+                scene,
+                settings,
+                do_denoise,
+                0,
+                !do_denoise,
+                &out_slot,
+            )?;
+            if do_denoise {
+                denoise::run_gpu_denoise(
+                    state,
+                    &out_slot.out_buf,
+                    &out_slot.ping_buf,
+                    &out_slot.pong_buf,
+                    &out_slot.staging_buf,
+                    None,
+                    None,
+                    w,
+                    h,
+                    samples,
+                )?;
+                readback_denoised_colors(&state.device, &out_slot.staging_buf, hdr_size, w, h)?
+            } else {
+                readback_hdr_accum(
+                    &state.device,
+                    &out_slot.staging_buf,
+                    out_size,
+                    w,
+                    h,
+                    samples,
+                    false,
+                )?
+            }
+        };
+        release_output_buffers(state, out_slot);
+
+        let (accum, non_finite) = result;
+        let rays = (w as u64) * (h as u64) * (samples as u64);
+        let mut post_settings = settings.clone();
+        if do_denoise {
+            post_settings.denoise = false;
+        }
         Ok(finalize_framebuffer(
             &accum,
-            settings.width,
-            settings.height,
-            settings,
+            w,
+            h,
+            &post_settings,
             rays,
             non_finite,
         ))
@@ -500,6 +566,229 @@ impl RenderBackend for GpuPathTracer {
     }
 }
 
+/// Persistent GPU sequence session holding VRAM temporal reprojection history (`history_buf`)
+/// and executing multi-subframe shutter accumulation + GPU À-Trous denoising inside VRAM
+/// before a single staging readback per video frame.
+#[derive(Default)]
+pub struct GpuTemporalSession {
+    history_buf: Option<wgpu::Buffer>,
+    history_cap: u64,
+    prev_w: u32,
+    prev_h: u32,
+    prev_camera: Option<Camera>,
+    frame_index: u32,
+}
+
+impl GpuTemporalSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_camera = None;
+        self.prev_w = 0;
+        self.prev_h = 0;
+        self.frame_index = 0;
+    }
+
+    pub fn frame_count(&self) -> u32 {
+        self.frame_index
+    }
+
+    pub fn render_frame(
+        &mut self,
+        sub_scenes: &[(&CompiledScene, RenderSettings)],
+        final_settings: &RenderSettings,
+    ) -> Result<Framebuffer, RenderError> {
+        let state = get_gpu_state()?;
+        let w = final_settings.width;
+        let h = final_settings.height;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            return Err(RenderError("invalid render resolution".into()));
+        }
+        let do_denoise = final_settings.denoise && w >= 3 && h >= 3;
+        let out_size = (w as u64) * (h as u64) * (if do_denoise { 4u64 } else { 1u64 }) * 16;
+        let mut same_dim_prev = self.prev_w == w && self.prev_h == h && self.prev_camera.is_some();
+        if do_denoise && self.history_cap < out_size {
+            self.history_buf = Some(state.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("temporal_history"),
+                size: out_size,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }));
+            self.history_cap = out_size;
+            same_dim_prev = false;
+        }
+        let prev_cam_owned = if same_dim_prev {
+            self.prev_camera
+        } else {
+            None
+        };
+        let fb = render_subframes_vram(
+            state,
+            sub_scenes,
+            final_settings,
+            self.history_buf.as_ref(),
+            prev_cam_owned.as_ref(),
+        )?;
+        if do_denoise {
+            self.prev_w = w;
+            self.prev_h = h;
+            self.prev_camera = sub_scenes.first().map(|(c, _)| c.camera);
+            self.frame_index = self.frame_index.saturating_add(1);
+        } else {
+            self.prev_camera = None;
+        }
+        Ok(fb)
+    }
+
+    /// Renders 1+ shutter sub-frames with in-VRAM accumulation + GPU À-Trous denoising without
+    /// allocating a persistent temporal history buffer (ideal for isolated stills/storyboard tiles).
+    pub fn render_stateless(
+        sub_scenes: &[(&CompiledScene, RenderSettings)],
+        final_settings: &RenderSettings,
+    ) -> Result<Framebuffer, RenderError> {
+        let state = get_gpu_state()?;
+        render_subframes_vram(state, sub_scenes, final_settings, None, None)
+    }
+}
+
+fn render_subframes_vram(
+    state: &GpuState,
+    sub_scenes: &[(&CompiledScene, RenderSettings)],
+    final_settings: &RenderSettings,
+    history_buf: Option<&wgpu::Buffer>,
+    prev_cam: Option<&Camera>,
+) -> Result<Framebuffer, RenderError> {
+    if sub_scenes.is_empty() {
+        return Err(RenderError("render requires at least one sub-frame".into()));
+    }
+    let w = final_settings.width;
+    let h = final_settings.height;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(RenderError("invalid render resolution".into()));
+    }
+    let do_denoise = final_settings.denoise && w >= 3 && h >= 3;
+    let stride_v4 = if do_denoise { 4u64 } else { 1u64 };
+    let hdr_size = (w as u64) * (h as u64) * 16;
+    let out_size = (w as u64) * (h as u64) * stride_v4 * 16;
+
+    let out_slot = acquire_output_buffers(state, out_size, hdr_size);
+    let mut total_samples = 0u32;
+    let res = {
+        let _exec = state.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, &(sub_scene, ref sub_settings)) in sub_scenes.iter().enumerate() {
+            let s = sub_settings.samples.max(1);
+            let accum_mode = u32::from(idx > 0);
+            let copy_to_staging = !do_denoise && idx + 1 == sub_scenes.len();
+            dispatch_pt_into_output_locked(
+                state,
+                sub_scene,
+                sub_settings,
+                do_denoise,
+                accum_mode,
+                copy_to_staging,
+                &out_slot,
+            )?;
+            total_samples = total_samples.saturating_add(s);
+        }
+        if do_denoise {
+            denoise::run_gpu_denoise(
+                state,
+                &out_slot.out_buf,
+                &out_slot.ping_buf,
+                &out_slot.pong_buf,
+                &out_slot.staging_buf,
+                history_buf,
+                prev_cam,
+                w,
+                h,
+                total_samples,
+            )?;
+            readback_denoised_colors(&state.device, &out_slot.staging_buf, hdr_size, w, h)?
+        } else {
+            readback_hdr_accum(
+                &state.device,
+                &out_slot.staging_buf,
+                out_size,
+                w,
+                h,
+                total_samples,
+                false,
+            )?
+        }
+    };
+    release_output_buffers(state, out_slot);
+
+    let (accum, non_finite) = res;
+    let total_rays = (w as u64) * (h as u64) * (total_samples as u64);
+    let mut post_settings = final_settings.clone();
+    if do_denoise {
+        post_settings.denoise = false;
+    }
+    Ok(finalize_framebuffer(
+        &accum,
+        w,
+        h,
+        &post_settings,
+        total_rays,
+        non_finite,
+    ))
+}
+
+fn acquire_output_buffers(state: &GpuState, out_size: u64, hdr_size: u64) -> CachedOutput {
+    let pooled = {
+        let mut guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .output_pool
+            .iter()
+            .position(|o| o.capacity >= out_size && o.hdr_capacity >= hdr_size)
+            .map(|idx| guard.output_pool.swap_remove(idx))
+    };
+    if let Some(item) = pooled {
+        return item;
+    }
+    let out_buf = Arc::new(state.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("out_pixels"),
+        size: out_size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    }));
+    let ping_buf = Arc::new(state.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("denoise_ping"),
+        size: hdr_size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    }));
+    let pong_buf = Arc::new(state.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("denoise_pong"),
+        size: hdr_size,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    }));
+    let staging_buf = Arc::new(state.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging_pixels"),
+        size: out_size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    }));
+    CachedOutput {
+        capacity: out_size,
+        hdr_capacity: hdr_size,
+        out_buf,
+        ping_buf,
+        pong_buf,
+        staging_buf,
+    }
+}
+
+fn release_output_buffers(state: &GpuState, item: CachedOutput) {
+    let mut guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.output_pool.len() < 4 {
+        guard.output_pool.push(item);
+    }
+}
+
 fn render_gpu_hdr(
     scene: &CompiledScene,
     settings: &RenderSettings,
@@ -512,9 +801,41 @@ fn render_gpu_hdr(
     }
     let samples = settings.samples.max(1);
     let state = get_gpu_state()?;
+    let stride_v4 = if want_guides { 4u64 } else { 1u64 };
+    let hdr_size = (w as u64) * (h as u64) * 16;
+    let out_size = (w as u64) * (h as u64) * stride_v4 * 16;
+    let out_slot = acquire_output_buffers(state, out_size, hdr_size);
+    let res = {
+        let _exec = state.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+        dispatch_pt_into_output_locked(state, scene, settings, want_guides, 0, true, &out_slot)?;
+        readback_hdr_accum(
+            &state.device,
+            &out_slot.staging_buf,
+            out_size,
+            w,
+            h,
+            samples,
+            want_guides,
+        )?
+    };
+    release_output_buffers(state, out_slot);
+    Ok((res.0, (w as u64) * (h as u64) * (samples as u64), res.1))
+}
+
+fn dispatch_pt_into_output_locked(
+    state: &GpuState,
+    scene: &CompiledScene,
+    settings: &RenderSettings,
+    do_denoise: bool,
+    accum_mode: u32,
+    copy_to_staging: bool,
+    out_slot: &CachedOutput,
+) -> Result<(), RenderError> {
+    let w = settings.width;
+    let h = settings.height;
+    let samples = settings.samples.max(1);
     let device = &state.device;
     let queue = &state.queue;
-    let do_denoise = want_guides;
     let use_tlas_gpu = can_use_gpu_tlas(scene);
 
     let (geom_sig, node_count, tri_count, blas_spans, bvh_buf, tri_buf) = if use_tlas_gpu {
@@ -985,7 +1306,7 @@ fn render_gpu_hdr(
     params_w.push_u32(tlas_node_offset_v4); // 192..196
     params_w.push_u32(tlas_inst_offset_v4); // 196..200
     params_w.push_u32(explicit_light_count); // 200..204
-    params_w.push_u32(0); // 204..208
+    params_w.push_u32(accum_mode); // 204..208
     let mut params_bytes = params_w.finish_non_empty(208);
 
     let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -994,35 +1315,8 @@ fn render_gpu_hdr(
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
 
-    let stride_v4 = if do_denoise { 3u64 } else { 1u64 };
+    let stride_v4 = if do_denoise { 4u64 } else { 1u64 };
     let out_size = (w as u64) * (h as u64) * stride_v4 * 16;
-    let (out_cap, out_buf, staging_buf) = {
-        let pooled = {
-            let mut guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .output_pool
-                .iter()
-                .position(|o| o.capacity >= out_size)
-                .map(|idx| guard.output_pool.swap_remove(idx))
-        };
-        if let Some(item) = pooled {
-            (item.capacity, item.out_buf, item.staging_buf)
-        } else {
-            let ob = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("out_pixels"),
-                size: out_size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }));
-            let sb = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("staging_pixels"),
-                size: out_size,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-            (out_size, ob, sb)
-        }
-    };
 
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("pt_bg"),
@@ -1046,62 +1340,92 @@ fn render_gpu_hdr(
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: out_buf.as_entire_binding(),
+                resource: out_slot.out_buf.as_entire_binding(),
             },
         ],
     });
 
-    let (accum, non_finite) = {
-        let _exec = state.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
-        const GPU_SAMPLE_CHUNK: u32 = 16;
-        let mut sample_start = 0u32;
-        while sample_start < samples {
-            let chunk_samples = (samples - sample_start).min(GPU_SAMPLE_CHUNK);
-            params_bytes[176..180].copy_from_slice(&sample_start.to_le_bytes());
-            params_bytes[180..184].copy_from_slice(&chunk_samples.to_le_bytes());
-            queue.write_buffer(&params_buf, 0, &params_bytes);
+    const GPU_SAMPLE_CHUNK: u32 = 16;
+    let mut sample_start = 0u32;
+    while sample_start < samples {
+        let chunk_samples = (samples - sample_start).min(GPU_SAMPLE_CHUNK);
+        params_bytes[176..180].copy_from_slice(&sample_start.to_le_bytes());
+        params_bytes[180..184].copy_from_slice(&chunk_samples.to_le_bytes());
+        queue.write_buffer(&params_buf, 0, &params_bytes);
 
-            device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("pt_enc"),
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pt_enc"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pt_pass"),
+                timestamp_writes: None,
             });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("pt_pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&state.pt_pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-            }
-            if sample_start + chunk_samples >= samples {
-                encoder.copy_buffer_to_buffer(&out_buf, 0, &staging_buf, 0, out_size);
-            }
-            queue.submit(Some(encoder.finish()));
-            device.poll(wgpu::Maintain::Wait);
-            if let Some(err) = block_on(device.pop_error_scope()) {
-                return Err(RenderError(format!("wgpu compute validation error: {err}")));
-            }
-            sample_start += chunk_samples;
+            pass.set_pipeline(&state.pt_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
+        if copy_to_staging && sample_start + chunk_samples >= samples {
+            encoder.copy_buffer_to_buffer(&out_slot.out_buf, 0, &out_slot.staging_buf, 0, out_size);
+        }
+        queue.submit(Some(encoder.finish()));
+        device.poll(wgpu::Maintain::Wait);
+        if let Some(err) = block_on(device.pop_error_scope()) {
+            return Err(RenderError(format!("wgpu compute validation error: {err}")));
+        }
+        sample_start += chunk_samples;
+    }
+    Ok(())
+}
 
-        readback_hdr_accum(device, &staging_buf, out_size, w, h, samples, do_denoise)?
-    };
-    {
-        let mut guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.output_pool.len() < 4 {
-            guard.output_pool.push(CachedOutput {
-                capacity: out_cap,
-                out_buf,
-                staging_buf,
-            });
+fn readback_denoised_colors(
+    device: &wgpu::Device,
+    staging: &wgpu::Buffer,
+    byte_len: u64,
+    w: u32,
+    h: u32,
+) -> Result<(Vec<PixelAccum>, u64), RenderError> {
+    let slice = staging.slice(0..byte_len);
+    let result_slot: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
+        Arc::new(Mutex::new(None));
+    let slot_clone = Arc::clone(&result_slot);
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        *slot_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    let mapped = result_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match mapped {
+        Some(Ok(())) => {}
+        Some(Err(e)) => return Err(RenderError(format!("failed to map GPU output buffer: {e}"))),
+        None => {
+            return Err(RenderError(
+                "failed to map GPU output buffer: callback not invoked".into(),
+            ));
         }
     }
-    Ok((
-        accum,
-        (w as u64) * (h as u64) * (samples as u64),
-        non_finite,
-    ))
+    let data = slice.get_mapped_range();
+    let count = (w as usize) * (h as usize);
+    let mut non_finite = 0u64;
+    let mut accum = Vec::with_capacity(count);
+    for chunk in data.as_chunks::<16>().0.iter().take(count) {
+        let color = Vec3::new(
+            f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+            f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+        );
+        if !color.is_finite() {
+            non_finite += 1;
+        }
+        accum.push(PixelAccum {
+            color,
+            albedo: Vec3::ZERO,
+            normal: Vec3::Y,
+        });
+    }
+    drop(data);
+    staging.unmap();
+    Ok((accum, non_finite))
 }
 
 fn readback_hdr_accum(
@@ -1144,7 +1468,7 @@ fn readback_hdr_accum(
     };
     let mut accum = Vec::with_capacity(count);
     if do_denoise {
-        for chunk in data.as_chunks::<48>().0.iter().take(count) {
+        for chunk in data.as_chunks::<64>().0.iter().take(count) {
             let color = read_vec3(&chunk[0..16]) * inv_samples;
             let albedo = read_vec3(&chunk[16..32]) * inv_samples;
             let normal = read_vec3(&chunk[32..48]).normalize_or(Vec3::Y);
@@ -1900,5 +2224,97 @@ mod tests {
             mae_i < 12.0 && psnr_i > 21.0,
             "M3 GPU TLAS instancing CPU/GPU mismatch: mae={mae_i:.2}, psnr={psnr_i:.2}dB"
         );
+    }
+
+    #[test]
+    fn step3b_gpu_temporal_reprojection_and_vram_shutter_work() {
+        if !GpuPathTracer::is_available() {
+            return;
+        }
+        let src = r#"
+            camera main { pos [0, 1.5, 5.2]; target [0, 0.7, 0]; fov 45; }
+            material floor_m { base [0.6, 0.6, 0.6]; roughness 0.85; }
+            material back_m  { base [0.75, 0.35, 0.25]; roughness 0.9; }
+            material cube_m  { base [0.25, 0.55, 0.9]; roughness 0.35; }
+            part floor { mesh plane 14; material floor_m; }
+            part back  { mesh box 8 4 0.3; material back_m; pos [0, 2.0, -2.2]; }
+            part cube  { mesh box 1 1 1; material cube_m; pos [-1.2, 0.5, 0]; }
+            animate cube { pos 0 [-1.2, 0.5, 0]; pos 10 [1.2, 0.5, 0]; }
+            animate main { pos 0 [0, 1.5, 5.2]; pos 10 [0.6, 1.6, 5.0]; }
+            light area_key { type area; shape rect [2.5, 2.5]; pos [-1.0, 3.8, 1.5]; rot [-70, -15, 0]; power 85; color [1.0, 0.96, 0.9]; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (mut graph, diags) = build_from_document(&doc);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let mut session = GpuTemporalSession::new();
+        // Frame 0 + Frame 1 temporal reprojection with moving camera + moving cube under noisy GI + soft area light.
+        umbra_scene::evaluate_at_frame(&mut graph, 0.0);
+        let c0 = compile(&graph).unwrap();
+        let mut s0 = c0.render.clone();
+        s0.width = 64;
+        s0.height = 48;
+        s0.samples = 4;
+        s0.denoise = true;
+        let fb0 = session.render_frame(&[(&c0, s0.clone())], &s0).unwrap();
+        assert_eq!(fb0.width, 64);
+        assert_eq!(fb0.non_finite_pixels, 0);
+
+        umbra_scene::evaluate_at_frame(&mut graph, 1.0);
+        let c1 = compile(&graph).unwrap();
+        let mut s1 = s0.clone();
+        s1.seed = 99;
+        let fb1 = session.render_frame(&[(&c1, s1.clone())], &s1).unwrap();
+        assert_eq!(session.frame_count(), 2);
+        assert_eq!(fb1.non_finite_pixels, 0);
+
+        // Frame 2 temporal + GPU denoised vs 128-spp reference improves PSNR over noisy 4-spp.
+        umbra_scene::evaluate_at_frame(&mut graph, 2.0);
+        let c2 = compile(&graph).unwrap();
+        let mut s2 = s0.clone();
+        s2.seed = 199;
+        let fb2 = session.render_frame(&[(&c2, s2.clone())], &s2).unwrap();
+        let mut s2_raw = s2.clone();
+        s2_raw.denoise = false;
+        let fb2_raw = GpuPathTracer.render(&c2, &s2_raw).unwrap();
+        let mut s2_ref = s2.clone();
+        s2_ref.samples = 128;
+        s2_ref.denoise = false;
+        let fb2_ref = GpuPathTracer.render(&c2, &s2_ref).unwrap();
+        let psnr = |a: &[u8], b: &[u8]| -> f64 {
+            let mse: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(&x, &y)| {
+                    let d = x as f64 - y as f64;
+                    d * d
+                })
+                .sum::<f64>()
+                / a.len().max(1) as f64;
+            10.0 * (255.0 * 255.0 / mse.max(1e-6)).log10()
+        };
+        let psnr_dn = psnr(&fb2.rgb, &fb2_ref.rgb);
+        let psnr_raw = psnr(&fb2_raw.rgb, &fb2_ref.rgb);
+        assert!(
+            psnr_dn > psnr_raw + 1.5,
+            "GPU temporal+atrous must meaningfully improve PSNR vs raw 4-spp: dn={psnr_dn:.2}dB raw={psnr_raw:.2}dB"
+        );
+
+        // In-VRAM shutter accumulation across 3 sub-frames produces smooth motion trail without intermediate readbacks.
+        let mut sub_scenes = Vec::new();
+        for step in 0..3 {
+            let f = 3.0 + 0.8 * ((step as f32 + 0.5) / 3.0);
+            umbra_scene::evaluate_at_frame(&mut graph, f);
+            let sc = compile(&graph).unwrap();
+            let mut ss = s0.clone();
+            ss.samples = 4;
+            ss.seed = 500 + step as u64;
+            sub_scenes.push((sc, ss));
+        }
+        let refs: Vec<(&CompiledScene, RenderSettings)> =
+            sub_scenes.iter().map(|(c, s)| (c, s.clone())).collect();
+        let fb_shutter = session.render_frame(&refs, &s0).unwrap();
+        assert_eq!(fb_shutter.rays, 64 * 48 * 12);
+        assert_eq!(fb_shutter.non_finite_pixels, 0);
     }
 }

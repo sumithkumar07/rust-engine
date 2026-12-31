@@ -1642,3 +1642,293 @@ fn m3_shutter_motion_blur_and_mp4_contract_work() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn step1_audio_overlays_and_muxed_mp4_work() {
+    let dir = std::env::temp_dir().join(format!("umbra_step1_cli_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Generate a real external WAV clip inside sandboxed scene dir.
+    let wav_clip = dir.join("bell.wav");
+    let clip_samples: Vec<[f32; 2]> = (0..12_000)
+        .map(|i| {
+            let t = i as f32 / 48_000.0;
+            let env = (-t * 10.0).exp();
+            let s = (2.0 * std::f32::consts::PI * 660.0 * t).sin() * env * 0.5;
+            [s, s]
+        })
+        .collect();
+    umbra::write_wav_pcm16(&wav_clip.to_string_lossy(), 48_000, &clip_samples).unwrap();
+
+    let scene = dir.join("film.umbra");
+    std::fs::write(
+        &scene,
+        r#"
+        render { width 96; height 64; samples 2; fps 24; bpm 120; }
+        camera main { pos [0, 1.2, 4.0]; target [0, 0.5, 0]; fov 45; }
+        material floor_m { base [0.45, 0.45, 0.5]; roughness 0.8; }
+        material hero_m { base [0.2, 0.7, 0.95]; roughness 0.25; }
+        part floor { mesh plane 10; material floor_m; }
+        part hero { mesh sphere 0.55; material hero_m; ground true; }
+        light sun { type directional; direction [-0.4, -1.0, -0.4]; power 3.0; }
+        animate hero { interpolation bounce; pos 0 [-1.0, 0.55, 0]; pos 12 [1.0, 0.55, 0]; }
+        audio bed { type synth; synth pad; beat 0; duration 1.0; gain 0.45; }
+        audio ding { type clip; path "bell.wav"; beat 1; gain 0.9; pan 0.2; }
+        overlay title { type title; text "ACT I"; color [1, 1, 1]; start_frame 0; end_frame 6; size 2; }
+        overlay sub { type subtitle; text "Bounce"; start_frame 4; end_frame 12; align bottom; }
+        overlay scope { type bars; size 2.39; }
+        overlay open_fade { type fade; start_frame 0; end_frame 4; }
+        "#,
+    )
+    .unwrap();
+
+    let wav_out = dir.join("mix.wav");
+    let (cw, rw) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--frames",
+        "0:11",
+        "-o",
+        wav_out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cw, 0, "wav mix failed: {rw}");
+    assert!(wav_out.exists());
+    assert!(rw["render"]["audio_lufs"].as_f64().unwrap() > -25.0);
+
+    if umbra::ffmpeg_available() {
+        let mp4 = dir.join("film.mp4");
+        let (cm, rm) = run_cli(&[
+            "render",
+            scene.to_str().unwrap(),
+            "--frames",
+            "0:11",
+            "--fps",
+            "24",
+            "-o",
+            mp4.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_eq!(cm, 0, "muxed mp4 failed: {rm}");
+        assert!(mp4.exists());
+        assert!(rm["render"]["audio_lufs"].as_f64().is_some());
+
+        // Verify via ffprobe that both H.264 video and AAC audio streams are present!
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name",
+                "-of",
+                "json",
+                mp4.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let txt = String::from_utf8_lossy(&probe.stdout);
+        assert!(txt.contains("video"), "missing video stream: {txt}");
+        assert!(txt.contains("audio"), "missing audio stream: {txt}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn step2_sdf_physics_particles_gpu_and_cpu_work() {
+    let dir = std::env::temp_dir().join(format!("umbra_step2_cli_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let scene = dir.join("step2.umbra");
+    std::fs::write(
+        &scene,
+        r#"
+        render { width 96; height 64; samples 4; fps 24; }
+        camera main { pos [0, 2.2, 6.2]; target [0, 0.9, 0]; fov 45; }
+        material floor_m { base [0.45, 0.45, 0.5]; roughness 0.8; }
+        material sdf_m { base [0.2, 0.78, 0.72]; roughness 0.25; }
+        material ball_m { base [0.95, 0.45, 0.15]; roughness 0.2; metallic 0.3; }
+        material spark_m { base [1.0, 0.8, 0.25]; emission [1.0, 0.7, 0.2]; emission_strength 5.0; }
+        part floor { mesh plane 14 14; material floor_m; }
+        part creature {
+            mesh sdf 24 sphere [0,0,0] 0.5 smooth_union 0.2 capsule [0,0,0] [0.7,0.5,0] 0.24 smooth_sub 0.08 box [0,0,0.45] [0.25,0.2,0.2];
+            material sdf_m;
+            pos [-1.8, 0.65, 0];
+            manifold true;
+        }
+        part drop_a { mesh sphere 0.35; material ball_m; pos [0.0, 2.6, 0.0]; physics dynamic; restitution 0.75; velocity [0.6, 0, 0]; }
+        part drop_b { mesh sphere 0.35; material ball_m; pos [0.55, 0.35, 0.0]; physics dynamic; restitution 0.75; }
+        emitter fountain { shape tetra; size 0.04; material spark_m; pos [1.8, 0.15, 0]; dir [0, 1, 0]; spread 28; speed 4.2; rate 48; count 40; lifetime 20; }
+        light sun { type directional; direction [-0.4, -1.0, -0.4]; power 3.2; }
+        "#,
+    )
+    .unwrap();
+
+    let (chk_code, chk_v) = run_cli(&["check", scene.to_str().unwrap(), "--strict", "--json"]);
+    assert_eq!(chk_code, 0, "step2 strict check failed: {chk_v}");
+
+    let f0 = dir.join("f0.png");
+    let f18 = dir.join("f18.png");
+    let (c0, r0) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--frame",
+        "0",
+        "--backend",
+        "cpu",
+        "-o",
+        f0.to_str().unwrap(),
+        "--json",
+    ]);
+    let (c18, r18) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--frame",
+        "18",
+        "--backend",
+        "cpu",
+        "-o",
+        f18.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c0, 0, "frame 0 failed: {r0}");
+    assert_eq!(c18, 0, "frame 18 failed: {r18}");
+    assert!(f0.exists() && f18.exists());
+    assert_ne!(
+        r0["render"]["output_sha256"],
+        r18["render"]["output_sha256"]
+    );
+
+    if umbra::GpuPathTracer::is_available() {
+        let g18 = dir.join("g18.png");
+        let (cg, rg) = run_cli(&[
+            "render",
+            scene.to_str().unwrap(),
+            "--frame",
+            "18",
+            "--backend",
+            "gpu",
+            "--denoise",
+            "-o",
+            g18.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_eq!(cg, 0, "gpu step2 render failed: {rg}");
+        assert!(g18.exists());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn step3_ik_track_squash_and_gpu_temporal_denoise_work() {
+    let dir = std::env::temp_dir().join(format!("umbra_step3_cli_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let scene = dir.join("step3.umbra");
+    std::fs::write(
+        &scene,
+        r#"
+        render { width 96; height 64; samples 6; fps 24; denoise true; shutter 0.35; bpm 120; }
+        camera main { pos [0, 2.0, 6.4]; target [0, 1.0, 0]; fov 45; }
+        material floor_m { base [0.5, 0.5, 0.52]; roughness 0.85; }
+        material bot_m   { base [0.3, 0.65, 0.9]; roughness 0.3; }
+        material orb_m   { base [0.95, 0.55, 0.15]; roughness 0.25; }
+        skeleton arm_skel {
+            bone upper none [0, 0, 0] [0, 0, 0];
+            bone lower upper [0, 1.0, 0] [0, 0, 0];
+            bone hand lower [0, 1.0, 0] [0, 0, 0];
+            ik reach upper lower hand [0, 0, 1];
+        }
+        part floor { mesh plane 14 14; material floor_m; }
+        part arm {
+            mesh cylinder 0.16 2.0;
+            material bot_m;
+            pos [-1.0, 0.0, 0.0];
+            skeleton arm_skel;
+            skin auto;
+            morph squish squash -0.3;
+            morph bulge [0.18, 0.0, 0.0] [0, 1.0, 0] 0.6;
+        }
+        part orb { mesh sphere 0.25; material orb_m; pos [1.1, 0.8, 0.8]; }
+        part head { mesh box 0.45 0.45 0.5; material orb_m; pos [0, 1.4, -0.5]; track "orb"; }
+        animate arm_skel.reach { pos 0 [0, 2.0, 0]; pos 4 [1.0, 1.2, 0.6]; }
+        animate arm { morph squish 0 0.0; morph squish 4 1.0; morph bulge 0 0.0; morph bulge 4 1.0; }
+        animate orb { pos 0 [1.1, 0.8, 0.8]; pos 4 [-0.4, 1.5, 1.0]; }
+        audio beat_sfx { type synth; synth chime; frame 0; duration 0.4; freq 440; gain 0.5; }
+        overlay label { type title; text "STEP3 OK"; start_frame 0; end_frame 4; align bottom; }
+        light key { type area; shape rect [2.5, 2.5]; pos [1.5, 4.0, 2.5]; track "head"; power 90; }
+        "#,
+    )
+    .unwrap();
+
+    let (chk_code, chk_v) = run_cli(&["check", scene.to_str().unwrap(), "--strict", "--json"]);
+    assert_eq!(chk_code, 0, "step3 strict check failed: {chk_v}");
+
+    // CPU sequence verifies determinism + overlaid animated frames.
+    let cpu_seq_out = dir.join("cpu_{frame}.png");
+    let (cc, rc) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--frames",
+        "0:2",
+        "--backend",
+        "cpu",
+        "-o",
+        cpu_seq_out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cc, 0, "cpu step3 sequence failed: {rc}");
+    let frames_arr = rc["render"]["frames"].as_array().unwrap();
+    assert_eq!(frames_arr.len(), 3);
+    assert_ne!(
+        frames_arr[0]["output_sha256"],
+        frames_arr[2]["output_sha256"]
+    );
+
+    if umbra::GpuPathTracer::is_available() {
+        let gpu_seq_out = dir.join("gpu_{frame}.png");
+        let (cg, rg) = run_cli(&[
+            "render",
+            scene.to_str().unwrap(),
+            "--frames",
+            "0:3",
+            "--backend",
+            "gpu",
+            "--denoise",
+            "--shutter",
+            "0.35",
+            "-o",
+            gpu_seq_out.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_eq!(cg, 0, "gpu temporal step3 sequence failed: {rg}");
+        let gframes = rg["render"]["frames"].as_array().unwrap();
+        assert_eq!(gframes.len(), 4);
+        assert_ne!(gframes[0]["output_sha256"], gframes[3]["output_sha256"]);
+    }
+
+    if umbra::ffmpeg_available() && umbra::GpuPathTracer::is_available() {
+        let mp4_out = dir.join("step3_showcase.mp4");
+        let (cm, rm) = run_cli(&[
+            "render",
+            scene.to_str().unwrap(),
+            "--frames",
+            "0:4",
+            "--backend",
+            "gpu",
+            "--denoise",
+            "-o",
+            mp4_out.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_eq!(cm, 0, "gpu mp4 step3 render failed: {rm}");
+        assert!(mp4_out.exists());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

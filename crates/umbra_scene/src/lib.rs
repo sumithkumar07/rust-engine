@@ -1,15 +1,22 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 pub mod audit;
 pub mod character;
 pub mod material_nodes;
+pub mod physics;
 pub mod rigging;
 
 use material_nodes::{ColorStop, MaterialGraph, NodeSlot, NoiseKind, ShaderNodeOp};
+use physics::{
+    compute_physics_collider, evaluate_emitter_instances, simulate_physics_at_frame, EmitterSpec,
+    ParticleInstance, PhysInputBody, PhysicsMode, PhysicsProps,
+};
 use rigging::{
-    compute_auto_skin_weights, deform_skinned_morph_mesh, Bone, MorphTarget, Skeleton, SkinWeights,
+    compute_auto_skin_weights, deform_skinned_morph_mesh, mat3_to_quat, solve_two_bone_ik, Bone,
+    IkChain, MorphTarget, Skeleton, SkinWeights,
 };
 use umbra_dsl::{Diagnostic, Document, Entry, Severity, Span, Statement, StatementKind, Value};
 pub use umbra_geom::Triangle;
@@ -21,6 +28,7 @@ use umbra_geom::{
         revolve_profile, subdiv_mesh, sweep_spline_tube, taper_mesh,
     },
     repair::{repair_mesh, validate_mesh_extended, weld_vertices},
+    sdf::{polygonize_sdf, SdfOp, SdfShape, SdfTerm},
     validate_mesh, Blas, Bvh, Mesh, Primitive, Tlas, TlasInstance,
 };
 use umbra_math::{Aabb, Mat4, Quat, Vec2, Vec3};
@@ -302,6 +310,7 @@ pub struct RenderSettings {
     pub exposure: f32,
     pub shutter: f32,
     pub fps: u32,
+    pub bpm: f32,
 }
 
 impl Default for RenderSettings {
@@ -320,6 +329,7 @@ impl Default for RenderSettings {
             exposure: 0.0,
             shutter: 0.0,
             fps: 24,
+            bpm: 120.0,
         }
     }
 }
@@ -334,6 +344,7 @@ pub struct Environment {
     pub turbidity: f32,
     pub fog_density: f32,
     pub ground_fade: f32,
+    pub gravity: Vec3,
 }
 
 impl Default for Environment {
@@ -347,6 +358,7 @@ impl Default for Environment {
             turbidity: 2.5,
             fog_density: 0.0,
             ground_fade: 0.0,
+            gravity: Vec3::new(0.0, -9.81, 0.0),
         }
     }
 }
@@ -470,6 +482,7 @@ pub struct Node {
     pub base_mesh: Option<Mesh>,
     pub skin: Option<SkinWeights>,
     pub morphs: Vec<MorphTarget>,
+    pub physics: PhysicsProps,
     pub kind: NodeKind,
     pub material_ref: Option<(String, Span)>,
     pub track: Option<String>,
@@ -477,6 +490,64 @@ pub struct Node {
     /// the node pivots at that joint; `pos`/`rot` are offsets from it.
     pub attach: Option<String>,
     pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioTrackKind {
+    Clip,
+    Synth,
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioTrack {
+    pub name: String,
+    pub kind: AudioTrackKind,
+    pub resolved_path: Option<PathBuf>,
+    pub synth: String,
+    pub freq: f32,
+    pub start_frame: f32,
+    pub start_beat: Option<f32>,
+    pub frame_explicit: bool,
+    pub duration_sec: f32,
+    pub gain: f32,
+    pub pan: f32,
+    pub fade_in_sec: f32,
+    pub fade_out_sec: f32,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayKind {
+    Title,
+    Subtitle,
+    Fade,
+    Bars,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayAlign {
+    Center,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Debug)]
+pub struct OverlaySpec {
+    pub name: String,
+    pub kind: OverlayKind,
+    pub text: String,
+    pub color: [f32; 3],
+    pub bg: [f32; 4],
+    pub start_frame: f32,
+    pub end_frame: f32,
+    pub start_beat: Option<f32>,
+    pub end_beat: Option<f32>,
+    pub start_explicit: bool,
+    pub end_explicit: bool,
+    pub fade_frames: f32,
+    pub size: f32,
+    pub pos: Option<[f32; 2]>,
+    pub align: OverlayAlign,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -489,6 +560,11 @@ pub struct SceneGraph {
     pub textures: Vec<Texture>,
     pub skeletons: Vec<Skeleton>,
     pub animations: Vec<NodeAnimation>,
+    pub audio_tracks: Vec<AudioTrack>,
+    pub overlays: Vec<OverlaySpec>,
+    pub emitters: Vec<EmitterSpec>,
+    pub particle_instances: Vec<ParticleInstance>,
+    pub cached_blases: Vec<Option<Blas>>,
     pub environment: Environment,
     pub render: RenderSettings,
     pub active_camera: Option<usize>,
@@ -532,6 +608,8 @@ pub struct CompiledScene {
     pub environment: Environment,
     pub camera: Camera,
     pub render: RenderSettings,
+    pub audio_tracks: Vec<AudioTrack>,
+    pub overlays: Vec<OverlaySpec>,
     pub bounds: Aabb,
     pub stats: SceneStats,
 }
@@ -561,6 +639,13 @@ pub trait AssetLoader {
         Err(Diagnostic::error(
             "IO001",
             format!("texture '{path}' requires an asset loader"),
+            span,
+        ))
+    }
+    fn resolve_audio_path(&self, path: &str, span: Span) -> Result<PathBuf, Diagnostic> {
+        Err(Diagnostic::error(
+            "IO001",
+            format!("audio clip '{path}' requires an asset loader"),
             span,
         ))
     }
@@ -723,6 +808,15 @@ pub fn build_from_document_with_loader(
                                 bad_value(e, "true, false, or fade radius > 0", &mut errors);
                             }
                         }
+                        "gravity" => {
+                            if let Some(v) = e.value.as_vec3() {
+                                graph.environment.gravity = Vec3::new(v[0], v[1], v[2]);
+                            } else if let Some(n) = e.value.as_number() {
+                                graph.environment.gravity = Vec3::new(0.0, n, 0.0);
+                            } else {
+                                bad_value(e, "vec3 [x, y, z] or scalar Y gravity", &mut errors);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -757,6 +851,7 @@ pub fn build_from_document_with_loader(
                         base_mesh: None,
                         skin: None,
                         morphs: Vec::new(),
+                        physics: PhysicsProps::default(),
                         kind: NodeKind::Camera(cam),
                         material_ref: None,
                         track,
@@ -786,6 +881,7 @@ pub fn build_from_document_with_loader(
                         base_mesh: None,
                         skin: None,
                         morphs: Vec::new(),
+                        physics: PhysicsProps::default(),
                         kind: NodeKind::Light(world_light),
                         material_ref: None,
                         track,
@@ -820,6 +916,21 @@ pub fn build_from_document_with_loader(
             StatementKind::Animate => {
                 if let Some(anim) = read_animation(stmt, &mut errors) {
                     graph.animations.push(anim);
+                }
+            }
+            StatementKind::Audio => {
+                if let Some(track) = read_audio(stmt, loader, &mut errors) {
+                    graph.audio_tracks.push(track);
+                }
+            }
+            StatementKind::Overlay => {
+                if let Some(ov) = read_overlay(stmt, &mut errors) {
+                    graph.overlays.push(ov);
+                }
+            }
+            StatementKind::Emitter => {
+                if let Some(em) = read_emitter(stmt, &mut graph.meshes, &mut errors) {
+                    graph.emitters.push(em);
                 }
             }
             StatementKind::Scene => {}
@@ -869,10 +980,11 @@ pub fn build_from_document_with_loader(
 
     for anim in &graph.animations {
         let is_bone = anim.target.split_once('.').is_some_and(|(s, b)| {
-            graph
-                .skeletons
-                .iter()
-                .any(|sk| sk.name == s && sk.bones.iter().any(|bn| bn.name == b))
+            graph.skeletons.iter().any(|sk| {
+                sk.name == s
+                    && (sk.bones.iter().any(|bn| bn.name == b)
+                        || sk.ik_chains.iter().any(|ic| ic.name == b))
+            })
         });
         let is_node = graph.nodes.iter().any(|n| n.name == anim.target);
         let is_mat = graph.materials.iter().any(|m| m.name == anim.target);
@@ -884,7 +996,7 @@ pub fn build_from_document_with_loader(
                     anim.span,
                 )
                 .with_hint(
-                    "animate must name an existing part, group, instance, camera, light, material, or skeleton.bone",
+                    "animate must name an existing part, group, instance, camera, light, material, skeleton.bone, or skeleton.ik_chain",
                 ),
             );
         }
@@ -917,6 +1029,23 @@ pub fn build_from_document_with_loader(
             }
         }
     }
+    for em in &mut graph.emitters {
+        if let Some((mat_name, span)) = &em.material_ref {
+            if let Some(&id) = material_ids.get(mat_name) {
+                em.material_id = id;
+            } else {
+                errors.push(
+                    Diagnostic::error("SCN001", format!("undefined material '{mat_name}'"), *span)
+                        .with_hint(format!("available materials: {}", available.join(", "))),
+                );
+            }
+        }
+    }
+    if !graph.emitters.is_empty() {
+        graph.particle_instances =
+            evaluate_emitter_instances(&graph.emitters, graph.render.fps, 0.0);
+    }
+    ensure_static_blas_cache(&mut graph);
 
     (graph, errors)
 }
@@ -929,8 +1058,8 @@ fn build_node(
     graph: &mut SceneGraph,
     errors: &mut Vec<Diagnostic>,
 ) {
-    let mut local_trs = read_trs(stmt, errors);
     let attach = key_opt_str(stmt, "attach");
+    let mut local_trs = read_trs(stmt, errors);
     let mut transform = parent_mat * local_trs.to_mat4();
     let name = stmt.name.clone().unwrap_or_default();
     if let Some(scale) = scale_of(&transform) {
@@ -955,6 +1084,7 @@ fn build_node(
     match stmt.kind {
         StatementKind::Group => {
             let group_idx = graph.nodes.len();
+            let track = key_opt_str(stmt, "track");
             graph.nodes.push(Node {
                 name: name.clone(),
                 parent: parent_idx,
@@ -966,9 +1096,10 @@ fn build_node(
                 base_mesh: None,
                 skin: None,
                 morphs: Vec::new(),
+                physics: PhysicsProps::default(),
                 kind: NodeKind::Group,
                 material_ref: None,
-                track: None,
+                track,
                 attach: attach.clone(),
                 span: stmt.span,
             });
@@ -1006,6 +1137,7 @@ fn build_node(
             }
         }
         StatementKind::Part | StatementKind::Instance => {
+            let track = key_opt_str(stmt, "track");
             let mesh_entry = stmt.entries.iter().find(|e| e.key == "mesh");
             let explicit_mat = stmt
                 .entries
@@ -1028,9 +1160,10 @@ fn build_node(
                             base_mesh: None,
                             skin: None,
                             morphs: Vec::new(),
+                            physics: PhysicsProps::default(),
                             kind: NodeKind::Mesh(mesh_id, default_mat_id),
                             material_ref: explicit_mat,
-                            track: None,
+                            track,
                             attach: None,
                             span: stmt.span,
                         });
@@ -1047,9 +1180,10 @@ fn build_node(
                             base_mesh: None,
                             skin: None,
                             morphs: Vec::new(),
+                            physics: PhysicsProps::default(),
                             kind: NodeKind::Group,
                             material_ref: None,
-                            track: None,
+                            track,
                             attach: None,
                             span: stmt.span,
                         });
@@ -1067,6 +1201,7 @@ fn build_node(
                                 base_mesh: None,
                                 skin: None,
                                 morphs: Vec::new(),
+                                physics: PhysicsProps::default(),
                                 kind: NodeKind::Mesh(mesh_id, default_mat_id),
                                 material_ref: explicit_mat.clone(),
                                 track: None,
@@ -1093,6 +1228,7 @@ fn build_node(
                                 base_mesh: None,
                                 skin: None,
                                 morphs: Vec::new(),
+                                physics: PhysicsProps::default(),
                                 kind: NodeKind::Light(cloned),
                                 material_ref: None,
                                 track: None,
@@ -1210,6 +1346,7 @@ fn build_node(
             let mut node_skin = None;
             let mut node_morphs = Vec::new();
             let mut node_base_mesh = None;
+            let mut node_physics = PhysicsProps::default();
             if stmt.kind == StatementKind::Part {
                 let (sk, ms) = build_part_rig_and_morphs(
                     stmt,
@@ -1222,6 +1359,18 @@ fn build_node(
                 }
                 node_skin = sk;
                 node_morphs = ms;
+                let prim_name = mesh_entry
+                    .and_then(|e| e.value.as_list())
+                    .and_then(|l| l.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                node_physics = read_physics_props(
+                    stmt,
+                    &graph.meshes[mesh_id],
+                    local_trs.scale,
+                    prim_name,
+                    errors,
+                );
             }
             let material_ref = explicit_mat.or(inherited_mat);
             let wb = world_mesh_aabb(&graph.meshes[mesh_id], transform);
@@ -1252,10 +1401,11 @@ fn build_node(
                 base_mesh: node_base_mesh,
                 skin: node_skin,
                 morphs: node_morphs,
+                physics: node_physics,
                 kind: NodeKind::Mesh(mesh_id, 0),
                 material_ref,
-                track: None,
-                attach,
+                track,
+                attach: attach.clone(),
                 span: stmt.span,
             });
         }
@@ -1274,6 +1424,7 @@ fn build_node(
                     base_mesh: None,
                     skin: None,
                     morphs: Vec::new(),
+                    physics: PhysicsProps::default(),
                     kind: NodeKind::Light(world_light),
                     material_ref: None,
                     track,
@@ -1301,6 +1452,7 @@ fn build_node(
                     base_mesh: None,
                     skin: None,
                     morphs: Vec::new(),
+                    physics: PhysicsProps::default(),
                     kind: NodeKind::Camera(cam),
                     material_ref: None,
                     track,
@@ -1335,10 +1487,13 @@ fn build_mesh_entry(e: &Entry, errors: &mut Vec<Diagnostic>) -> Mesh {
     if name == "tube" {
         return build_tube_mesh(items, e.span, errors);
     }
+    if name == "sdf" {
+        return build_sdf_mesh(items, e.span, errors);
+    }
     let Some(prim) = Primitive::from_name(name) else {
         errors.push(
             Diagnostic::error("DSL004", format!("unknown primitive '{name}'"), e.span).with_hint(
-                "valid primitives: plane, box, sphere, cylinder, cone, torus, disk, cyclorama, extrude, lathe, tube",
+                "valid primitives: plane, box, sphere, cylinder, cone, torus, disk, cyclorama, extrude, lathe, tube, sdf",
             ),
         );
         return Mesh::default();
@@ -1423,13 +1578,16 @@ fn build_lathe_mesh(items: &[Value], span: Span, errors: &mut Vec<Diagnostic>) -
         ));
         return Mesh::default();
     };
-    let (angle, prof_idx) =
+    let (angle, pts_slice, prof_idx) =
         if items.len() >= 4 && items[2].as_number().is_some() && items[3].as_list().is_some() {
-            (items[2].as_number().unwrap_or(360.0), 3usize)
+            (items[2].as_number().unwrap_or(360.0), items, 3usize)
+        } else if items.len() >= 4 && items[2].as_list().is_some() && items[3].as_number().is_some()
+        {
+            (items[3].as_number().unwrap_or(360.0), &items[..3], 2usize)
         } else {
-            (360.0, 2usize)
+            (360.0, items, 2usize)
         };
-    let Some(pts) = parse_points_2d(items, prof_idx) else {
+    let Some(pts) = parse_points_2d(pts_slice, prof_idx) else {
         errors.push(Diagnostic::error(
             "DSL004",
             "lathe profile requires >= 2 2D points [r0, y0, r1, y1, ...]",
@@ -1490,16 +1648,24 @@ fn build_tube_mesh(items: &[Value], span: Span, errors: &mut Vec<Diagnostic>) ->
         errors.push(Diagnostic::error("DSL004", "tube radius must be > 0", span));
         return Mesh::default();
     }
-    let (radial_segs, pts_idx) =
+    let (radial_segs, pts_slice, pts_idx) =
         if items.len() >= 4 && items[2].as_number().is_some() && items[3].as_list().is_some() {
             (
                 items[2].as_number().unwrap_or(16.0).round().max(6.0) as u32,
+                items,
                 3usize,
             )
+        } else if items.len() >= 4 && items[2].as_list().is_some() && items[3].as_number().is_some()
+        {
+            (
+                items[3].as_number().unwrap_or(16.0).round().max(6.0) as u32,
+                &items[..3],
+                2usize,
+            )
         } else {
-            (16u32, 2usize)
+            (16u32, items, 2usize)
         };
-    let Some(pts) = parse_points_3d(items, pts_idx) else {
+    let Some(pts) = parse_points_3d(pts_slice, pts_idx) else {
         errors.push(Diagnostic::error(
             "DSL004",
             "tube requires >= 2 3D control points [[x0,y0,z0], [x1,y1,z1], ...] or flat [x0,y0,z0,...]",
@@ -1517,6 +1683,253 @@ fn build_tube_mesh(items: &[Value], span: Span, errors: &mut Vec<Diagnostic>) ->
         ));
     }
     m
+}
+
+fn parse_sdf_shape(items: &[Value], idx: usize) -> Option<(SdfShape, usize)> {
+    let kind = items.get(idx)?.as_str()?;
+    match kind {
+        "sphere" => {
+            let c = items.get(idx + 1)?.as_vec3()?;
+            let r = items.get(idx + 2)?.as_number()?;
+            Some((
+                SdfShape::Sphere {
+                    center: Vec3::new(c[0], c[1], c[2]),
+                    radius: r,
+                },
+                idx + 3,
+            ))
+        }
+        "box" => {
+            let c = items.get(idx + 1)?.as_vec3()?;
+            let h = items.get(idx + 2)?.as_vec3()?;
+            let (round, next) = if let Some(rn) = items.get(idx + 3).and_then(|v| v.as_number()) {
+                (rn, idx + 4)
+            } else {
+                (0.0, idx + 3)
+            };
+            Some((
+                SdfShape::Box {
+                    center: Vec3::new(c[0], c[1], c[2]),
+                    half: Vec3::new(h[0], h[1], h[2]),
+                    round,
+                },
+                next,
+            ))
+        }
+        "capsule" => {
+            let a = items.get(idx + 1)?.as_vec3()?;
+            let b = items.get(idx + 2)?.as_vec3()?;
+            let r = items.get(idx + 3)?.as_number()?;
+            Some((
+                SdfShape::Capsule {
+                    a: Vec3::new(a[0], a[1], a[2]),
+                    b: Vec3::new(b[0], b[1], b[2]),
+                    radius: r,
+                },
+                idx + 4,
+            ))
+        }
+        "torus" => {
+            let c = items.get(idx + 1)?.as_vec3()?;
+            let major = items.get(idx + 2)?.as_number()?;
+            let minor = items.get(idx + 3)?.as_number()?;
+            Some((
+                SdfShape::Torus {
+                    center: Vec3::new(c[0], c[1], c[2]),
+                    major,
+                    minor,
+                },
+                idx + 4,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn build_sdf_mesh(items: &[Value], span: Span, errors: &mut Vec<Diagnostic>) -> Mesh {
+    let (res, mut cur) = if let Some(r) = items.get(1).and_then(|v| v.as_number()) {
+        (r.round().clamp(12.0, 72.0) as u32, 2usize)
+    } else {
+        (32u32, 1usize)
+    };
+    let Some((first_shape, next_idx)) = parse_sdf_shape(items, cur) else {
+        errors.push(
+            Diagnostic::error(
+                "DSL004",
+                "sdf expects '[res] sphere|box|capsule|torus ... [<op> <shape> ...]'",
+                span,
+            )
+            .with_hint(
+                "example: mesh sdf 32 sphere [0,0,0] 0.6 smooth_union 0.2 capsule [0,0,0] [0,0.8,0] 0.25",
+            ),
+        );
+        return Mesh::default();
+    };
+    cur = next_idx;
+    let mut terms = vec![SdfTerm {
+        op: SdfOp::Union,
+        shape: first_shape,
+    }];
+    while cur < items.len() {
+        let Some(op_kw) = items[cur].as_str() else {
+            errors.push(Diagnostic::error(
+                "DSL004",
+                "expected SDF blend operator: union, smooth_union, sub, smooth_sub, intersect",
+                span,
+            ));
+            return Mesh::default();
+        };
+        cur += 1;
+        let op = match op_kw {
+            "union" => SdfOp::Union,
+            "smooth_union" => {
+                let Some(k) = items.get(cur).and_then(|v| v.as_number()) else {
+                    errors.push(Diagnostic::error(
+                        "DSL004",
+                        "smooth_union expects blend radius k before next shape",
+                        span,
+                    ));
+                    return Mesh::default();
+                };
+                cur += 1;
+                SdfOp::SmoothUnion(k.max(0.0))
+            }
+            "sub" | "subtract" => SdfOp::Subtract,
+            "smooth_sub" | "smooth_subtract" => {
+                let Some(k) = items.get(cur).and_then(|v| v.as_number()) else {
+                    errors.push(Diagnostic::error(
+                        "DSL004",
+                        "smooth_sub expects blend radius k before next shape",
+                        span,
+                    ));
+                    return Mesh::default();
+                };
+                cur += 1;
+                SdfOp::SmoothSubtract(k.max(0.0))
+            }
+            "intersect" => SdfOp::Intersect,
+            other => {
+                errors.push(Diagnostic::error(
+                    "DSL004",
+                    format!("unknown SDF operator '{other}'"),
+                    span,
+                ));
+                return Mesh::default();
+            }
+        };
+        let Some((shape, nx)) = parse_sdf_shape(items, cur) else {
+            errors.push(Diagnostic::error(
+                "DSL004",
+                format!("expected SDF shape after '{op_kw}'"),
+                span,
+            ));
+            return Mesh::default();
+        };
+        cur = nx;
+        terms.push(SdfTerm { op, shape });
+    }
+    polygonize_sdf(&terms, res)
+}
+
+fn read_physics_props(
+    stmt: &Statement,
+    mesh: &Mesh,
+    scale: Vec3,
+    prim_name: &str,
+    errors: &mut Vec<Diagnostic>,
+) -> PhysicsProps {
+    let explicit_mode = key_opt_str(stmt, "physics");
+    let mode = match explicit_mode.as_deref() {
+        Some("dynamic") => PhysicsMode::Dynamic,
+        Some("static") => PhysicsMode::Static,
+        Some("none") => PhysicsMode::None,
+        Some(other) => {
+            errors.push(
+                Diagnostic::error(
+                    "DSL004",
+                    format!("unknown physics mode '{other}'"),
+                    stmt.span,
+                )
+                .with_hint("valid physics modes: dynamic, static, none"),
+            );
+            PhysicsMode::None
+        }
+        None => {
+            if prim_name == "plane" {
+                PhysicsMode::Static
+            } else {
+                PhysicsMode::None
+            }
+        }
+    };
+    let is_plane = prim_name == "plane";
+    let is_sphere = prim_name == "sphere";
+    let (half_extents, radius) = compute_physics_collider(mesh, scale, is_plane, is_sphere);
+    PhysicsProps {
+        mode,
+        mass: key_number(stmt, "mass", 1.0, errors).clamp(0.01, 100_000.0),
+        restitution: key_number(stmt, "restitution", 0.45, errors).clamp(0.0, 1.0),
+        friction: key_number(stmt, "friction", 0.5, errors).clamp(0.0, 1.0),
+        init_velocity: key_vec3(stmt, "velocity", Vec3::ZERO, errors),
+        half_extents,
+        radius,
+        is_plane,
+        is_sphere,
+    }
+}
+
+fn read_emitter(
+    stmt: &Statement,
+    meshes: &mut Vec<Mesh>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<EmitterSpec> {
+    let name = stmt.name.clone().unwrap_or_default();
+    let shape = key_opt_str(stmt, "shape").unwrap_or_else(|| "sphere".to_string());
+    let proto_mesh = match shape.as_str() {
+        "box" => make_primitive(Primitive::Box, &[1.0, 1.0, 1.0], stmt.span).unwrap_or_default(),
+        "tetra" | "cone" | "shard" => umbra_geom::cone(0.5, 1.0, 4),
+        "sphere" => umbra_geom::sphere(0.5, 10, 6),
+        other => {
+            errors.push(
+                Diagnostic::error(
+                    "DSL004",
+                    format!("unknown emitter shape '{other}'"),
+                    stmt.span,
+                )
+                .with_hint("valid emitter shapes: sphere, box, tetra"),
+            );
+            umbra_geom::sphere(0.5, 10, 6)
+        }
+    };
+    let proto_mesh_id = meshes.len();
+    meshes.push(proto_mesh);
+
+    let material_ref = stmt
+        .entries
+        .iter()
+        .find(|e| e.key == "material")
+        .and_then(|e| e.value.as_str().map(|s| (s.to_string(), e.span)));
+
+    Some(EmitterSpec {
+        name,
+        proto_mesh_id,
+        material_id: 0,
+        material_ref,
+        pos: key_vec3(stmt, "pos", Vec3::ZERO, errors),
+        dir: key_vec3(stmt, "dir", Vec3::Y, errors),
+        spread_deg: key_number(stmt, "spread", 25.0, errors).clamp(0.0, 180.0),
+        speed: key_number(stmt, "speed", 3.5, errors).max(0.0),
+        gravity: key_number(stmt, "gravity", -9.81, errors),
+        rate: key_number(stmt, "rate", 30.0, errors).clamp(0.0, 2000.0),
+        max_count: key_number(stmt, "count", 64.0, errors)
+            .round()
+            .clamp(1.0, 512.0) as u32,
+        lifetime_frames: key_number(stmt, "lifetime", 24.0, errors).clamp(1.0, 2000.0),
+        start_frame: key_number(stmt, "start_frame", 0.0, errors).max(0.0),
+        size: key_number(stmt, "size", 0.05, errors).clamp(0.002, 5.0),
+        seed: key_number(stmt, "seed", 42.0, errors).max(0.0) as u64,
+        span: stmt.span,
+    })
 }
 
 fn apply_part_modifiers(
@@ -1679,6 +2092,7 @@ fn read_skeleton(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Skeleton {
     let mut skel = Skeleton {
         name: stmt.name.clone().unwrap_or_default(),
         bones: Vec::new(),
+        ik_chains: Vec::new(),
     };
     for e in &stmt.entries {
         if e.key != "bone" {
@@ -1721,6 +2135,60 @@ fn read_skeleton(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Skeleton {
             global_pos: Vec3::ZERO,
         });
     }
+    for e in &stmt.entries {
+        if e.key != "ik" {
+            continue;
+        }
+        let Some(items) = e.value.as_list() else {
+            bad_value(
+                e,
+                "<chain_name> <upper_bone> <lower_bone> <end_bone> ([pole])",
+                errors,
+            );
+            continue;
+        };
+        if items.len() < 4 {
+            bad_value(
+                e,
+                "<chain_name> <upper_bone> <lower_bone> <end_bone> ([pole])",
+                errors,
+            );
+            continue;
+        }
+        let cname = items[0].as_str().unwrap_or("ik").to_string();
+        let uname = items[1].as_str().unwrap_or("");
+        let lname = items[2].as_str().unwrap_or("");
+        let ename = items[3].as_str().unwrap_or("");
+        let upper_bone = skel.bones.iter().position(|b| b.name == uname);
+        let lower_bone = skel.bones.iter().position(|b| b.name == lname);
+        let end_bone = skel.bones.iter().position(|b| b.name == ename);
+        match (upper_bone, lower_bone, end_bone) {
+            (Some(u), Some(l), Some(end)) => {
+                let pole = items
+                    .get(4)
+                    .and_then(|v| v.as_vec3())
+                    .map(|p| Vec3::new(p[0], p[1], p[2]))
+                    .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+                skel.ik_chains.push(IkChain {
+                    name: cname,
+                    upper_bone: u,
+                    lower_bone: l,
+                    end_bone: end,
+                    pole,
+                });
+            }
+            _ => {
+                errors.push(
+                    Diagnostic::error(
+                        "SCN001",
+                        format!("ik chain '{cname}' references unknown bone(s) ({uname}, {lname}, {ename})"),
+                        e.span,
+                    )
+                    .with_hint("define bones before referencing them in ik"),
+                );
+            }
+        }
+    }
     skel.recompute_bind_poses();
     skel
 }
@@ -1760,14 +2228,92 @@ fn build_part_rig_and_morphs(
                 if let Some(items) = e.value.as_list() {
                     if items.len() >= 2 {
                         let mname = items[0].as_str().unwrap_or("morph").to_string();
-                        let (base_w, dir_idx) =
-                            if items.len() >= 3 && items[1].as_number().is_some() {
-                                (items[1].as_number().unwrap_or(0.0), 2usize)
-                            } else {
-                                (0.0, 1usize)
-                            };
-                        if let Some(d) = items.get(dir_idx).and_then(|v| v.as_vec3()) {
+                        let (base_w, idx) = if items.len() >= 3 && items[1].as_number().is_some() {
+                            (items[1].as_number().unwrap_or(0.0), 2usize)
+                        } else {
+                            (0.0, 1usize)
+                        };
+                        let cx = (bounds.min.x + bounds.max.x) * 0.5;
+                        let cz = (bounds.min.z + bounds.max.z) * 0.5;
+                        // Syntax A: `morph <name> ([w]) squash <factor>;`
+                        if items.get(idx).and_then(|v| v.as_str()) == Some("squash") {
+                            let factor = items
+                                .get(idx + 1)
+                                .and_then(|v| v.as_number())
+                                .unwrap_or(-0.3);
+                            let sy = (1.0 + factor).max(0.15);
+                            let sxz = 1.0 / sy.sqrt();
+                            let deltas = mesh
+                                .positions
+                                .iter()
+                                .map(|p| {
+                                    Vec3::new(
+                                        (p.x - cx) * (sxz - 1.0),
+                                        (p.y - min_y) * (sy - 1.0),
+                                        (p.z - cz) * (sxz - 1.0),
+                                    )
+                                })
+                                .collect();
+                            morphs.push(MorphTarget {
+                                name: mname,
+                                deltas,
+                                base_weight: base_w,
+                                anim_weight: base_w,
+                            });
+                            continue;
+                        }
+                        if let Some(d) = items.get(idx).and_then(|v| v.as_vec3()) {
                             let delta = Vec3::new(d[0], d[1], d[2]);
+                            // Syntax B: `morph <name> ([w]) [dx,dy,dz] squash;`
+                            if items.get(idx + 1).and_then(|v| v.as_str()) == Some("squash") {
+                                let sy = ((span_y + delta.y) / span_y).max(0.15);
+                                let sxz = 1.0 / sy.sqrt();
+                                let deltas = mesh
+                                    .positions
+                                    .iter()
+                                    .map(|p| {
+                                        let uy = ((p.y - min_y) / span_y).clamp(0.0, 1.0);
+                                        Vec3::new(
+                                            (p.x - cx) * (sxz - 1.0) + delta.x * uy,
+                                            (p.y - min_y) * (sy - 1.0),
+                                            (p.z - cz) * (sxz - 1.0) + delta.z * uy,
+                                        )
+                                    })
+                                    .collect();
+                                morphs.push(MorphTarget {
+                                    name: mname,
+                                    deltas,
+                                    base_weight: base_w,
+                                    anim_weight: base_w,
+                                });
+                                continue;
+                            }
+                            // Syntax C: `morph <name> ([w]) [dx,dy,dz] [cx,cy,cz] <radius>;`
+                            if let (Some(c), Some(r)) = (
+                                items.get(idx + 1).and_then(|v| v.as_vec3()),
+                                items.get(idx + 2).and_then(|v| v.as_number()),
+                            ) {
+                                let center = Vec3::new(c[0], c[1], c[2]);
+                                let inv_r = 1.0 / r.max(1e-4);
+                                let deltas = mesh
+                                    .positions
+                                    .iter()
+                                    .map(|p| {
+                                        let t =
+                                            (1.0 - (*p - center).length() * inv_r).clamp(0.0, 1.0);
+                                        let w = t * t * (3.0 - 2.0 * t);
+                                        delta * w
+                                    })
+                                    .collect();
+                                morphs.push(MorphTarget {
+                                    name: mname,
+                                    deltas,
+                                    base_weight: base_w,
+                                    anim_weight: base_w,
+                                });
+                                continue;
+                            }
+                            // Syntax D: `morph <name> ([w]) [dx,dy,dz];` (Y-gradient)
                             let deltas = mesh
                                 .positions
                                 .iter()
@@ -1783,7 +2329,7 @@ fn build_part_rig_and_morphs(
                         }
                     }
                 }
-                bad_value(e, "<name> [dx, dy, dz]", errors);
+                bad_value(e, "<name> [dx, dy, dz] ([cx,cy,cz] r | squash)", errors);
             }
             _ => {}
         }
@@ -1959,9 +2505,10 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
             }
         }
     }
+    let mut ik_solves: Vec<(usize, usize, Vec3)> = Vec::new();
     for anim in &graph.animations {
         if let Some((skel_name, bone_name)) = anim.target.split_once('.') {
-            for skel in &mut graph.skeletons {
+            for (skel_idx, skel) in graph.skeletons.iter_mut().enumerate() {
                 if skel.name != skel_name {
                     continue;
                 }
@@ -1975,6 +2522,14 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
                         let (deg, q) = sample_rot_track(&anim.rot, frame, anim.interpolation);
                         bone.local_rot_deg = deg;
                         bone.local_rot_quat = Some(q);
+                    }
+                }
+                if !anim.pos.is_empty() {
+                    if let Some(ik_idx) = skel.ik_chains.iter().position(|ic| ic.name == bone_name)
+                    {
+                        let tgt =
+                            sample_vec3_track(&anim.pos, frame, anim.interpolation, Vec3::ZERO);
+                        ik_solves.push((skel_idx, ik_idx, tgt));
                     }
                 }
             }
@@ -2060,6 +2615,43 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
             }
         }
     }
+    for (skel_idx, ik_idx, tgt) in ik_solves {
+        if let Some(skel) = graph.skeletons.get_mut(skel_idx) {
+            solve_two_bone_ik(skel, ik_idx, tgt);
+        }
+    }
+    if graph
+        .nodes
+        .iter()
+        .any(|n| n.physics.mode == PhysicsMode::Dynamic)
+    {
+        let mut inputs = Vec::new();
+        for (i, n) in graph.nodes.iter().enumerate() {
+            if n.physics.mode != PhysicsMode::None && matches!(n.kind, NodeKind::Mesh(_, _)) {
+                inputs.push(PhysInputBody {
+                    node_idx: i,
+                    pos: n.local_trs.translation,
+                    rot_deg: n.local_trs.rotation_deg,
+                    scale: n.local_trs.scale,
+                    props: n.physics,
+                });
+            }
+        }
+        let poses =
+            simulate_physics_at_frame(&inputs, graph.environment.gravity, graph.render.fps, frame);
+        for (idx, pose) in poses {
+            if let Some(n) = graph.nodes.get_mut(idx) {
+                n.local_trs.translation = pose.translation;
+                n.local_trs.rotation_quat = Some(pose.rotation);
+            }
+        }
+    }
+    if !graph.emitters.is_empty() {
+        graph.particle_instances =
+            evaluate_emitter_instances(&graph.emitters, graph.render.fps, frame);
+    } else {
+        graph.particle_instances.clear();
+    }
     for node in &graph.nodes {
         if let (Some(base), NodeKind::Mesh(mesh_id, _)) = (&node.base_mesh, &node.kind) {
             if *mesh_id < graph.meshes.len() {
@@ -2072,45 +2664,75 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
             }
         }
     }
-    let bone_globals: Vec<Vec<Mat4>> = graph.skeletons.iter().map(|s| s.bone_globals()).collect();
-    for i in 0..graph.nodes.len() {
-        let local = graph.nodes[i].local_trs.to_mat4();
-        let parent_world = match graph.nodes[i].parent {
-            Some(p) if p < i => graph.nodes[p].transform,
-            _ => Mat4::IDENTITY,
-        };
-        let attach_world = graph.nodes[i].attach.as_ref().and_then(|att| {
-            let (sname, bname) = att.split_once('.')?;
-            let si = graph.skeletons.iter().position(|s| s.name == sname)?;
-            let bi = graph.skeletons[si]
-                .bones
+    ensure_static_blas_cache(graph);
+
+    let has_mesh_group_tracks = graph
+        .nodes
+        .iter()
+        .any(|n| n.track.is_some() && matches!(n.kind, NodeKind::Mesh(_, _) | NodeKind::Group));
+    let saved_locals: Option<Vec<(Option<Camera>, Option<Light>)>> = if has_mesh_group_tracks {
+        Some(
+            graph
+                .nodes
                 .iter()
-                .position(|b| b.name == bname)?;
-            bone_globals.get(si).and_then(|g| g.get(bi)).copied()
-        });
-        let world = match attach_world {
-            // Rigid attachment: pivot at the joint; local TRS is the offset.
-            // Parent transform still applies so an attached group can be
-            // placed inside a larger set group.
-            Some(bone_world) => parent_world * bone_world * local,
-            None => parent_world * local,
-        };
-        graph.nodes[i].transform = world;
-        let has_parent = graph.nodes[i].parent.is_some();
-        if has_parent {
-            if let NodeKind::Camera(cam) = &mut graph.nodes[i].kind {
-                let local_cam = *cam;
-                cam.pos = world.transform_point(local_cam.pos);
-                cam.forward = world.transform_vec(local_cam.forward).normalize();
-                cam.right = world.transform_vec(local_cam.right).normalize();
-                cam.up = world.transform_vec(local_cam.up).normalize();
+                .map(|n| match &n.kind {
+                    NodeKind::Camera(c) => (Some(*c), None),
+                    NodeKind::Light(l) => (None, Some(l.clone())),
+                    _ => (None, None),
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    recompute_world_transforms(graph, None);
+
+    if has_mesh_group_tracks {
+        let mut node_track_targets: Vec<(usize, Vec3)> = Vec::new();
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            if !matches!(node.kind, NodeKind::Mesh(_, _) | NodeKind::Group) {
+                continue;
+            }
+            let Some(target_name) = &node.track else {
+                continue;
+            };
+            if let Some(target_pos) = find_node_world_center(graph, target_name) {
+                node_track_targets.push((idx, target_pos));
             }
         }
-        let has_base_light = graph.nodes[i].base_light.is_some();
-        if let NodeKind::Light(lt) = &mut graph.nodes[i].kind {
-            if has_base_light {
-                *lt = transform_light(lt, world);
+        if !node_track_targets.is_empty() {
+            for (idx, target_pos) in node_track_targets {
+                let self_pos = graph.nodes[idx].transform.transform_point(Vec3::ZERO);
+                let fwd = (target_pos - self_pos).normalize_or(Vec3::Z);
+                let ref_up = if fwd.y.abs() > 0.99 { Vec3::X } else { Vec3::Y };
+                let right = ref_up.cross(fwd).normalize_or(Vec3::X);
+                let up = fwd.cross(right).normalize_or(Vec3::Y);
+                let rot_mat = umbra_math::Mat3 {
+                    m: [
+                        right.x, right.y, right.z, up.x, up.y, up.z, fwd.x, fwd.y, fwd.z,
+                    ],
+                };
+                let world_q = mat3_to_quat(rot_mat);
+                let parent_q = match graph.nodes[idx].parent {
+                    Some(p) if p < idx => mat3_to_quat(graph.nodes[p].transform.normal_matrix()),
+                    _ => Quat {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                        w: 1.0,
+                    },
+                };
+                let parent_inv = Quat {
+                    x: -parent_q.x,
+                    y: -parent_q.y,
+                    z: -parent_q.z,
+                    w: parent_q.w,
+                };
+                graph.nodes[idx].local_trs.rotation_quat =
+                    Some(parent_inv.mul_quat(world_q).normalize());
             }
+            recompute_world_transforms(graph, saved_locals.as_deref());
         }
     }
 
@@ -2171,6 +2793,87 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+fn recompute_world_transforms(
+    graph: &mut SceneGraph,
+    saved_locals: Option<&[(Option<Camera>, Option<Light>)]>,
+) {
+    let bone_globals: Vec<Vec<Mat4>> = graph
+        .skeletons
+        .iter()
+        .map(|s| s.global_bone_matrices())
+        .collect();
+    for i in 0..graph.nodes.len() {
+        let local = graph.nodes[i].local_trs.to_mat4();
+        let parent_world = match graph.nodes[i].parent {
+            Some(p) if p < i => graph.nodes[p].transform,
+            _ => Mat4::IDENTITY,
+        };
+        let attach_world = graph.nodes[i].attach.as_ref().and_then(|att| {
+            let (sname, bname) = att.split_once('.')?;
+            let si = graph.skeletons.iter().position(|s| s.name == sname)?;
+            let bi = graph.skeletons[si]
+                .bones
+                .iter()
+                .position(|b| b.name == bname)?;
+            bone_globals.get(si).and_then(|g| g.get(bi)).copied()
+        });
+        let world = match attach_world {
+            // Rigid attachment (Phase B): pivot at the joint; local TRS is
+            // the offset. Parent transform still applies.
+            Some(bone_world) => parent_world * bone_world * local,
+            None => parent_world * local,
+        };
+        graph.nodes[i].transform = world;
+        let has_parent = graph.nodes[i].parent.is_some();
+        if has_parent {
+            if let NodeKind::Camera(cam) = &mut graph.nodes[i].kind {
+                let local_cam = saved_locals
+                    .and_then(|s| s.get(i))
+                    .and_then(|(c, _)| *c)
+                    .unwrap_or(*cam);
+                cam.pos = world.transform_point(local_cam.pos);
+                cam.forward = world.transform_vec(local_cam.forward).normalize();
+                cam.right = world.transform_vec(local_cam.right).normalize();
+                cam.up = world.transform_vec(local_cam.up).normalize();
+            }
+        }
+        let has_base_light = graph.nodes[i].base_light.is_some();
+        if let NodeKind::Light(lt) = &mut graph.nodes[i].kind {
+            if has_base_light {
+                let local_lt = saved_locals
+                    .and_then(|s| s.get(i))
+                    .and_then(|(_, l)| l.as_ref())
+                    .unwrap_or(lt);
+                *lt = transform_light(local_lt, world);
+            }
+        }
+    }
+}
+
+fn ensure_static_blas_cache(graph: &mut SceneGraph) {
+    let n = graph.meshes.len();
+    if graph.cached_blases.len() != n {
+        graph.cached_blases.resize(n, None);
+    }
+    let mut deformed = vec![false; n];
+    for node in &graph.nodes {
+        if node.base_mesh.is_some() {
+            if let NodeKind::Mesh(mid, _) = node.kind {
+                if mid < n {
+                    deformed[mid] = true;
+                }
+            }
+        }
+    }
+    for (mid, mesh) in graph.meshes.iter().enumerate() {
+        if deformed[mid] {
+            graph.cached_blases[mid] = None;
+        } else if graph.cached_blases[mid].is_none() {
+            graph.cached_blases[mid] = Some(Blas::from_mesh(mesh));
         }
     }
 }
@@ -2415,9 +3118,448 @@ fn read_render(stmt: &Statement, settings: &mut RenderSettings, errors: &mut Vec
                     bad_value(e, "integer fps in 1..=120", errors);
                 }
             }
+            "bpm" => {
+                if let Some(v) = e.value.as_number() {
+                    if v.is_finite() && (1.0..=300.0).contains(&v) {
+                        settings.bpm = v;
+                    } else {
+                        errors.push(Diagnostic::error(
+                            "SCN005",
+                            "'bpm' must be in 1..=300",
+                            e.span,
+                        ));
+                    }
+                } else {
+                    bad_value(e, "number in 1..=300", errors);
+                }
+            }
             _ => {}
         }
     }
+}
+
+fn read_audio(
+    stmt: &Statement,
+    loader: Option<&dyn AssetLoader>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<AudioTrack> {
+    let name = stmt.name.clone().unwrap_or_default();
+    let has_path = stmt.entries.iter().any(|e| e.key == "path");
+    let kind_str = key_opt_str(stmt, "type").unwrap_or_else(|| {
+        if has_path {
+            "clip".to_string()
+        } else {
+            "synth".to_string()
+        }
+    });
+    let kind = match kind_str.as_str() {
+        "clip" => AudioTrackKind::Clip,
+        "synth" => AudioTrackKind::Synth,
+        _ => {
+            errors.push(
+                Diagnostic::error(
+                    "DSL004",
+                    format!("unknown audio type '{kind_str}'"),
+                    stmt.span,
+                )
+                .with_hint("valid audio types: clip, synth"),
+            );
+            return None;
+        }
+    };
+
+    let mut resolved_path = None;
+    let mut synth = String::from("chime");
+    let mut freq = 0.0f32;
+    let mut start_frame = 0.0f32;
+    let mut start_beat = None;
+    let mut frame_explicit = false;
+    let mut duration_sec = if kind == AudioTrackKind::Synth {
+        1.0
+    } else {
+        0.0
+    };
+    let mut gain = 1.0f32;
+    let mut pan = 0.0f32;
+    let mut fade_in_sec = 0.01f32;
+    let mut fade_out_sec = 0.05f32;
+
+    for e in &stmt.entries {
+        match e.key.as_str() {
+            "type" => {}
+            "path" => {
+                let Some(path) = e.value.as_str() else {
+                    bad_value(e, "quoted relative WAV path", errors);
+                    continue;
+                };
+                if !path.to_ascii_lowercase().ends_with(".wav") {
+                    errors.push(
+                        Diagnostic::error(
+                            "IO004",
+                            format!("audio clip '{path}' must be a .wav file"),
+                            e.span,
+                        )
+                        .with_hint("provide a .wav audio clip or use synth boom|whoosh|chime|pad|kick|click"),
+                    );
+                    continue;
+                }
+                match loader {
+                    Some(l) => match l.resolve_audio_path(path, e.span) {
+                        Ok(p) => resolved_path = Some(p),
+                        Err(d) => errors.push(d),
+                    },
+                    None => errors.push(Diagnostic::error(
+                        "IO001",
+                        format!("audio clip '{path}' requires an asset loader"),
+                        e.span,
+                    )),
+                }
+            }
+            "synth" => {
+                let Some(s) = e.value.as_str() else {
+                    bad_value(e, "boom|whoosh|chime|pad|kick|click", errors);
+                    continue;
+                };
+                if matches!(s, "boom" | "whoosh" | "chime" | "pad" | "kick" | "click") {
+                    synth = s.to_string();
+                } else {
+                    errors.push(
+                        Diagnostic::error("DSL004", format!("unknown audio synth '{s}'"), e.span)
+                            .with_hint("valid synths: boom, whoosh, chime, pad, kick, click"),
+                    );
+                }
+            }
+            "freq" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n > 10.0 {
+                        freq = n.clamp(15.0, 16_000.0);
+                    } else {
+                        bad_value(e, "frequency > 10 Hz", errors);
+                    }
+                } else {
+                    bad_value(e, "frequency in Hz", errors);
+                }
+            }
+            "frame" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n >= 0.0 {
+                        start_frame = n;
+                        frame_explicit = true;
+                    } else {
+                        bad_value(e, "non-negative frame number", errors);
+                    }
+                } else {
+                    bad_value(e, "frame number", errors);
+                }
+            }
+            "beat" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n >= 0.0 {
+                        start_beat = Some(n);
+                    } else {
+                        bad_value(e, "non-negative beat number", errors);
+                    }
+                } else {
+                    bad_value(e, "beat number", errors);
+                }
+            }
+            "duration" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n >= 0.0 {
+                        duration_sec = n.min(3600.0);
+                    } else {
+                        bad_value(e, "non-negative seconds", errors);
+                    }
+                } else {
+                    bad_value(e, "duration in seconds", errors);
+                }
+            }
+            "gain" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n >= 0.0 {
+                        gain = n.clamp(0.0, 16.0);
+                    } else {
+                        bad_value(e, "non-negative gain", errors);
+                    }
+                } else {
+                    bad_value(e, "gain multiplier", errors);
+                }
+            }
+            "pan" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() {
+                        pan = n.clamp(-1.0, 1.0);
+                    } else {
+                        bad_value(e, "pan in -1..1", errors);
+                    }
+                } else {
+                    bad_value(e, "pan in -1..1", errors);
+                }
+            }
+            "fade_in" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n >= 0.0 {
+                        fade_in_sec = n.min(60.0);
+                    } else {
+                        bad_value(e, "non-negative seconds", errors);
+                    }
+                } else {
+                    bad_value(e, "fade_in seconds", errors);
+                }
+            }
+            "fade_out" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n >= 0.0 {
+                        fade_out_sec = n.min(60.0);
+                    } else {
+                        bad_value(e, "non-negative seconds", errors);
+                    }
+                } else {
+                    bad_value(e, "fade_out seconds", errors);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if kind == AudioTrackKind::Clip && resolved_path.is_none() && !has_path {
+        errors.push(Diagnostic::error(
+            "IO001",
+            format!("audio clip '{name}' requires path \"...wav\""),
+            stmt.span,
+        ));
+    }
+
+    Some(AudioTrack {
+        name,
+        kind,
+        resolved_path,
+        synth,
+        freq,
+        start_frame,
+        start_beat,
+        frame_explicit,
+        duration_sec,
+        gain,
+        pan,
+        fade_in_sec,
+        fade_out_sec,
+        span: stmt.span,
+    })
+}
+
+fn read_overlay(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Option<OverlaySpec> {
+    let name = stmt.name.clone().unwrap_or_default();
+    let kind_str = key_opt_str(stmt, "type").unwrap_or_else(|| "title".to_string());
+    let kind = match kind_str.as_str() {
+        "title" => OverlayKind::Title,
+        "subtitle" => OverlayKind::Subtitle,
+        "fade" => OverlayKind::Fade,
+        "bars" => OverlayKind::Bars,
+        _ => {
+            errors.push(
+                Diagnostic::error(
+                    "DSL004",
+                    format!("unknown overlay type '{kind_str}'"),
+                    stmt.span,
+                )
+                .with_hint("valid overlay types: title, subtitle, fade, bars"),
+            );
+            return None;
+        }
+    };
+
+    let mut text = String::new();
+    let mut color = [1.0, 1.0, 1.0];
+    let mut bg = match kind {
+        OverlayKind::Title | OverlayKind::Subtitle => [0.04, 0.04, 0.06, 0.72],
+        OverlayKind::Fade | OverlayKind::Bars => [0.0, 0.0, 0.0, 1.0],
+    };
+    let mut start_frame = 0.0f32;
+    let mut end_frame = 1_000_000.0f32;
+    let mut start_beat = None;
+    let mut end_beat = None;
+    let mut start_explicit = false;
+    let mut end_explicit = false;
+    let mut fade_frames = match kind {
+        OverlayKind::Title | OverlayKind::Fade => 6.0,
+        OverlayKind::Subtitle => 3.0,
+        OverlayKind::Bars => 0.0,
+    };
+    let mut size = match kind {
+        OverlayKind::Title => 2.0,
+        OverlayKind::Subtitle => 1.5,
+        OverlayKind::Bars => 2.39,
+        OverlayKind::Fade => 1.0,
+    };
+    let mut pos = None;
+    let mut align = match kind {
+        OverlayKind::Subtitle => OverlayAlign::Bottom,
+        _ => OverlayAlign::Center,
+    };
+
+    for e in &stmt.entries {
+        match e.key.as_str() {
+            "type" => {}
+            "text" => {
+                if let Some(s) = e.value.as_str() {
+                    text = s.to_string();
+                } else {
+                    bad_value(e, "quoted overlay string", errors);
+                }
+            }
+            "color" => {
+                if let Some(v) = e.value.as_vec3() {
+                    color = [
+                        v[0].clamp(0.0, 1.0),
+                        v[1].clamp(0.0, 1.0),
+                        v[2].clamp(0.0, 1.0),
+                    ];
+                } else {
+                    bad_value(e, "vec3 [r, g, b]", errors);
+                }
+            }
+            "bg" => {
+                if let Some(v) = e.value.as_vec4() {
+                    bg = [
+                        v[0].clamp(0.0, 1.0),
+                        v[1].clamp(0.0, 1.0),
+                        v[2].clamp(0.0, 1.0),
+                        v[3].clamp(0.0, 1.0),
+                    ];
+                } else if let Some(v) = e.value.as_vec3() {
+                    bg = [
+                        v[0].clamp(0.0, 1.0),
+                        v[1].clamp(0.0, 1.0),
+                        v[2].clamp(0.0, 1.0),
+                        bg[3],
+                    ];
+                } else {
+                    bad_value(e, "vec4 [r, g, b, a] or vec3 [r, g, b]", errors);
+                }
+            }
+            "start_frame" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n >= 0.0 {
+                        start_frame = n;
+                        start_explicit = true;
+                    } else {
+                        bad_value(e, "non-negative frame", errors);
+                    }
+                } else {
+                    bad_value(e, "frame number", errors);
+                }
+            }
+            "end_frame" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n >= 0.0 {
+                        end_frame = n;
+                        end_explicit = true;
+                    } else {
+                        bad_value(e, "non-negative frame", errors);
+                    }
+                } else {
+                    bad_value(e, "frame number", errors);
+                }
+            }
+            "start_beat" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n >= 0.0 {
+                        start_beat = Some(n);
+                    } else {
+                        bad_value(e, "non-negative beat", errors);
+                    }
+                } else {
+                    bad_value(e, "beat number", errors);
+                }
+            }
+            "end_beat" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n >= 0.0 {
+                        end_beat = Some(n);
+                    } else {
+                        bad_value(e, "non-negative beat", errors);
+                    }
+                } else {
+                    bad_value(e, "beat number", errors);
+                }
+            }
+            "fade" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n >= 0.0 {
+                        fade_frames = n.clamp(0.0, 600.0);
+                    } else {
+                        bad_value(e, "non-negative frame fade", errors);
+                    }
+                } else {
+                    bad_value(e, "fade frames", errors);
+                }
+            }
+            "size" => {
+                if let Some(n) = e.value.as_number() {
+                    if n.is_finite() && n > 0.0 {
+                        size = n.clamp(0.02, 10.0);
+                    } else {
+                        bad_value(e, "positive size/scale", errors);
+                    }
+                } else {
+                    bad_value(e, "positive number", errors);
+                }
+            }
+            "pos" => {
+                if let Some(items) = e.value.as_list() {
+                    if items.len() == 2 {
+                        if let (Some(x), Some(y)) = (items[0].as_number(), items[1].as_number()) {
+                            pos = Some([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
+                            continue;
+                        }
+                    }
+                }
+                bad_value(e, "normalized [x, y] in 0..1", errors);
+            }
+            "align" => {
+                let s = e.value.as_str().unwrap_or("");
+                match s {
+                    "center" => align = OverlayAlign::Center,
+                    "top" => align = OverlayAlign::Top,
+                    "bottom" => align = OverlayAlign::Bottom,
+                    _ => {
+                        errors.push(
+                            Diagnostic::error("DSL004", format!("unknown align '{s}'"), e.span)
+                                .with_hint("valid align: center, top, bottom"),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if matches!(kind, OverlayKind::Title | OverlayKind::Subtitle) && text.trim().is_empty() {
+        errors.push(Diagnostic::error(
+            "DSL004",
+            format!("overlay '{name}' requires non-empty text \"...\""),
+            stmt.span,
+        ));
+    }
+
+    Some(OverlaySpec {
+        name,
+        kind,
+        text,
+        color,
+        bg,
+        start_frame,
+        end_frame,
+        start_beat,
+        end_beat,
+        start_explicit,
+        end_explicit,
+        fade_frames,
+        size,
+        pos,
+        align,
+    })
 }
 
 fn read_material(
@@ -2993,6 +4135,13 @@ pub fn validate(graph: &SceneGraph) -> Vec<Diagnostic> {
             Span::default(),
         ));
     }
+    if !graph.render.bpm.is_finite() || !(1.0..=300.0).contains(&graph.render.bpm) {
+        out.push(Diagnostic::error(
+            "SCN005",
+            "render bpm must be in 1..=300",
+            Span::default(),
+        ));
+    }
     if graph.render.samples == 0 || graph.render.samples > 4096 {
         out.push(Diagnostic::error(
             "SCN005",
@@ -3039,6 +4188,7 @@ pub fn validate(graph: &SceneGraph) -> Vec<Diagnostic> {
         .nodes
         .iter()
         .any(|n| matches!(n.kind, NodeKind::Mesh(_, _)))
+        && graph.emitters.is_empty()
     {
         out.push(Diagnostic {
             code: "SCN006",
@@ -3063,8 +4213,20 @@ pub fn compile(graph: &SceneGraph) -> Result<CompiledScene, Vec<Diagnostic>> {
         }
     }
     let has_instancing = mesh_uses.iter().any(|&c| c > 1);
-    let use_tlas = has_instancing || total_logical_tris > 100_000;
-    let blases: Vec<Blas> = graph.meshes.iter().map(Blas::from_mesh).collect();
+    let use_tlas =
+        has_instancing || total_logical_tris > 100_000 || !graph.particle_instances.is_empty();
+    let blases: Vec<Blas> = graph
+        .meshes
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            graph
+                .cached_blases
+                .get(i)
+                .and_then(|c| c.clone())
+                .unwrap_or_else(|| Blas::from_mesh(m))
+        })
+        .collect();
 
     let mut triangles = Vec::new();
     let mut tri_light_ids = Vec::new();
@@ -3230,6 +4392,22 @@ pub fn compile(graph: &SceneGraph) -> Result<CompiledScene, Vec<Diagnostic>> {
             NodeKind::Light(_) | NodeKind::Camera(_) => {}
         }
     }
+    for pt in &graph.particle_instances {
+        if let Some(blas) = blases.get(pt.mesh_id) {
+            total_logical_tris += blas.triangle_count();
+            let inst = TlasInstance::new(
+                pt.mesh_id as u32,
+                pt.material_id,
+                pt.transform,
+                blas.bounds,
+                false,
+            );
+            if !inst.singular {
+                bounds = bounds.union(inst.world_bounds);
+            }
+            tlas_instances.push(inst);
+        }
+    }
 
     let camera = graph
         .active_camera
@@ -3284,6 +4462,40 @@ pub fn compile(graph: &SceneGraph) -> Result<CompiledScene, Vec<Diagnostic>> {
     let mut eff_render = graph.render.clone();
     eff_render.exposure = (eff_render.exposure + camera.exposure).clamp(-20.0, 20.0);
 
+    let frames_per_beat =
+        (eff_render.fps.clamp(1, 120) as f32) * 60.0 / eff_render.bpm.clamp(1.0, 300.0);
+    let audio_tracks: Vec<AudioTrack> = graph
+        .audio_tracks
+        .iter()
+        .cloned()
+        .map(|mut t| {
+            if !t.frame_explicit {
+                if let Some(b) = t.start_beat {
+                    t.start_frame = b * frames_per_beat;
+                }
+            }
+            t
+        })
+        .collect();
+    let overlays: Vec<OverlaySpec> = graph
+        .overlays
+        .iter()
+        .cloned()
+        .map(|mut o| {
+            if !o.start_explicit {
+                if let Some(b) = o.start_beat {
+                    o.start_frame = b * frames_per_beat;
+                }
+            }
+            if !o.end_explicit {
+                if let Some(b) = o.end_beat {
+                    o.end_frame = b * frames_per_beat;
+                }
+            }
+            o
+        })
+        .collect();
+
     Ok(CompiledScene {
         triangles,
         tri_light_ids,
@@ -3299,6 +4511,8 @@ pub fn compile(graph: &SceneGraph) -> Result<CompiledScene, Vec<Diagnostic>> {
         environment: graph.environment.clone(),
         camera,
         render: eff_render,
+        audio_tracks,
+        overlays,
         bounds,
         stats,
     })
@@ -3879,36 +5093,169 @@ mod tests {
     }
 
     #[test]
-    fn character_attach_pivots_at_shoulder_and_play_expands() {
+    fn bpm_audio_and_overlay_compile_cleanly() {
         let src = r#"
-            camera main { pos [0, 1.5, 5]; target [0, 1.0, 0]; }
-            character "robot" { height 1.9; leg 0.8; arm 0.7; pos [0, 0, 0]; }
-            part "arm_r" {
-                mesh box 0.14 0.7 0.16;
-                attach "robot.shoulder_r";
-                pos [0, -0.35, 0];
-            }
-            part "bad" {
-                mesh box 0.2 0.2 0.2;
-                attach "robot.elbow_x";
-            }
-            play "robot" { clip wave; from 0; to 23; }
+            render { fps 24; bpm 120; }
+            camera main { pos [0, 1, 4]; target [0, 0.5, 0]; }
+            part box1 { mesh box 1 1 1; ground true; }
             light sun { type directional; direction [0, -1, 0]; power 2; }
+            audio intro_hit { type synth; synth boom; beat 2; duration 1.5; gain 0.9; pan -0.25; }
+            overlay opening { type title; text "UMBRA FILM"; start_beat 0; end_beat 4; fade 6; size 3; }
+            overlay scope { type bars; size 2.39; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (graph, diags) = build_from_document(&doc);
+        assert!(diags.is_empty(), "{diags:?}");
+        let compiled = compile(&graph).unwrap();
+        assert_eq!(compiled.audio_tracks.len(), 1);
+        // 120 BPM = 2 beats/sec = 12 frames/beat at 24 fps -> beat 2 = frame 24.
+        assert!((compiled.audio_tracks[0].start_frame - 24.0).abs() < 1e-3);
+        assert_eq!(compiled.overlays.len(), 2);
+        assert!((compiled.overlays[0].end_frame - 48.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn step2_sdf_physics_and_particles_work() {
+        let src = r#"
+            render { width 64; height 48; samples 2; fps 24; }
+            camera main { pos [0, 2.0, 6.0]; target [0, 0.8, 0]; }
+            material matte { base [0.6, 0.6, 0.65]; roughness 0.8; }
+            material ball_m { base [0.9, 0.35, 0.2]; roughness 0.25; }
+            material spark_m { base [1.0, 0.7, 0.2]; emission [1.0, 0.6, 0.1]; emission_strength 4.0; }
+            part floor { mesh plane 12 12; material matte; }
+            part blob {
+                mesh sdf 24 sphere [0,0,0] 0.55 smooth_union 0.2 capsule [0,0,0] [0.7,0.4,0] 0.25;
+                material matte;
+                pos [-2.0, 0.6, 0];
+            }
+            part ball {
+                mesh sphere 0.4;
+                material ball_m;
+                pos [0, 3.0, 0];
+                physics dynamic;
+                mass 2.0;
+                restitution 0.7;
+            }
+            emitter sparks {
+                shape tetra;
+                size 0.04;
+                material spark_m;
+                pos [1.8, 0.2, 0];
+                dir [0, 1, 0];
+                spread 30;
+                speed 4.0;
+                rate 40;
+                count 48;
+                lifetime 20;
+            }
+            light sun { type directional; direction [-0.4, -1.0, -0.4]; power 3.0; }
         "#;
         let doc = umbra_dsl::parse(src).unwrap();
         let (mut graph, diags) = build_from_document(&doc);
-        assert!(diags.iter().any(|d| d.code == "CHR003"), "{diags:?}");
-        assert_eq!(graph.skeletons[0].bones.len(), 18);
-        let arm_idx = graph.nodes.iter().position(|n| n.name == "arm_r").unwrap();
+        let errs: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert!(errs.is_empty(), "{errs:?}");
+
         evaluate_at_frame(&mut graph, 0.0);
-        let rest = graph.nodes[arm_idx].transform.transform_point(Vec3::ZERO);
-        evaluate_at_frame(&mut graph, 23.0);
-        let raised = graph.nodes[arm_idx].transform.transform_point(Vec3::ZERO);
-        // wave raises the arm about the shoulder: hand end swings up/out,
-        // part origin (offset below shoulder) ends above its rest height.
+        let y0 = graph
+            .nodes
+            .iter()
+            .find(|n| n.name == "ball")
+            .unwrap()
+            .local_trs
+            .translation
+            .y;
+        evaluate_at_frame(&mut graph, 16.0);
+        let c16 = compile(&graph).unwrap();
+        let y16 = graph
+            .nodes
+            .iter()
+            .find(|n| n.name == "ball")
+            .unwrap()
+            .local_trs
+            .translation
+            .y;
         assert!(
-            raised.y > rest.y + 0.3,
-            "arm should pivot up at shoulder: rest={rest:?} raised={raised:?}"
+            y16 < y0,
+            "dynamic ball should fall under gravity: y0={y0}, y16={y16}"
         );
+        assert!(
+            y16 >= 0.4 - 1e-3,
+            "dynamic ball must collide with floor plane: y16={y16}"
+        );
+        assert!(!graph.particle_instances.is_empty());
+        assert!(c16.use_tlas);
+        assert!(c16.tlas.instances.len() > 5);
+    }
+
+    #[test]
+    fn step3a_ik_track_region_morph_squash_and_blas_cache_work() {
+        let src = r#"
+            camera main { pos [0, 1.5, 6]; target [0, 1.0, 0]; }
+            material m { base [0.7, 0.7, 0.75]; roughness 0.4; }
+            skeleton arm_skel {
+                bone upper none [0, 0, 0] [0, 0, 0];
+                bone lower upper [0, 1.0, 0] [0, 0, 0];
+                bone hand lower [0, 1.0, 0] [0, 0, 0];
+                ik reach upper lower hand [0, 0, 1];
+            }
+            part arm {
+                mesh cylinder 0.15 2.0;
+                material m;
+                skeleton arm_skel;
+                skin auto;
+                morph squash_m squash -0.35;
+                morph pinch_m [0.25, 0.0, 0.0] [0, 0.5, 0] 0.6;
+            }
+            part target_ball { mesh sphere 0.2; material m; pos [1.4, 1.2, 0.8]; }
+            part head { mesh box 0.4 0.4 0.5; material m; pos [0, 2.2, 0]; track "target_ball"; }
+            part static_floor { mesh box 4 0.2 4; material m; pos [0, -0.1, 0]; }
+            animate arm_skel.reach { pos 0 [0, 2.0, 0]; pos 10 [1.2, 1.0, 0.5]; }
+            animate arm {
+                morph squash_m 0 0.0;
+                morph squash_m 10 1.0;
+                morph pinch_m 0 0.0;
+                morph pinch_m 10 1.0;
+            }
+            light sun { type directional; direction [-0.4, -1, -0.4]; power 3; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (mut graph, diags) = build_from_document(&doc);
+        let errs: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert!(errs.is_empty(), "{errs:?}");
+
+        // Static mesh has cached BLAS; rigged/morphed arm mesh stays uncached.
+        assert!(graph.cached_blases.iter().any(|c| c.is_some()));
+
+        evaluate_at_frame(&mut graph, 0.0);
+        let b0 = graph
+            .meshes
+            .iter()
+            .zip(graph.cached_blases.iter())
+            .find_map(|(m, c)| if c.is_none() { Some(m.bounds()) } else { None })
+            .unwrap();
+        evaluate_at_frame(&mut graph, 10.0);
+        let b10 = graph
+            .meshes
+            .iter()
+            .zip(graph.cached_blases.iter())
+            .find_map(|(m, c)| if c.is_none() { Some(m.bounds()) } else { None })
+            .unwrap();
+        assert!((b10.max.x - b0.max.x).abs() > 0.1 || (b10.max.y - b0.max.y).abs() > 0.1);
+
+        // Tracked head node aims local +Z toward target_ball (+X, +Z).
+        let head = graph.nodes.iter().find(|n| n.name == "head").unwrap();
+        let head_fwd = head.transform.transform_vec(Vec3::Z).normalize();
+        assert!(
+            head_fwd.x > 0.4,
+            "tracked head +Z should face +X target: {head_fwd:?}"
+        );
+
+        let _ = compile(&graph).unwrap();
     }
 }

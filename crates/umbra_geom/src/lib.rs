@@ -3,6 +3,7 @@
 pub mod csg;
 pub mod modeling;
 pub mod repair;
+pub mod sdf;
 
 use std::collections::HashMap;
 

@@ -147,8 +147,6 @@ enum Commands {
         #[arg(short = 'o', long, default_value = "batch_out")]
         out_dir: PathBuf,
     },
-    /// Start slim JSON-RPC 2.0 MCP server over stdio (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_export`)
-    Mcp,
     /// Render a `.movie` file (shots + dialogue) to MP4 with burned-in subtitles and audio (needs ffmpeg)
     Movie {
         /// Path to the `.movie` file
@@ -157,6 +155,8 @@ enum Commands {
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
     },
+    /// Start slim JSON-RPC 2.0 MCP server over stdio (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_export`)
+    Mcp,
     /// Start persistent JSON-lines worker keeping GPU device and pipelines resident across requests
     Worker,
 }
@@ -258,8 +258,8 @@ fn main() {
 fn run(cli: &Cli) -> (i32, Value) {
     match cli.command.as_ref().unwrap() {
         Commands::Pack { file, output } => return run_pack(file, output.as_ref()),
-        Commands::Movie { file, output } => return run_movie(cli, file, output.as_ref()),
         Commands::Batch { files, out_dir } => return run_batch(cli, files, out_dir),
+        Commands::Movie { file, output } => return run_movie(cli, file, output.as_ref()),
         _ => {}
     }
     let (file, explicit_output) = match cli.command.as_ref().unwrap() {
@@ -271,8 +271,8 @@ fn run(cli: &Cli) -> (i32, Value) {
         | Commands::Mcp
         | Commands::Worker
         | Commands::Pack { .. }
-        | Commands::Movie { .. }
-        | Commands::Batch { .. } => {
+        | Commands::Batch { .. }
+        | Commands::Movie { .. } => {
             unreachable!()
         }
     };
@@ -534,14 +534,35 @@ fn run(cli: &Cli) -> (i32, Value) {
                     "frames": frames_v,
                     "rays": seq.total_rays,
                     "duration_ms": seq.total_duration_ms,
-                    "output": seq.video_output.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or(first_out),
-                    "output_sha256": seq.video_sha256.clone().unwrap_or(first_sha),
+                    "output": seq
+                        .video_output
+                        .as_ref()
+                        .or(seq.audio_output.as_ref())
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or(first_out),
+                    "output_sha256": seq
+                        .video_sha256
+                        .clone()
+                        .or_else(|| seq.audio_sha256.clone())
+                        .unwrap_or(first_sha),
                 });
                 if let Some(vp) = &seq.video_output {
                     rj["video_output"] = json!(vp.to_string_lossy());
                 }
                 if let Some(vs) = &seq.video_sha256 {
                     rj["video_sha256"] = json!(vs);
+                }
+                if let Some(ap) = &seq.audio_output {
+                    rj["audio_output"] = json!(ap.to_string_lossy());
+                }
+                if let Some(asha) = &seq.audio_sha256 {
+                    rj["audio_sha256"] = json!(asha);
+                }
+                if let Some(lufs) = seq.audio_lufs {
+                    rj["audio_lufs"] = json!((lufs * 100.0).round() / 100.0);
+                }
+                if let Some(pk) = seq.audio_peak_db {
+                    rj["audio_peak_db"] = json!((pk * 100.0).round() / 100.0);
                 }
                 (
                     0,
