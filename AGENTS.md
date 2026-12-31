@@ -89,8 +89,17 @@ camera/light `track` + auto-focus, `subdiv`/`tube`/`taper`/`bend`/
 `cyclorama`, `--shutter` motion blur, `--storyboard N` contact sheets.
 Working example: `examples/short/` (15 s, 3 shots) via
 `cargo run --release --example short -- short-out cpu`.
-Honest scope: no rigged characters, dialogue, or audio yet — characters are
-keyframed primitives/groups until Phase B (see docs/PLAN.md).
+Characters (Phase B): declare `character "robot" { height 1.9; leg 0.8;
+arm 0.7; pos [0,0,0]; rot [0,90,0]; }` for the standard biped rig
+(root/hips/spine/chest/neck/head/shoulder/elbow/wrist_l/r/hip/knee/ankle_l/r),
+attach parts rigidly with `attach "robot.shoulder_r"` (pos = offset from
+the joint, so limbs pivot at the shoulder/hip), and place clips by intent:
+`play "robot" { clip walk; from 0; to 59; speed 0.8; move [3.05,0,0]; }`
+then `play "robot" { clip wave; from 60; to 83; crossfade 6; }`.
+Clips: idle, walk, wave, point, lift, look_at (yaw/pitch params).
+Diagnostics `CHR*`: unknown character/clip/joint, overlapping clips,
+foot-slide warning. Working example: `examples/short_rigged/`.
+Honest scope: no IK, facial/lip-sync, dialogue, or audio yet (Phase C).
 
 ## Use it as a CLI (any language)
 

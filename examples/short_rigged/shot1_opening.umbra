@@ -1,0 +1,61 @@
+// rigged short shot 1 - opening
+scene "rigged short shot 1 - opening" {
+    render { width 480; height 270; samples 16; seed 42; tonemap "agx"; }
+    camera main { pos [0, 1.6, 7.5]; target [0, 1.0, 0]; fov 42; }
+    material ground { base [0.10, 0.22, 0.16]; roughness 0.95; }
+    material trunk  { base [0.25, 0.16, 0.10]; roughness 0.9; }
+    material pine   { base [0.08, 0.30, 0.18]; roughness 0.9; }
+    material metal  { base [0.55, 0.62, 0.70]; metallic 0.9; roughness 0.35; }
+    material accent { base [0.85, 0.35, 0.15]; roughness 0.5; }
+    material eye    { emission [0.4, 2.2, 2.6]; }
+    material star   { emission [6.0, 4.2, 1.2]; }
+    material moon   { emission [1.6, 1.7, 1.9]; }
+    part "ground" { mesh plane 30; material ground; }
+    part "moon" { mesh sphere 0.7; material moon; pos [-3.4, 3.6, -6]; }
+    part "star1" { mesh sphere 0.05; material moon; pos [-1.8, 3.2, -5]; }
+    part "star2" { mesh sphere 0.04; material moon; pos [0.6, 3.8, -5]; }
+    part "star3" { mesh sphere 0.05; material moon; pos [2.6, 3.1, -5]; }
+
+    group "tree_l" { pos [-3.0, 0, -1.6];
+        part "trunk_l" { mesh cylinder 0.09 0.7; material trunk; pos [0, 0.35, 0]; }
+        part "pine_l" { mesh cone 0.55 1.6; material pine; pos [0, 1.4, 0]; } }
+    group "tree_r" { pos [3.2, 0, -2.0];
+        part "trunk_r" { mesh cylinder 0.09 0.7; material trunk; pos [0, 0.35, 0]; }
+        part "pine_r" { mesh cone 0.65 1.9; material pine; pos [0, 1.6, 0]; } }
+
+
+    // Phase B rigged robot: biped preset + rigid part attachment.
+    // Parts pivot at their joints (shoulder/hip/elbow/knee), not centers.
+    character "robot" { height 1.9; leg 0.8; arm 0.7; shoulder_width 0.92; hip_width 0.32; pos [-2.6, 0, 0]; rot [0, 90, 0]; }
+    part "pelvis" { mesh box 0.56 0.34 0.42; material accent; attach "robot.hips"; pos [0, 0.08, 0]; }
+    part "body" { mesh box 0.72 0.72 0.5; material accent; attach "robot.spine"; pos [0, 0.34, 0]; }
+    part "head" { mesh box 0.58 0.5 0.5; material metal; attach "robot.head"; pos [0, 0.16, 0]; }
+    part "eye_l" { mesh sphere 0.07; material eye; attach "robot.head"; pos [-0.14, 0.2, 0.26]; }
+    part "eye_r" { mesh sphere 0.07; material eye; attach "robot.head"; pos [0.14, 0.2, 0.26]; }
+    part "antenna" { mesh cylinder 0.025 0.35; material metal; attach "robot.head"; pos [0, 0.55, 0]; }
+    part "antenna_tip" { mesh sphere 0.06; material star; attach "robot.head"; pos [0, 0.76, 0]; }
+    part "upper_arm_l" { mesh box 0.14 0.4 0.16; material metal; attach "robot.shoulder_l"; pos [0, -0.19, 0]; }
+    part "forearm_l" { mesh box 0.12 0.34 0.14; material metal; attach "robot.elbow_l"; pos [0, -0.16, 0]; }
+    part "upper_arm_r" { mesh box 0.14 0.4 0.16; material metal; attach "robot.shoulder_r"; pos [0, -0.19, 0]; }
+    part "forearm_r" { mesh box 0.12 0.34 0.14; material metal; attach "robot.elbow_r"; pos [0, -0.16, 0]; }
+    part "thigh_l" { mesh box 0.17 0.44 0.2; material metal; attach "robot.hip_l"; pos [0, -0.2, 0]; }
+    part "shin_l" { mesh box 0.15 0.4 0.18; material metal; attach "robot.knee_l"; pos [0, -0.19, 0]; }
+    part "foot_l" { mesh box 0.17 0.09 0.3; material accent; attach "robot.ankle_l"; pos [0, -0.04, 0.06]; }
+    part "thigh_r" { mesh box 0.17 0.44 0.2; material metal; attach "robot.hip_r"; pos [0, -0.2, 0]; }
+    part "shin_r" { mesh box 0.15 0.4 0.18; material metal; attach "robot.knee_r"; pos [0, -0.19, 0]; }
+    part "foot_r" { mesh box 0.17 0.09 0.3; material accent; attach "robot.ankle_r"; pos [0, -0.04, 0.06]; }
+
+    part "fallen_star" { mesh sphere 0.22; material star; pos [2.2, 3.4, -0.4]; }
+    light moonlight { type directional; direction [0.4, -1.0, -0.3]; color [0.75, 0.85, 1.0]; power 2.2; }
+    light star_glow { type point; pos [1.2, 1.0, 0.9]; color [1.0, 0.8, 0.45]; power 14.0; }
+    environment { color [0.015, 0.025, 0.06]; strength 1.0; }
+
+    // Real gait: leg/arm swing from the walk clip, root travels with it.
+    play "robot" { clip walk; from 0; to 59; speed 0.8; move [3.05, 0, 0]; }
+    animate "fallen_star" {
+        pos 0 [2.2, 3.4, -0.4]; pos 30 [2.05, 1.5, -0.35];
+        pos 45 [1.95, 0.35, -0.3]; pos 52 [1.95, 0.55, -0.3]; pos 59 [1.95, 0.3, -0.3];
+    }
+    animate "main" { pos 0 [0, 1.6, 7.5]; pos 59 [0.3, 1.5, 6.8]; }
+
+}

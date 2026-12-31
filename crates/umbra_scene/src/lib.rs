@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 pub mod audit;
+pub mod character;
 pub mod material_nodes;
 pub mod rigging;
 
@@ -472,6 +473,9 @@ pub struct Node {
     pub kind: NodeKind,
     pub material_ref: Option<(String, Span)>,
     pub track: Option<String>,
+    /// Rigid attachment to `"<skeleton>.<bone>"` (Phase B characters):
+    /// the node pivots at that joint; `pos`/`rot` are offsets from it.
+    pub attach: Option<String>,
     pub span: Span,
 }
 
@@ -587,6 +591,7 @@ pub fn build_from_document_with_loader(
     let mut material_ids: HashMap<String, u32> = HashMap::new();
     let mut tex_cache: HashMap<(String, bool), usize> = HashMap::new();
     let mut assets = NodeAssets::default();
+    let mut placements: Vec<character::ClipPlacement> = Vec::new();
     graph.materials.push(Material::default());
     material_ids.insert("default".into(), 0);
 
@@ -755,6 +760,7 @@ pub fn build_from_document_with_loader(
                         kind: NodeKind::Camera(cam),
                         material_ref: None,
                         track,
+                        attach: None,
                         span: stmt.span,
                     });
                     if graph.active_camera.is_none() {
@@ -783,6 +789,7 @@ pub fn build_from_document_with_loader(
                         kind: NodeKind::Light(world_light),
                         material_ref: None,
                         track,
+                        attach: None,
                         span: stmt.span,
                     });
                 }
@@ -790,6 +797,15 @@ pub fn build_from_document_with_loader(
             StatementKind::Skeleton => {
                 let skel = read_skeleton(stmt, &mut errors);
                 graph.skeletons.push(skel);
+            }
+            StatementKind::Character => {
+                let skel = character::read_character(stmt, &mut errors);
+                graph.skeletons.push(skel);
+            }
+            StatementKind::Play => {
+                if let Some(pl) = character::read_placement(stmt, &mut errors) {
+                    placements.push(pl);
+                }
             }
             StatementKind::Part | StatementKind::Group | StatementKind::Instance => {
                 build_node(
@@ -811,6 +827,45 @@ pub fn build_from_document_with_loader(
     }
 
     graph.base_materials = graph.materials.clone();
+
+    if !placements.is_empty() {
+        let tracks = character::expand_placements(&placements, &graph.skeletons, &mut errors);
+        graph.animations.extend(tracks);
+    }
+    for node in &graph.nodes {
+        if let Some(att) = &node.attach {
+            let ok = att.split_once('.').is_some_and(|(s, b)| {
+                graph
+                    .skeletons
+                    .iter()
+                    .any(|sk| sk.name == s && sk.bones.iter().any(|bn| bn.name == b))
+            });
+            if !ok {
+                let mut joints: Vec<String> = graph
+                    .skeletons
+                    .iter()
+                    .flat_map(|sk| {
+                        sk.bones
+                            .iter()
+                            .map(move |b| format!("{}.{}", sk.name, b.name))
+                    })
+                    .collect();
+                joints.sort_unstable();
+                errors.push(
+                    Diagnostic::error(
+                        "CHR003",
+                        format!("undefined attach joint '{att}' on '{}'", node.name),
+                        node.span,
+                    )
+                    .with_hint(if joints.is_empty() {
+                        "declare a character first: character \"robot\" { height 1.8; }".to_string()
+                    } else {
+                        format!("available joints: {}", joints.join(", "))
+                    }),
+                );
+            }
+        }
+    }
 
     for anim in &graph.animations {
         let is_bone = anim.target.split_once('.').is_some_and(|(s, b)| {
@@ -875,6 +930,7 @@ fn build_node(
     errors: &mut Vec<Diagnostic>,
 ) {
     let mut local_trs = read_trs(stmt, errors);
+    let attach = key_opt_str(stmt, "attach");
     let mut transform = parent_mat * local_trs.to_mat4();
     let name = stmt.name.clone().unwrap_or_default();
     if let Some(scale) = scale_of(&transform) {
@@ -913,6 +969,7 @@ fn build_node(
                 kind: NodeKind::Group,
                 material_ref: None,
                 track: None,
+                attach: attach.clone(),
                 span: stmt.span,
             });
             for child in &stmt.children {
@@ -974,6 +1031,7 @@ fn build_node(
                             kind: NodeKind::Mesh(mesh_id, default_mat_id),
                             material_ref: explicit_mat,
                             track: None,
+                            attach: None,
                             span: stmt.span,
                         });
                     } else {
@@ -992,6 +1050,7 @@ fn build_node(
                             kind: NodeKind::Group,
                             material_ref: None,
                             track: None,
+                            attach: None,
                             span: stmt.span,
                         });
                         for (idx, (mesh_id, default_mat_id)) in
@@ -1011,6 +1070,7 @@ fn build_node(
                                 kind: NodeKind::Mesh(mesh_id, default_mat_id),
                                 material_ref: explicit_mat.clone(),
                                 track: None,
+                                attach: None,
                                 span: stmt.span,
                             });
                         }
@@ -1036,6 +1096,7 @@ fn build_node(
                                 kind: NodeKind::Light(cloned),
                                 material_ref: None,
                                 track: None,
+                                attach: None,
                                 span: stmt.span,
                             });
                         }
@@ -1194,6 +1255,7 @@ fn build_node(
                 kind: NodeKind::Mesh(mesh_id, 0),
                 material_ref,
                 track: None,
+                attach,
                 span: stmt.span,
             });
         }
@@ -1215,6 +1277,7 @@ fn build_node(
                     kind: NodeKind::Light(world_light),
                     material_ref: None,
                     track,
+                    attach: None,
                     span: stmt.span,
                 });
             }
@@ -1241,6 +1304,7 @@ fn build_node(
                     kind: NodeKind::Camera(cam),
                     material_ref: None,
                     track,
+                    attach: None,
                     span: stmt.span,
                 });
             }
@@ -2008,13 +2072,29 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
             }
         }
     }
+    let bone_globals: Vec<Vec<Mat4>> = graph.skeletons.iter().map(|s| s.bone_globals()).collect();
     for i in 0..graph.nodes.len() {
         let local = graph.nodes[i].local_trs.to_mat4();
         let parent_world = match graph.nodes[i].parent {
             Some(p) if p < i => graph.nodes[p].transform,
             _ => Mat4::IDENTITY,
         };
-        let world = parent_world * local;
+        let attach_world = graph.nodes[i].attach.as_ref().and_then(|att| {
+            let (sname, bname) = att.split_once('.')?;
+            let si = graph.skeletons.iter().position(|s| s.name == sname)?;
+            let bi = graph.skeletons[si]
+                .bones
+                .iter()
+                .position(|b| b.name == bname)?;
+            bone_globals.get(si).and_then(|g| g.get(bi)).copied()
+        });
+        let world = match attach_world {
+            // Rigid attachment: pivot at the joint; local TRS is the offset.
+            // Parent transform still applies so an attached group can be
+            // placed inside a larger set group.
+            Some(bone_world) => parent_world * bone_world * local,
+            None => parent_world * local,
+        };
         graph.nodes[i].transform = world;
         let has_parent = graph.nodes[i].parent.is_some();
         if has_parent {
@@ -3796,5 +3876,39 @@ mod tests {
         let g10 = c10.materials.iter().find(|m| m.name == "glow").unwrap();
         assert!(c10.camera.forward.x > c5.camera.forward.x);
         assert!((g10.emission_strength - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn character_attach_pivots_at_shoulder_and_play_expands() {
+        let src = r#"
+            camera main { pos [0, 1.5, 5]; target [0, 1.0, 0]; }
+            character "robot" { height 1.9; leg 0.8; arm 0.7; pos [0, 0, 0]; }
+            part "arm_r" {
+                mesh box 0.14 0.7 0.16;
+                attach "robot.shoulder_r";
+                pos [0, -0.35, 0];
+            }
+            part "bad" {
+                mesh box 0.2 0.2 0.2;
+                attach "robot.elbow_x";
+            }
+            play "robot" { clip wave; from 0; to 23; }
+            light sun { type directional; direction [0, -1, 0]; power 2; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (mut graph, diags) = build_from_document(&doc);
+        assert!(diags.iter().any(|d| d.code == "CHR003"), "{diags:?}");
+        assert_eq!(graph.skeletons[0].bones.len(), 18);
+        let arm_idx = graph.nodes.iter().position(|n| n.name == "arm_r").unwrap();
+        evaluate_at_frame(&mut graph, 0.0);
+        let rest = graph.nodes[arm_idx].transform.transform_point(Vec3::ZERO);
+        evaluate_at_frame(&mut graph, 23.0);
+        let raised = graph.nodes[arm_idx].transform.transform_point(Vec3::ZERO);
+        // wave raises the arm about the shoulder: hand end swings up/out,
+        // part origin (offset below shoulder) ends above its rest height.
+        assert!(
+            raised.y > rest.y + 0.3,
+            "arm should pivot up at shoulder: rest={rest:?} raised={raised:?}"
+        );
     }
 }

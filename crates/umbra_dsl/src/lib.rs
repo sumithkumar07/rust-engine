@@ -46,6 +46,16 @@ impl Diagnostic {
         }
     }
 
+    pub fn warning(code: &'static str, message: impl Into<String>, span: Span) -> Self {
+        Self {
+            code,
+            severity: Severity::Warning,
+            message: message.into(),
+            span,
+            hint: None,
+        }
+    }
+
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
         self
@@ -398,6 +408,8 @@ pub enum StatementKind {
     Import,
     Animate,
     Skeleton,
+    Character,
+    Play,
 }
 
 impl StatementKind {
@@ -414,6 +426,8 @@ impl StatementKind {
         Self::Import,
         Self::Animate,
         Self::Skeleton,
+        Self::Character,
+        Self::Play,
     ];
 
     pub fn keyword(self) -> &'static str {
@@ -430,6 +444,8 @@ impl StatementKind {
             Self::Import => "import",
             Self::Animate => "animate",
             Self::Skeleton => "skeleton",
+            Self::Character => "character",
+            Self::Play => "play",
         }
     }
 
@@ -513,11 +529,12 @@ impl StatementKind {
                 "skeleton",
                 "skin",
                 "morph",
+                "attach",
             ],
             Self::Instance => &[
                 "mesh", "material", "pos", "rot", "scale", "on", "ground", "visible",
             ],
-            Self::Group => &["pos", "rot", "scale", "on", "ground"],
+            Self::Group => &["pos", "rot", "scale", "on", "ground", "attach"],
             Self::Light => &[
                 "type",
                 "shape",
@@ -559,6 +576,26 @@ impl StatementKind {
                 "interpolation",
             ],
             Self::Skeleton => &["bone"],
+            Self::Character => &[
+                "height",
+                "leg",
+                "arm",
+                "shoulder_width",
+                "hip_width",
+                "pos",
+                "rot",
+            ],
+            Self::Play => &[
+                "clip",
+                "from",
+                "to",
+                "speed",
+                "amplitude",
+                "crossfade",
+                "move",
+                "yaw",
+                "pitch",
+            ],
         }
     }
 
@@ -574,6 +611,8 @@ impl StatementKind {
                 | Self::Import
                 | Self::Animate
                 | Self::Skeleton
+                | Self::Character
+                | Self::Play
         )
     }
 }
@@ -1078,7 +1117,10 @@ fn validate_stmt(
             );
         }
     }
-    if !matches!(stmt.kind, StatementKind::Instance | StatementKind::Animate) {
+    if !matches!(
+        stmt.kind,
+        StatementKind::Instance | StatementKind::Animate | StatementKind::Play
+    ) {
         if let Some(name) = &stmt.name {
             let scope = format!("{:?}:{}", stmt.kind, name);
             if !seen.insert(scope) {
@@ -1121,7 +1163,9 @@ pub fn dsl_spec_text() -> String {
          ground true|y; on \"earlier_part.top|bottom|left|right|front|back|center\" [gap];\n\
          subdiv 1..3; bevel w; taper k; bend deg; array N [dx,dy,dz]; radial_array N deg [ax,ay,az] ([ox,oy,oz]); mirror [nx,ny,nz];\n\
          union|subtract|intersect \"earlier\"; weld [eps]; repair true; manifold true|false; visible false;\n\
-         skeleton <skel>; skin auto; morph <name> [dx,dy,dz];\n\
+         skeleton <skel>; skin auto; morph <name> [dx,dy,dz]; attach \"<character>.<joint>\";\n\
+         Character: character \"robot\" { height leg arm shoulder_width hip_width pos rot } biped joints root hips spine chest neck head shoulder/elbow/wrist_l/r hip/knee/ankle_l/r;\n\
+         Play: play \"robot\" { clip idle|walk|wave|point|lift|look_at; from F; to F; speed amplitude crossfade move [dx,dy,dz] yaw pitch };\n\
          Animate <target>: interpolation linear|step|ease_in|ease_out|smooth|bounce; pos|rot|scale|target|fov|power|color|base|emission|emission_strength|roughness|metallic|opacity;\n\
          Lights: type area|directional|point; shape rect [w,h] | disk r | sphere r; direction [x,y,z]; angle deg; power W; track <node>;\n\
          Environment: ground_fade true|dist; sky true|false; sun_direction [x,y,z]; fog_density d;\n\

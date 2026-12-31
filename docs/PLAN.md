@@ -128,12 +128,23 @@ Build upward, no rewrite. Each phase ships something watchable.
 - Honest scope: the "character" is primitives/CSG with keyframed group/part
   transforms. No rigged characters, no dialogue, no editing layer yet.
 
-### Phase B — Character system (next)
-- Reusable character rig: skeleton + skinning quality pass, named joints an
-  agent can pose, and an animation library (idle, walk, wave, point, talk)
-  callable by name with parameters (speed, amplitude, direction).
-- Acceptance: the example short re-made with a rigged character whose walk
-  and wave come from the library, not hand-keyframed parts.
+### Phase B — Character system (done, 2026-12-31)
+- `character "robot" { height leg arm shoulder_width hip_width pos rot }`
+  generates the standard biped rig (root, hips, spine, chest, neck, head,
+  shoulder/elbow/wrist_l/r, hip/knee/ankle_l/r) on the existing skeleton.
+- Rigid part attachment: `attach "robot.shoulder_r"` on a part/group pivots
+  it at that joint; `pos`/`rot` become offsets from the joint.
+- Clip library as data: `idle`, `walk`, `wave`, `point`, `lift`, `look_at`,
+  placed with `play "robot" { clip walk; from 0; to 59; speed 0.8;
+  move [3.05, 0, 0]; crossfade 6; }`. Placements expand deterministically
+  to per-frame bone keyframes on the existing animate evaluation.
+- Diagnostics `CHR001`-`CHR006`: unknown character/clip/joint, overlapping
+  clips, foot-slide warning, invalid parameters.
+- Acceptance met: `examples/short_rigged/` remakes the 15 s short with real
+  leg/arm swing, shoulder-pivot lift, and wave finale
+  (`cargo run --release --example short_rigged -- <out_dir> [cpu|raster]`).
+- Honest scope: no IK foot planting, facial/lip-sync, cloth, or talk clip
+  yet; clips are procedural joint tracks, not motion capture.
 
 ### Phase C — Asset library, movie DSL, finishing
 - Asset library of reusable characters/props/sets/materials an agent can
@@ -152,4 +163,4 @@ auto-focus, storyboard contact sheets, MCP 6 tools; M2 Catmull-Clark
 `ground_fade`; M3 cached GPU buffers, `--shutter` motion blur, `--fps` +
 `.mp4` encoding via external `ffmpeg`. CPU-side features verified in the
 merge; GPU parity/speed claims remain unverified until run on real GPU
-hardware. Phase B (characters) is next.
+hardware.

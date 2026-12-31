@@ -52,6 +52,26 @@ impl Skeleton {
         }
     }
 
+    /// World matrix of every bone under the current local pose.
+    pub fn bone_globals(&self) -> Vec<Mat4> {
+        let n = self.bones.len();
+        let mut globals = vec![Mat4::IDENTITY; n];
+        for i in 0..n {
+            let b = &self.bones[i];
+            let rot = b
+                .local_rot_quat
+                .map(Quat::to_mat4)
+                .unwrap_or_else(|| Mat4::from_euler_xyz_deg(b.local_rot_deg));
+            let local = Mat4::from_translation(b.local_pos) * rot;
+            let parent = match b.parent {
+                Some(p) if p < i => globals[p],
+                _ => Mat4::IDENTITY,
+            };
+            globals[i] = parent * local;
+        }
+        globals
+    }
+
     pub fn skin_matrices(&self) -> Vec<Mat4> {
         let n = self.bones.len();
         let mut globals = vec![Mat4::IDENTITY; n];

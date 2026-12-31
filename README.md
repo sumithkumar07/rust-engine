@@ -11,7 +11,7 @@ Pure-headless, deterministic Rust 3D engine designed for AI agents (`write -> ch
   - `GpuPathTracer` (`--backend gpu`) & `GpuRasterPreview` (`--backend gpu-raster`): optional headless `wgpu` backend with cached device/pipelines, persistent BLAS/geometry & pooled output buffers, two-level GPU TLAS+BLAS instancing, procedural `MaterialGraph`, physical sky, volumetric fog, `ground_fade`, stochastic `opacity`, dispersion, RIS, EV exposure, shutter motion blur, and `--denoise`.
 - **Headless Agent Library, CLI, MCP & Worker:** Unified `crates/umbra` Rust facade (`gpu` feature-gated), CLI `umbra spec|check|info|render|export|pack|batch --json` (`umbra/report/v1` with `--strict` render quality telemetry, `--storyboard N` contact sheets, and optional `.mp4` output via `ffmpeg` on PATH), stdio `umbra mcp` server (6 tools: `umbra_spec`, `umbra_check`, `umbra_render`, `umbra_render_sequence`, `umbra_storyboard`, `umbra_export`), persistent `umbra worker` mode keeping GPU hot, in-process `umbra_plugin` post passes (`--post-pass bloom|vignette`), and `crates/umbra_py` Python bindings.
 
-## Movie Engine (Phase A)
+## Movie Engine (Phase A + B)
 
 Direction: the engine an AI agent makes movies in — connect an agent via
 MCP/library, prompt in simple scenes, and it models, animates, and renders
@@ -24,9 +24,15 @@ cargo run --release --example short -- short-out cpu
 ffmpeg -framerate 12 -i short-out/frames/frame_%04d.png -c:v libx264 -pix_fmt yuv420p short-out/short.mp4
 ```
 
-Honest scope: characters are still keyframed primitives; rigged characters
-(Phase B) and asset library / movie DSL / audio export (Phase C) are
-roadmap, see [docs/PLAN.md](docs/PLAN.md). M1-M3 movie upgrade (easing,
+Phase B adds the character system: `character` biped rig preset, rigid
+`attach "robot.shoulder_r"` part attachment (limbs pivot at joints), and a
+clip library (`idle|walk|wave|point|lift|look_at`) placed by intent —
+`play "robot" { clip walk; from 0; to 59; move [3.05, 0, 0]; }` — with
+crossfades and `CHR*` diagnostics. Rigged remake of the short:
+`examples/short_rigged/` via
+`cargo run --release --example short_rigged -- short-out cpu`.
+Honest scope: no IK, facial/lip-sync, or cloth yet; asset library / movie
+DSL / audio export (Phase C) are roadmap, see [docs/PLAN.md](docs/PLAN.md). M1-M3 movie upgrade (easing,
 track/auto-focus, storyboard, subdiv/tube/cyclorama, shutter, .mp4 via
 external ffmpeg) is merged; GPU parity/speed claims are not yet
 independently verified on real GPU hardware.
