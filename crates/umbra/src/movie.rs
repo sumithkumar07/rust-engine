@@ -150,6 +150,36 @@ impl Movie {
                 .with_hint("12 or 24 fps is typical for an animated short"),
             );
         }
+        if self.shots.len() > 10_000 {
+            diags.push(Diagnostic::error(
+                "MOV003",
+                "movie exceeds 10,000 shot safety limit",
+                Span::default(),
+            ));
+        }
+        if self.total_frames() > 1_000_000 {
+            diags.push(Diagnostic::error(
+                "MOV006",
+                "movie exceeds 1,000,000 total frame safety limit",
+                Span::default(),
+            ));
+        }
+        for line in &self.dialogue {
+            if !line.start_seconds.is_finite()
+                || !line.duration_seconds.is_finite()
+                || line.start_seconds < 0.0
+                || line.duration_seconds <= 0.0
+                || line.start_seconds > 86_400.0
+                || line.duration_seconds > 86_400.0
+            {
+                diags.push(Diagnostic::error(
+                    "MOV021",
+                    "dialogue timing must be finite, start >= 0, duration > 0, both <= 86400s",
+                    Span::default(),
+                ));
+                break;
+            }
+        }
         if self.shots.is_empty() {
             diags.push(Diagnostic::error(
                 "MOV003",
@@ -651,6 +681,15 @@ impl MovieParser {
 /// Parse a `.movie` file. Scene files are resolved relative to `base_dir`
 /// and read into shot scene sources; dialogue timing becomes global.
 pub fn parse_movie(source: &str, base_dir: &Path) -> Result<MovieDsl, UmbraError> {
+    if source.len() > 1024 * 1024 {
+        return Err(UmbraError::Parse {
+            diagnostics: vec![Diagnostic::error(
+                "MOV010",
+                "movie source exceeds 1,048,576 byte limit",
+                Span::default(),
+            )],
+        });
+    }
     let mut p = MovieParser {
         toks: tokenize_movie(source)?,
         pos: 0,
@@ -668,20 +707,25 @@ pub fn parse_movie(source: &str, base_dir: &Path) -> Result<MovieDsl, UmbraError
             Some(Tok::RBrace) | None => break,
             Some(Tok::Ident(kw)) => {
                 match kw.as_str() {
-                    "fps" => {
-                        fps = p.expect_num("fps")? as u32;
-                        p.semi();
-                    }
-                    "width" => {
-                        width = Some(p.expect_num("width")? as u32);
-                        p.semi();
-                    }
-                    "height" => {
-                        height = Some(p.expect_num("height")? as u32);
-                        p.semi();
-                    }
-                    "samples" => {
-                        samples = Some(p.expect_num("samples")? as u32);
+                    "fps" | "width" | "height" | "samples" => {
+                        let max = match kw.as_str() {
+                            "fps" => 240.0,
+                            "samples" => 4096.0,
+                            _ => 8192.0,
+                        };
+                        let v = p.expect_num(&kw)?;
+                        if !v.is_finite() || v.fract() != 0.0 || !(1.0..=max).contains(&v) {
+                            return Err(p.err(
+                                "MOV014",
+                                format!("movie {kw} must be an integer in 1..={max:.0}"),
+                            ));
+                        }
+                        match kw.as_str() {
+                            "fps" => fps = v as u32,
+                            "width" => width = Some(v as u32),
+                            "height" => height = Some(v as u32),
+                            _ => samples = Some(v as u32),
+                        }
                         p.semi();
                     }
                     "quality" => {
@@ -727,7 +771,13 @@ pub fn parse_movie(source: &str, base_dir: &Path) -> Result<MovieDsl, UmbraError
                                         audio = Some(p.expect_str("dialogue audio wav")?);
                                     }
                                     p.semi();
-                                    if at < 0.0 || dur <= 0.0 {
+                                    if !at.is_finite()
+                                        || !dur.is_finite()
+                                        || at < 0.0
+                                        || dur <= 0.0
+                                        || at > 86_400.0
+                                        || dur > 86_400.0
+                                    {
                                         return Err(p.err("MOV021", format!("shot '{name}': dialogue timing must be at >= 0 and for > 0")));
                                     }
                                     lines.push(DialogueLine {
@@ -799,6 +849,11 @@ pub fn parse_movie(source: &str, base_dir: &Path) -> Result<MovieDsl, UmbraError
 /// SRT subtitle text for the movie's dialogue (global timing).
 pub fn subtitles_srt(movie: &Movie) -> String {
     fn ts(sec: f64) -> String {
+        let sec = if sec.is_finite() {
+            sec.clamp(0.0, 86_400.0)
+        } else {
+            0.0
+        };
         let ms = (sec * 1000.0).round() as u64;
         format!(
             "{:02}:{:02}:{:02},{:03}",

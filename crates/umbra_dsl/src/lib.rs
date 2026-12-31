@@ -304,8 +304,24 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     if errors.is_empty() {
         Ok(tokens)
     } else {
-        Err(errors)
+        Err(cap_diagnostics(errors))
     }
+}
+
+/// Bound diagnostic volume: a nesting/invalid-char bomb must not turn
+/// into megabytes of near-identical errors for the agent to read.
+fn cap_diagnostics(mut errors: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    const MAX_DIAGNOSTICS: usize = 100;
+    if errors.len() > MAX_DIAGNOSTICS {
+        let extra = errors.len() - MAX_DIAGNOSTICS;
+        errors.truncate(MAX_DIAGNOSTICS);
+        errors.push(Diagnostic::error(
+            "DSL006",
+            format!("...and {extra} more diagnostics (truncated)"),
+            Span::default(),
+        ));
+    }
+    errors
 }
 
 fn push(
@@ -685,20 +701,33 @@ pub struct Document {
     pub statements: Vec<Statement>,
 }
 
+pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_VALUE_DEPTH: usize = 64;
+const MAX_EXPR_DEPTH: usize = 128;
+
 pub fn parse(src: &str) -> Result<Document, Vec<Diagnostic>> {
+    if src.len() > MAX_SOURCE_BYTES {
+        return Err(vec![Diagnostic::error(
+            "DSL006",
+            format!("scene source exceeds {MAX_SOURCE_BYTES} byte limit"),
+            Span::default(),
+        )]);
+    }
     let tokens = lex(src)?;
     let mut p = Parser {
         tokens,
         pos: 0,
         errors: Vec::new(),
         vars: std::collections::HashMap::new(),
+        value_depth: 0,
+        expr_depth: 0,
     };
     let doc = p.parse_document();
     validate(&doc, &mut p.errors);
     if p.errors.is_empty() {
         Ok(doc)
     } else {
-        Err(p.errors)
+        Err(cap_diagnostics(p.errors))
     }
 }
 
@@ -707,6 +736,8 @@ struct Parser {
     pos: usize,
     errors: Vec<Diagnostic>,
     vars: std::collections::HashMap<String, Value>,
+    value_depth: usize,
+    expr_depth: usize,
 }
 
 impl Parser {
@@ -1020,7 +1051,17 @@ impl Parser {
                 Some(Value::Ident(t.text))
             }
             TokenKind::LBracket => {
+                if self.value_depth >= MAX_VALUE_DEPTH {
+                    self.errors.push(Diagnostic::error(
+                        "DSL006",
+                        format!("list nesting exceeds maximum depth of {MAX_VALUE_DEPTH}"),
+                        t.span,
+                    ));
+                    self.advance();
+                    return Some(Value::List(Vec::new()));
+                }
                 self.advance();
+                self.value_depth += 1;
                 let mut items = Vec::new();
                 while self.peek().kind != TokenKind::RBracket && self.peek().kind != TokenKind::Eof
                 {
@@ -1043,6 +1084,7 @@ impl Parser {
                         self.peek().span,
                     ));
                 }
+                self.value_depth -= 1;
                 Some(Value::List(items))
             }
             _ => None,
@@ -1086,6 +1128,22 @@ impl Parser {
     }
 
     fn parse_factor(&mut self) -> Option<f32> {
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            let t = self.peek().clone();
+            self.errors.push(Diagnostic::error(
+                "DSL006",
+                format!("expression nesting exceeds maximum depth of {MAX_EXPR_DEPTH}"),
+                t.span,
+            ));
+            return None;
+        }
+        self.expr_depth += 1;
+        let result = self.parse_factor_inner();
+        self.expr_depth -= 1;
+        result
+    }
+
+    fn parse_factor_inner(&mut self) -> Option<f32> {
         let t = self.peek().clone();
         match t.kind {
             TokenKind::Plus => {
@@ -1223,7 +1281,7 @@ pub fn dsl_spec_text() -> String {
          Environment: ground_fade true|dist; sky true|false; sun_direction [x,y,z]; fog_density d;\n\
          Audio: type clip|synth; path \"rel.wav\"; synth boom|whoosh|chime|pad|kick|click; frame F | beat B;\n\
          Overlay: type title|subtitle|fade|bars; text \"...\"; start_frame A | start_beat B; end_frame C; align top|center|bottom;\n\
-         Nodes: node base|roughness checker|fbm|marble|voronoi|ramp ...; node bump noise scale amt;\n\
+         Nodes: node base|emission|roughness|metallic|bump checker|noise|marble|voronoi|ramp|fresnel ...; clearcoat 0..1; hdri \"f.exr\";\n\
          Imports: import \"rel.glb|gltf|obj|stl|usda|usdc|ply|fbx|abc\" as <alias>; instance <alias> { pos ...; };\n\
          Character: character \"robot\" { height leg arm shoulder_width hip_width pos rot } biped joints root hips spine chest neck head shoulder/elbow/wrist_l/r hip/knee/ankle_l/r; attach \"<character>.<joint>\" on part/group;\n\
          Play: play \"robot\" { clip idle|walk|wave|point|lift|look_at; from F; to F; speed amplitude crossfade move [dx,dy,dz] yaw pitch };\n\

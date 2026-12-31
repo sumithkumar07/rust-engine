@@ -263,13 +263,18 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> (i32, Value) {
-    match cli.command.as_ref().unwrap() {
+    // main() handles None/Spec/Mcp/Worker; stay panic-free if called otherwise.
+    let Some(command) = cli.command.as_ref() else {
+        let d = Diagnostic::error("SCN005", "no subcommand given", Span::default());
+        return (5, report("-", "-", "error", 5, &[d], None, None));
+    };
+    match command {
         Commands::Pack { file, output } => return run_pack(file, output.as_ref()),
         Commands::Batch { files, out_dir } => return run_batch(cli, files, out_dir),
         Commands::Movie { file, output } => return run_movie(cli, file, output.as_ref()),
         _ => {}
     }
-    let (file, explicit_output) = match cli.command.as_ref().unwrap() {
+    let (file, explicit_output) = match command {
         Commands::Check { file } => (file, None),
         Commands::Render { file, output } => (file, output.as_ref()),
         Commands::Info { file } => (file, None),
@@ -280,7 +285,15 @@ fn run(cli: &Cli) -> (i32, Value) {
         | Commands::Pack { .. }
         | Commands::Batch { .. }
         | Commands::Movie { .. } => {
-            unreachable!()
+            let d = Diagnostic::error(
+                "SCN005",
+                "subcommand does not take a scene file here",
+                Span::default(),
+            );
+            return (
+                5,
+                report(cli.command_name(), "-", "error", 5, &[d], None, None),
+            );
         }
     };
     let input = file.to_string_lossy().to_string();
@@ -636,7 +649,10 @@ fn run(cli: &Cli) -> (i32, Value) {
     }
 
     if let Some(Commands::Export { scene, .. }) = &cli.command {
-        let fmt = export_fmt.unwrap();
+        let Some(fmt) = export_fmt else {
+            let d = Diagnostic::error("IO004", "missing export format", Span::default());
+            return (5, report(cmd, &input, "error", 5, &[d], None, None));
+        };
         let output = explicit_output
             .cloned()
             .unwrap_or_else(|| file.with_extension(fmt.as_str()));

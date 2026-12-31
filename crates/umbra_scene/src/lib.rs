@@ -1678,7 +1678,7 @@ fn build_lathe_mesh(items: &[Value], span: Span, errors: &mut Vec<Diagnostic>) -
         ));
         return Mesh::default();
     };
-    revolve_profile(&pts, (segs_f.round() as i32).max(3) as u32, angle)
+    revolve_profile(&pts, segs_f.round().clamp(3.0, 720.0) as u32, angle)
 }
 
 fn parse_points_3d(items: &[Value], start_idx: usize) -> Option<Vec<Vec3>> {
@@ -2015,6 +2015,32 @@ fn read_emitter(
     })
 }
 
+fn array_count_ok(mesh: &Mesh, count: u32, e: &Entry, errors: &mut Vec<Diagnostic>) -> bool {
+    let tris = mesh.indices.len() / 3;
+    let ok = count <= 10_000
+        && tris
+            .checked_mul(count as usize)
+            .is_some_and(|n| n <= 2_000_000)
+        && mesh
+            .positions
+            .len()
+            .checked_mul(count as usize)
+            .is_some_and(|n| n <= 2_000_000);
+    if !ok {
+        errors.push(
+            Diagnostic::error(
+                "DSL004",
+                format!(
+                    "array count {count} would exceed the 2,000,000 vertex/triangle safety limit"
+                ),
+                e.span,
+            )
+            .with_hint("reduce array count or simplify the source mesh"),
+        );
+    }
+    ok
+}
+
 fn apply_part_modifiers(
     stmt: &Statement,
     self_world: Mat4,
@@ -2069,7 +2095,9 @@ fn apply_part_modifiers(
                     if items.len() >= 2 {
                         let count = items[0].as_number().unwrap_or(1.0).round().max(1.0) as u32;
                         if let Some(v) = items[1].as_vec3() {
-                            *mesh = array_linear(mesh, count, Vec3::new(v[0], v[1], v[2]));
+                            if array_count_ok(mesh, count, e, errors) {
+                                *mesh = array_linear(mesh, count, Vec3::new(v[0], v[1], v[2]));
+                            }
                             continue;
                         }
                     }
@@ -2091,7 +2119,9 @@ fn apply_part_modifiers(
                                     umbra_math::Mat3::IDENTITY,
                                 );
                             }
-                            *mesh = array_radial(mesh, count, axis, angle);
+                            if array_count_ok(mesh, count, e, errors) {
+                                *mesh = array_radial(mesh, count, axis, angle);
+                            }
                             continue;
                         }
                     }
@@ -3107,10 +3137,15 @@ fn read_render(stmt: &Statement, settings: &mut RenderSettings, errors: &mut Vec
                     bad_value(e, "positive integer", errors);
                     continue;
                 };
-                if v < 1.0 || v.fract() != 0.0 {
+                let max = match e.key.as_str() {
+                    "width" | "height" => 8192.0,
+                    "samples" => 4096.0,
+                    _ => 64.0,
+                };
+                if !v.is_finite() || v < 1.0 || v > max || v.fract() != 0.0 {
                     errors.push(Diagnostic::error(
                         "SCN005",
-                        format!("'{}' must be a positive integer", e.key),
+                        format!("'{}' must be an integer in 1..={max:.0}", e.key),
                         e.span,
                     ));
                     continue;
@@ -3785,6 +3820,14 @@ fn parse_material_node(e: &Entry, m: &mut Material, errors: &mut Vec<Diagnostic>
         return;
     };
     let kind_str = items[1].as_str().unwrap_or("");
+    if items
+        .iter()
+        .any(|v| matches!(v, Value::Number(n) if !n.is_finite()))
+        || items[2].as_number().is_none()
+    {
+        bad_value(e, "finite numeric material node scale/ior", errors);
+        return;
+    }
     let op = match kind_str {
         "checker" | "noise" | "fbm" | "marble" | "wave" | "voronoi" | "cell" => {
             let nk = NoiseKind::from_name(kind_str).unwrap();
@@ -4241,6 +4284,20 @@ pub fn validate(graph: &SceneGraph) -> Vec<Diagnostic> {
             Span::default(),
         ));
     }
+    if u64::from(graph.render.width) * u64::from(graph.render.height) > 33_177_600 {
+        out.push(Diagnostic::error(
+            "SCN005",
+            "render resolution exceeds 33,177,600 pixel safety limit",
+            Span::default(),
+        ));
+    }
+    if graph.render.max_bounces > 64 {
+        out.push(Diagnostic::error(
+            "SCN005",
+            "render max_bounces must be in 0..=64",
+            Span::default(),
+        ));
+    }
     if graph.render.samples == 0 || graph.render.samples > 4096 {
         out.push(Diagnostic::error(
             "SCN005",
@@ -4301,6 +4358,26 @@ pub fn validate(graph: &SceneGraph) -> Vec<Diagnostic> {
 }
 
 pub fn compile(graph: &SceneGraph) -> Result<CompiledScene, Vec<Diagnostic>> {
+    // Hard gate (also under --force): malformed imported meshes must be
+    // typed diagnostics, never index panics deep in compile/render.
+    for (i, m) in graph.meshes.iter().enumerate() {
+        if m.positions.len() != m.normals.len()
+            || m.positions.len() != m.uvs.len()
+            || m.indices.len() % 3 != 0
+            || m.indices
+                .iter()
+                .any(|&idx| idx as usize >= m.positions.len())
+            || !m.positions.iter().all(|p| p.is_finite())
+        {
+            return Err(vec![Diagnostic::error(
+                "GEO001",
+                format!(
+                    "mesh {i} is malformed (attribute lengths, indices, or non-finite positions)"
+                ),
+                Span::default(),
+            )]);
+        }
+    }
     let mut mesh_uses = vec![0usize; graph.meshes.len()];
     let mut total_logical_tris = 0usize;
     for node in &graph.nodes {

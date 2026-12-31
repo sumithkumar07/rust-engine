@@ -95,7 +95,12 @@ pub fn read_stored_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, IoError> 
         let name_len = u16::from_le_bytes(bytes[cur + 26..cur + 28].try_into().unwrap()) as usize;
         let extra_len = u16::from_le_bytes(bytes[cur + 28..cur + 30].try_into().unwrap()) as usize;
         cur += 30;
-        if cur + name_len + extra_len + size > bytes.len() {
+        if cur
+            .checked_add(name_len)
+            .and_then(|n| n.checked_add(extra_len))
+            .and_then(|n| n.checked_add(size))
+            .is_none_or(|end| end > bytes.len())
+        {
             return Err(IoError("truncated ZIP entry payload".into()));
         }
         let name = std::str::from_utf8(&bytes[cur..cur + name_len])

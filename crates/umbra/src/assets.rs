@@ -221,13 +221,30 @@ fn character_dsl(kind: &str, n: &str, p: &AssetParams, main: [f32; 3]) -> String
 /// its preset DSL fragment. Lines without `use` pass through untouched, so
 /// this is a no-op for existing scenes.
 pub fn expand_scene_assets(source: &str) -> Result<String, UmbraError> {
+    if source.len() > umbra_dsl::MAX_SOURCE_BYTES {
+        return Err(usage(
+            "AST003",
+            format!(
+                "scene source exceeds {} byte limit",
+                umbra_dsl::MAX_SOURCE_BYTES
+            ),
+        ));
+    }
     if !source.contains("use ") {
         return Ok(source.to_string());
     }
     let mut out = String::with_capacity(source.len());
+    let mut expansions = 0usize;
     for (lineno, line) in source.lines().enumerate() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("use ") {
+            expansions += 1;
+            if expansions > 10_000 {
+                return Err(usage(
+                    "AST003",
+                    "asset expansion exceeds 10,000 instances".into(),
+                ));
+            }
             out.push_str(&expand_use(rest).map_err(|mut e| {
                 if let UmbraError::Usage { diagnostics, .. } = &mut e {
                     for d in diagnostics.iter_mut() {
@@ -239,6 +256,12 @@ pub fn expand_scene_assets(source: &str) -> Result<String, UmbraError> {
         } else {
             out.push_str(line);
             out.push('\n');
+        }
+        if out.len() > umbra_dsl::MAX_SOURCE_BYTES {
+            return Err(usage(
+                "AST003",
+                "expanded scene exceeds source size limit".into(),
+            ));
         }
     }
     Ok(out)
@@ -319,6 +342,18 @@ fn expand_use(rest: &str) -> Result<String, UmbraError> {
                 ))
             }
         }
+    }
+    if !params.pos.iter().all(|v| v.is_finite())
+        || !params.rot_y_deg.is_finite()
+        || !params.scale.is_finite()
+        || params
+            .color
+            .is_some_and(|c| !c.iter().all(|v| v.is_finite()))
+    {
+        return Err(usage(
+            "AST003",
+            "asset pos/rot/scale/color must be finite".into(),
+        ));
     }
     asset_dsl(preset, instance, &params)
 }

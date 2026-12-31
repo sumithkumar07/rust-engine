@@ -133,8 +133,12 @@ pub fn import_ply(path: &str) -> Result<ImportedAsset, IoError> {
     let iny = v_props.iter().position(|&p| p == "ny");
     let inz = v_props.iter().position(|&p| p == "nz");
 
-    let mut positions = Vec::with_capacity(nv);
-    let mut normals = Vec::with_capacity(nv);
+    if nv > 16_000_000 || nf > 16_000_000 {
+        return Err(IoError("PLY element count exceeds safety limit".into()));
+    }
+    // Header counts are untrusted: never preallocate from them directly.
+    let mut positions = Vec::with_capacity(nv.min(65_536));
+    let mut normals = Vec::with_capacity(nv.min(65_536));
     for _ in 0..nv {
         let Some(line) = lines.next() else {
             return Err(IoError("unexpected EOF reading PLY vertices".into()));
@@ -143,7 +147,7 @@ pub fn import_ply(path: &str) -> Result<ImportedAsset, IoError> {
             .split_whitespace()
             .filter_map(|s| s.parse::<f32>().ok())
             .collect();
-        if vals.len() < 3 {
+        if vals.len() <= ix.max(iy).max(iz) || !vals.iter().all(|v| v.is_finite()) {
             return Err(IoError("invalid PLY vertex line".into()));
         }
         positions.push(Vec3::new(vals[ix], vals[iy], vals[iz]));
@@ -156,7 +160,7 @@ pub fn import_ply(path: &str) -> Result<ImportedAsset, IoError> {
         normals.push(n);
     }
 
-    let mut indices = Vec::with_capacity(nf * 3);
+    let mut indices = Vec::with_capacity(nf.min(65_536) * 3);
     for _ in 0..nf {
         let Some(line) = lines.next() else {
             break;
@@ -169,6 +173,9 @@ pub fn import_ply(path: &str) -> Result<ImportedAsset, IoError> {
             continue;
         }
         let cnt = vals[0] as usize;
+        if cnt > 10_000 || vals[1..].iter().any(|&idx| idx as usize >= nv) {
+            return Err(IoError("PLY face index out of range".into()));
+        }
         if cnt >= 3 && vals.len() > cnt {
             for k in 1..(cnt - 1) {
                 indices.push(vals[1]);

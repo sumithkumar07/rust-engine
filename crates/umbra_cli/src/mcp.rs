@@ -32,10 +32,12 @@ pub fn run_mcp_stdio() -> i32 {
         };
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        if id.is_none() || method.starts_with("notifications/") {
+        if method.starts_with("notifications/") {
             continue;
         }
-        let id = id.unwrap();
+        let Some(id) = id else {
+            continue;
+        };
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
         let resp = match method {
             "initialize" => json!({

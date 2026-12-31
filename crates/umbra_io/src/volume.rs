@@ -116,6 +116,11 @@ fn decode_vdb_grid(bytes: &[u8]) -> Result<VoxelGrid, IoError> {
         .iter()
         .try_fold(1usize, |count, &dim| count.checked_mul(dim as usize))
         .ok_or_else(|| IoError("VDB voxel grid dimensions overflow".into()))?;
+    if count > 64_000_000 {
+        return Err(IoError(
+            "VDB voxel grid exceeds 64,000,000 voxel safety limit".into(),
+        ));
+    }
     let density_bytes = count
         .checked_mul(std::mem::size_of::<f32>())
         .ok_or_else(|| IoError("VDB voxel grid size overflow".into()))?;
@@ -129,6 +134,9 @@ fn decode_vdb_grid(bytes: &[u8]) -> Result<VoxelGrid, IoError> {
     for (i, slot) in fs.iter_mut().enumerate() {
         let off = 20 + i * 4;
         *slot = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+    }
+    if !fs.iter().all(|v| v.is_finite()) {
+        return Err(IoError("VDB voxel grid bounds must be finite".into()));
     }
     let mut densities = Vec::new();
     densities

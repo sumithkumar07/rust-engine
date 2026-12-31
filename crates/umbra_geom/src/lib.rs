@@ -546,7 +546,10 @@ pub fn validate_mesh(mesh: &Mesh, label: &str, span: Span, expect_closed: bool) 
             degenerate += 1;
             continue;
         }
-        let avg_n = mesh.normals[a as usize] + mesh.normals[b as usize] + mesh.normals[c as usize];
+        let avg_n = [a, b, c]
+            .iter()
+            .filter_map(|&i| mesh.normals.get(i as usize).copied())
+            .fold(Vec3::ZERO, |acc, n| acc + n);
         if avg_n.dot(gn) < -1e-6 {
             flipped += 1;
         }

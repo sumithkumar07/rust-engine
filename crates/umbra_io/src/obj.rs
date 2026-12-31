@@ -270,6 +270,12 @@ pub fn import_obj(path: &str) -> Result<ImportedAsset, IoError> {
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                if verts.len() > 10_000 {
+                    return Err(IoError(format!(
+                        "OBJ face on line {} exceeds 10,000 vertices",
+                        line_no + 1
+                    )));
+                }
                 if verts.len() < 3 {
                     return Err(IoError(format!(
                         "OBJ face on line {} has fewer than 3 vertices",

@@ -157,9 +157,9 @@ pub fn decode_wav_stereo_48k(bytes: &[u8], label: &str) -> Result<Vec<[f32; 2]>,
         fmt_parsed.ok_or_else(|| IoError(format!("WAV '{label}' missing 'fmt ' chunk")))?;
     let data = data_slice.ok_or_else(|| IoError(format!("WAV '{label}' missing 'data' chunk")))?;
 
-    if channels == 0 || sample_rate == 0 {
+    if channels == 0 || channels > 64 || !(1_000..=384_000).contains(&sample_rate) {
         return Err(IoError(format!(
-            "WAV '{label}' has invalid channels={channels} or sample_rate={sample_rate}"
+            "WAV '{label}' has invalid channels={channels} or sample_rate={sample_rate} (supported 1000..=384000)"
         )));
     }
     let bytes_per_sample = match (tag, bits) {
@@ -229,7 +229,9 @@ fn resample_stereo_linear(src: &[[f32; 2]], src_rate: u32, dst_rate: u32) -> Vec
         return src.to_vec();
     }
     let ratio = dst_rate as f64 / src_rate as f64;
-    let out_len = ((src.len() as f64) * ratio).round().max(1.0) as usize;
+    // Caller validates rate; still cap resampled length (10 min at 48 kHz)
+    // so a tiny declared rate cannot amplify allocation without bound.
+    let out_len = (((src.len() as f64) * ratio).round().max(1.0) as usize).min(48_000 * 600);
     let mut out = Vec::with_capacity(out_len);
     let last = src.len() - 1;
     for i in 0..out_len {

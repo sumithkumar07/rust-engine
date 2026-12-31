@@ -1420,6 +1420,27 @@ fn render_compiled_step(
             audit: audit.clone(),
         });
     }
+    // Hard safety gate: --force may bypass scene validation, never the
+    // allocation limits that keep a malformed scene from OOMing the host.
+    if compiled.render.width == 0
+        || compiled.render.height == 0
+        || compiled.render.width > 8192
+        || compiled.render.height > 8192
+        || u64::from(compiled.render.width) * u64::from(compiled.render.height) > 33_177_600
+        || compiled.render.samples == 0
+        || compiled.render.samples > 4096
+        || compiled.render.max_bounces > 64
+    {
+        diags.push(Diagnostic::error(
+            "SCN005",
+            "render settings exceed safety limits (dimensions 1..=8192, <=33,177,600 pixels, samples 1..=4096, max_bounces <=64)",
+            Span::default(),
+        ));
+        return Err(UmbraError::Usage {
+            diagnostics: diags.clone(),
+            scene: first_scene.clone().map(Box::new),
+        });
+    }
     let backend_choice = match Backend::from_name(&compiled.render.backend) {
         Some(b) => b,
         None => {
@@ -1511,7 +1532,17 @@ fn render_compiled_step(
             })?
         }
         #[cfg(not(feature = "gpu"))]
-        unreachable!()
+        {
+            diags.push(Diagnostic::error(
+                "RND003",
+                "GPU backend requested, but `umbra` was built without the `gpu` feature",
+                Span::default(),
+            ));
+            return Err(UmbraError::Render {
+                diagnostics: diags.clone(),
+                scene: first_scene.clone().map(Box::new),
+            });
+        }
     } else if shutter > 1e-5 && has_motion {
         let steps = compiled.render.samples.clamp(2, 6);
         let spp_per_step = (compiled.render.samples / steps).max(1);

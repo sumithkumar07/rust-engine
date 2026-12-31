@@ -112,6 +112,16 @@ normalized mixer, `-o mix.wav`), `overlay` title/subtitle/fade/bars,
 `animate "<char>.arm_r" { pos F [x,y,z]; }`), squash morphs.
 Honest scope: no facial/lip-sync, cloth, or TTS yet; GPU temporal
 denoise/parity unverified on real GPU hardware.
+Materials: procedural nodes inside a material block —
+`node base marble 3 [0.92,0.88,0.82] [0.25,0.42,0.58];`
+`node base checker|noise|voronoi <scale> [r,g,b] [r,g,b];`
+`node roughness|metallic noise <scale> <min> <max>;`
+`node base ramp <scale> <t> [r,g,b] ...;`
+`node base fresnel <ior> [r,g,b] [r,g,b]; node bump noise <scale> <amt>;`
+plus `clearcoat`/`clearcoat_roughness` (0..1) and
+`environment { hdri "sky.exr"; strength 1.0; }` (sandboxed relative path).
+Feature status (solid vs experimental: VDB library-only, Python/plugin
+untested, GPU unverified): docs/FEATURES.md.
 
 ## Use it as a CLI (any language)
 

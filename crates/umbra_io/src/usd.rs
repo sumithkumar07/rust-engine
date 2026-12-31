@@ -390,6 +390,9 @@ fn parse_usdc(bytes: &[u8]) -> Result<ImportedAsset, IoError> {
         return Err(IoError(format!("unsupported USDC version {ver}")));
     }
     let mat_count = read_u32(bytes, &mut cur)? as usize;
+    if mat_count > bytes.len().saturating_sub(cur) / 40 + 1 {
+        return Err(IoError("USDC material count exceeds file size".into()));
+    }
     let mut materials = Vec::with_capacity(mat_count);
     for _ in 0..mat_count {
         let name = read_str(bytes, &mut cur)?;
@@ -412,12 +415,20 @@ fn parse_usdc(bytes: &[u8]) -> Result<ImportedAsset, IoError> {
         materials.push(default_mat());
     }
     let mesh_count = read_u32(bytes, &mut cur)? as usize;
+    if mesh_count > bytes.len().saturating_sub(cur) / 20 + 1 {
+        return Err(IoError("USDC mesh count exceeds file size".into()));
+    }
     let mut meshes = Vec::with_capacity(mesh_count);
     for _ in 0..mesh_count {
         let name = read_str(bytes, &mut cur)?;
         let mat = (read_u32(bytes, &mut cur)? as usize).min(materials.len() - 1);
         let nv = read_u32(bytes, &mut cur)? as usize;
         let ni = read_u32(bytes, &mut cur)? as usize;
+        if nv > bytes.len().saturating_sub(cur) / 32 + 1
+            || ni > bytes.len().saturating_sub(cur) / 4 + 1
+        {
+            return Err(IoError("USDC mesh counts exceed file size".into()));
+        }
         let mut positions = Vec::with_capacity(nv);
         let mut normals = Vec::with_capacity(nv);
         let mut uvs = Vec::with_capacity(nv);
@@ -430,7 +441,14 @@ fn parse_usdc(bytes: &[u8]) -> Result<ImportedAsset, IoError> {
         }
         let mut indices = Vec::with_capacity(ni);
         for _ in 0..ni {
-            indices.push(read_u32(bytes, &mut cur)?);
+            let idx = read_u32(bytes, &mut cur)?;
+            if idx as usize >= nv {
+                return Err(IoError("USDC index out of range".into()));
+            }
+            indices.push(idx);
+        }
+        if !positions.iter().all(|v| v.is_finite()) {
+            return Err(IoError("USDC contains non-finite positions".into()));
         }
         meshes.push(ImportedMesh {
             name,
@@ -788,7 +806,7 @@ fn write_vec3(out: &mut Vec<u8>, v: Vec3) {
 }
 
 fn read_u32(bytes: &[u8], cur: &mut usize) -> Result<u32, IoError> {
-    if *cur + 4 > bytes.len() {
+    if cur.checked_add(4).is_none_or(|end| end > bytes.len()) {
         return Err(IoError("unexpected EOF in USDC".into()));
     }
     let v = u32::from_le_bytes(bytes[*cur..*cur + 4].try_into().unwrap());
@@ -797,7 +815,7 @@ fn read_u32(bytes: &[u8], cur: &mut usize) -> Result<u32, IoError> {
 }
 
 fn read_f32(bytes: &[u8], cur: &mut usize) -> Result<f32, IoError> {
-    if *cur + 4 > bytes.len() {
+    if cur.checked_add(4).is_none_or(|end| end > bytes.len()) {
         return Err(IoError("unexpected EOF in USDC".into()));
     }
     let v = f32::from_le_bytes(bytes[*cur..*cur + 4].try_into().unwrap());
@@ -815,7 +833,7 @@ fn read_vec3(bytes: &[u8], cur: &mut usize) -> Result<Vec3, IoError> {
 
 fn read_str(bytes: &[u8], cur: &mut usize) -> Result<String, IoError> {
     let len = read_u32(bytes, cur)? as usize;
-    if len > 10_000 || *cur + len > bytes.len() {
+    if len > 10_000 || cur.checked_add(len).is_none_or(|end| end > bytes.len()) {
         return Err(IoError("invalid string length in USDC".into()));
     }
     let s = std::str::from_utf8(&bytes[*cur..*cur + len])

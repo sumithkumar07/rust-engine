@@ -209,6 +209,12 @@ fn parse_ascii_stl(text: &str) -> Result<ParsedStl, IoError> {
                 verts.clear();
             }
             "vertex" => {
+                if verts.len() >= 3 {
+                    return Err(IoError(format!(
+                        "ASCII STL facet on line {} has more than 3 vertices",
+                        line_no + 1
+                    )));
+                }
                 verts.push(parse_ascii_vec3(&mut parts, line_no + 1)?);
             }
             "endfacet" => {

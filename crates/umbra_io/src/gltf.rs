@@ -413,7 +413,7 @@ pub fn import_gltf(path: &str) -> Result<ImportedAsset, IoError> {
             let len = u32::from_le_bytes(file[offset..offset + 4].try_into().unwrap()) as usize;
             let ty = u32::from_le_bytes(file[offset + 4..offset + 8].try_into().unwrap());
             offset += 8;
-            if offset + len > total {
+            if offset.checked_add(len).is_none_or(|end| end > total) {
                 return Err(IoError("truncated GLB chunk".into()));
             }
             match ty {
@@ -597,7 +597,7 @@ pub fn import_gltf(path: &str) -> Result<ImportedAsset, IoError> {
     };
     let mut visited = vec![false; nodes.len()];
     for root in roots {
-        visit_node(root, &ctx, Mat4::IDENTITY, &mut visited, &mut out)?;
+        visit_node(root, &ctx, Mat4::IDENTITY, &mut visited, &mut out, 0)?;
     }
     Ok(out)
 }
@@ -616,7 +616,11 @@ fn visit_node(
     parent: Mat4,
     visited: &mut [bool],
     out: &mut ImportedAsset,
+    depth: usize,
 ) -> Result<(), IoError> {
+    if depth > 512 {
+        return Err(IoError("glTF node hierarchy exceeds 512 levels".into()));
+    }
     let Some(node) = ctx.nodes.get(idx as usize) else {
         return Ok(());
     };
@@ -660,6 +664,16 @@ fn visit_node(
                         Some(acc) => read_accessor_scalar(ctx.doc, ctx.buffers, acc as u32)?,
                         None => (0..positions.len() as u32).collect(),
                     };
+                    if indices.iter().any(|&idx| idx as usize >= positions.len()) {
+                        return Err(IoError(format!(
+                            "glTF primitive '{name}' index out of range"
+                        )));
+                    }
+                    if !positions.iter().all(|p| p.is_finite()) {
+                        return Err(IoError(format!(
+                            "glTF primitive '{name}' contains non-finite positions"
+                        )));
+                    }
                     for p in &mut positions {
                         *p = world.transform_point(*p);
                     }
@@ -752,7 +766,7 @@ fn visit_node(
     if let Some(children) = node.get("children").and_then(Value::as_array) {
         for c in children {
             if let Some(id) = c.as_u64() {
-                visit_node(id as u32, ctx, world, visited, out)?;
+                visit_node(id as u32, ctx, world, visited, out, depth + 1)?;
             }
         }
     }
@@ -899,6 +913,11 @@ fn accessor_layout<'a>(
         .and_then(|a| a.get(idx as usize))
         .ok_or_else(|| IoError(format!("glTF accessor {idx} missing")))?;
     let count = acc.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
+    if count > 16_000_000 {
+        return Err(IoError(format!(
+            "glTF accessor {idx} count exceeds safety limit"
+        )));
+    }
     let comp = acc
         .get("componentType")
         .and_then(Value::as_u64)
@@ -945,6 +964,11 @@ fn accessor_layout<'a>(
         _ => return Err(IoError(format!("unsupported glTF accessor type {ty}"))),
     };
     let default_stride = elem_size * comps;
+    if stride != 0 && stride < default_stride {
+        return Err(IoError(format!(
+            "glTF accessor {idx} byteStride {stride} is smaller than element size {default_stride}"
+        )));
+    }
     let stride = if stride == 0 { default_stride } else { stride };
     let offset = view_off
         .checked_add(acc_off)

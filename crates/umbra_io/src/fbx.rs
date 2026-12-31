@@ -122,6 +122,9 @@ pub fn import_fbx(path: &str) -> Result<ImportedAsset, IoError> {
         .iter()
         .map(|c| Vec3::new(c[0], c[1], c[2]))
         .collect();
+    if !vert_floats.iter().all(|v| v.is_finite()) {
+        return Err(IoError("FBX contains non-finite vertex data".into()));
+    }
     if positions.is_empty() || idx_ints.is_empty() {
         return Err(IoError("FBX contains empty geometry".into()));
     }
@@ -131,7 +134,16 @@ pub fn import_fbx(path: &str) -> Result<ImportedAsset, IoError> {
     for &raw in &idx_ints {
         let end = raw < 0;
         let idx = if end { (!raw) as u32 } else { raw as u32 };
+        if idx as usize >= positions.len() {
+            return Err(IoError(format!(
+                "FBX polygon index {idx} out of range ({} vertices)",
+                positions.len()
+            )));
+        }
         poly.push(idx);
+        if poly.len() > 10_000 {
+            return Err(IoError("FBX polygon exceeds 10,000 vertices".into()));
+        }
         if end {
             if poly.len() >= 3 {
                 for k in 1..(poly.len() - 1) {
