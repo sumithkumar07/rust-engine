@@ -1,0 +1,94 @@
+// Shot 3 (0..=59 @ 12 fps = 5 s): wide finale. The robot releases the star
+// and it rises back into the sky; camera pulls back and up.
+scene "short shot 3 - finale" {
+    render { width 480; height 270; samples 16; seed 44; tonemap "agx"; }
+
+    camera main { pos [0, 1.7, 6.4]; target [0.3, 1.2, 0]; fov 42; }
+
+    material ground { base [0.10, 0.22, 0.16]; roughness 0.95; }
+    material trunk  { base [0.25, 0.16, 0.10]; roughness 0.9; }
+    material pine   { base [0.08, 0.30, 0.18]; roughness 0.9; }
+    material metal  { base [0.55, 0.62, 0.70]; metallic 0.9; roughness 0.35; }
+    material accent { base [0.85, 0.35, 0.15]; roughness 0.5; }
+    material eye    { emission [0.4, 2.2, 2.6]; }
+    material star   { emission [6.0, 4.2, 1.2]; }
+    material moon   { emission [1.6, 1.7, 1.9]; }
+
+    part "ground" { mesh plane 30; material ground; }
+    part "moon" { mesh sphere 0.7; material moon; pos [-3.4, 3.6, -6]; }
+    part "star1" { mesh sphere 0.05; material moon; pos [-1.8, 3.2, -5]; }
+    part "star2" { mesh sphere 0.04; material moon; pos [0.6, 3.8, -5]; }
+    part "star3" { mesh sphere 0.05; material moon; pos [2.6, 3.1, -5]; }
+    part "star4" { mesh sphere 0.03; material moon; pos [3.8, 4.0, -5]; }
+
+    group "tree_l" {
+        pos [-3.0, 0, -1.6];
+        part "trunk_l" { mesh cylinder 0.09 0.7; material trunk; pos [0, 0.35, 0]; }
+        part "pine_l" { mesh cone 0.55 1.6; material pine; pos [0, 1.4, 0]; }
+    }
+    group "tree_r" {
+        pos [3.2, 0, -2.0];
+        part "trunk_r" { mesh cylinder 0.09 0.7; material trunk; pos [0, 0.35, 0]; }
+        part "pine_r" { mesh cone 0.65 1.9; material pine; pos [0, 1.6, 0]; }
+    }
+
+    group "robot" {
+        pos [0.1, 0, 0];
+        part "leg_l" { mesh box 0.16 0.5 0.2; material metal; pos [-0.16, 0.25, 0]; }
+        part "leg_r" { mesh box 0.16 0.5 0.2; material metal; pos [0.16, 0.25, 0]; }
+        part "body" { mesh box 0.72 0.8 0.5; material accent; pos [0, 0.9, 0]; }
+        part "arm_l" { mesh box 0.14 0.65 0.16; material metal; pos [-0.48, 0.95, 0]; }
+        part "arm_r" { mesh box 0.14 0.65 0.16; material metal; pos [0.48, 0.95, 0]; }
+        part "head" { mesh box 0.58 0.5 0.5; material metal; pos [0, 1.58, 0]; }
+        part "eye_l" { mesh sphere 0.07; material eye; pos [-0.14, 1.62, 0.26]; }
+        part "eye_r" { mesh sphere 0.07; material eye; pos [0.14, 1.62, 0.26]; }
+        part "antenna" { mesh cylinder 0.025 0.35; material metal; pos [0, 2.0, 0]; }
+        part "antenna_tip" { mesh sphere 0.06; material star; pos [0, 2.2, 0]; }
+    }
+
+    part "fallen_star" { mesh sphere 0.22; material star; pos [0.85, 1.8, 0.25]; }
+
+    light moonlight {
+        type directional;
+        direction [0.4, -1.0, -0.3];
+        color [0.75, 0.85, 1.0];
+        power 2.2;
+    }
+    light star_glow {
+        type point;
+        pos [0.9, 2.2, 1.2];
+        color [1.0, 0.8, 0.45];
+        power 16.0;
+    }
+    environment { color [0.015, 0.025, 0.06]; strength 1.0; }
+
+    animate "arm_r" {
+        rot 0 [0, 0, -125];
+        rot 25 [0, 0, -150];
+        rot 59 [0, 0, -160];
+    }
+    animate "arm_l" {
+        rot 0 [0, 0, 0];
+        rot 59 [0, 0, 140];
+    }
+    animate "robot" {
+        pos 0 [0.1, 0, 0];
+        pos 30 [0.1, 0.12, 0];
+        pos 45 [0.1, 0.0, 0];
+        pos 59 [0.1, 0.1, 0];
+    }
+    animate "fallen_star" {
+        pos 0 [0.85, 1.8, 0.25];
+        pos 20 [1.1, 2.5, -0.4];
+        pos 40 [1.5, 3.3, -1.4];
+        pos 59 [1.9, 4.1, -2.6];
+        scale 0 [1.2, 1.2, 1.2];
+        scale 59 [0.7, 0.7, 0.7];
+    }
+    animate "main" {
+        pos 0 [0, 1.7, 6.4];
+        pos 59 [0, 2.6, 8.6];
+        target 0 [0.3, 1.2, 0];
+        target 59 [0.5, 1.8, -0.5];
+    }
+}

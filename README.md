@@ -11,6 +11,23 @@ Pure-headless, deterministic Rust 3D engine designed for AI agents (`write -> ch
   - `GpuPathTracer` (`--backend gpu`) & `GpuRasterPreview` (`--backend gpu-raster`): optional headless `wgpu` backend with cached device/pipelines, procedural `MaterialGraph`, physical sky, volumetric fog, dispersion, RIS, EV exposure, and `--denoise`.
 - **Headless Agent Library, CLI, MCP & Worker:** Unified `crates/umbra` Rust facade (`gpu` feature-gated), CLI `umbra spec|check|info|render|export|pack|batch --json` (`umbra/report/v1` with `--strict` render quality telemetry), stdio `umbra mcp` server (4 tools), persistent `umbra worker` mode keeping GPU hot, in-process `umbra_plugin` post passes (`--post-pass bloom|vignette`), and `crates/umbra_py` Python bindings.
 
+## Movie Engine (Phase A)
+
+Direction: the engine an AI agent makes movies in — connect an agent via
+MCP/library, prompt in simple scenes, and it models, animates, and renders
+natively in Umbra. Phase A ships a thin director layer (`umbra::movie`:
+ordered `Shot`s, fail-fast checks, globally numbered frames + JSON manifest)
+and a 15-second example short in `examples/short/`:
+
+```bash
+cargo run --release --example short -- short-out cpu
+ffmpeg -framerate 12 -i short-out/frames/frame_%04d.png -c:v libx264 -pix_fmt yuv420p short-out/short.mp4
+```
+
+Honest scope: characters are still keyframed primitives; rigged characters
+(Phase B) and asset library / movie DSL / video+audio export (Phase C) are
+roadmap, see [docs/PLAN.md](docs/PLAN.md).
+
 ## Supported Formats (v1)
 
 - **Standard open interchange formats:** glTF 2.0 (`.glb`/`.gltf`), OBJ + MTL, STL (ASCII & binary), `.3mf`, `.usda` (USD ASCII 1.0 + `UsdPreviewSurface`), ASCII `.ply`, FBX 7.4 ASCII mesh subset, PNG/EXR/HDR/JPEG textures.

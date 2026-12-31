@@ -101,3 +101,44 @@ Acceptance criteria:
   - Matched Cornell Box comparison (`480×270 @ 16 spp` & `1280×720 @ 128 spp`) run against `Bob 1.4`, `Jolteon 0.1`, and `Bary-Pro 2.5.85` on the same machine (`3.43 s` GPU / `18.28 s` CPU at `720p @ 128 spp` for Umbra).
 - **Deferred past v1:** UE5 automated CI, multiple external DCC pipelines, native Intel `oidn` C++ bindings, WASM plugin ABI, `crates/umbra` library facade, and full OpenUSD Crate / OpenVDB / binary FBX / Ogawa parsers.
 - **GUI/editor dropped** (D11): pure headless engine; no windowing or UI crates in any phase.
+
+## Movie-engine direction (2026-12-31)
+
+**Vision:** Umbra becomes the engine an AI agent makes movies in. A user
+connects an agent (e.g. Claude) to Umbra via MCP/library and prompts in
+simple scenes ("make a short 3D animated movie"); the agent does everything
+natively in Umbra — modeling, animation, lighting, camera, rendering — the
+way a human artist uses Blender, but purely by prompt/code, easily and
+efficiently. This is real 3D production driven by an agent, not AI-slop
+video generation: every frame is a deterministic render of an inspectable
+scene the agent can check, audit, and fix.
+
+Build upward, no rewrite. Each phase ships something watchable.
+
+### Phase A — Prove it small (done, 2026-12-31)
+- Thin director layer in the facade: `umbra::movie` (`Movie`, `Shot`,
+  `render_movie`) — ordered shots, each one DSL scene + inclusive frame
+  range; validation with `MOV*` diagnostics; every shot checked before any
+  frame renders (fail fast); globally renumbered PNG frames plus a JSON
+  manifest (`umbra/movie/v1`) with per-frame hashes and timings.
+- Example short: `examples/short/` — "The Little Robot and the Star",
+  3 shots x 60 frames @ 12 fps = 15 s, 480x270. Render it with
+  `cargo run --release --example short -- <out_dir> [cpu|raster]`, then
+  assemble with ffmpeg. No video/audio muxing in-engine yet.
+- Honest scope: the "character" is primitives/CSG with keyframed group/part
+  transforms. No rigged characters, no dialogue, no editing layer yet.
+
+### Phase B — Character system (next)
+- Reusable character rig: skeleton + skinning quality pass, named joints an
+  agent can pose, and an animation library (idle, walk, wave, point, talk)
+  callable by name with parameters (speed, amplitude, direction).
+- Acceptance: the example short re-made with a rigged character whose walk
+  and wave come from the library, not hand-keyframed parts.
+
+### Phase C — Asset library, movie DSL, finishing
+- Asset library of reusable characters/props/sets/materials an agent can
+  search and instance; a movie-level DSL (shots, beats, dialogue, camera
+  moves) compiling down to scenes; video + audio export (MP4 with dialogue/
+  music/subtitles) so a prompt can end in a finished file.
+- Acceptance: one prompt -> agent plans shots -> rendered MP4 with sound,
+  with every intermediate scene still checkable and deterministic.

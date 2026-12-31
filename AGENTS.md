@@ -58,6 +58,34 @@ spatial-audit and render-quality findings into errors. File-based variants
 relative asset paths against the scene file's directory, sandboxed so paths
 cannot escape it.
 
+## Make a movie (director layer)
+
+Umbra's direction is the engine agents make movies in. The thin director
+layer is `umbra::movie`: a `Movie` is ordered `Shot`s; each shot is one DSL
+scene (modeling + `animate` keyframes + camera) plus an inclusive frame
+range. A cut is simply the next shot's scene.
+
+```rust
+let movie = umbra::Movie::new("My Short", 12, vec![
+    umbra::Shot::new("opening", opening_scene, 0..=59)
+        .with_camera_note("wide, slow dolly"),
+    umbra::Shot::new("closeup", closeup_scene, 0..=59),
+]);
+let out = umbra::render_movie(&movie, &opts, &render_opts, std::path::Path::new("short-out"))
+    .map_err(|e| e.message())?;
+// out.shots[i].frames, out.total_frames, out.manifest_path (umbra/movie/v1)
+```
+
+`render_movie` validates the movie (`MOV*` diagnostics), checks **every**
+shot before rendering anything (fail fast; diagnostics name the shot),
+writes globally numbered `frames/frame_0000.png` … plus `manifest.json`
+(per-frame sha256 + timings). Assemble video externally for now:
+`ffmpeg -framerate 12 -i short-out/frames/frame_%04d.png -c:v libx264 -pix_fmt yuv420p short.mp4`.
+Working example: `examples/short/` (15 s, 3 shots) via
+`cargo run --release --example short -- short-out cpu`.
+Honest scope: no rigged characters, dialogue, or audio yet — characters are
+keyframed primitives/groups until Phase B (see docs/PLAN.md).
+
 ## Use it as a CLI (any language)
 
 ```bash

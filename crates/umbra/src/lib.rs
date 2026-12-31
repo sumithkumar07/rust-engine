@@ -20,6 +20,9 @@ pub use umbra_scene::{
 #[cfg(feature = "gpu")]
 pub use umbra_gpu::{GpuPathTracer, GpuRasterPreview};
 
+pub mod movie;
+pub use movie::{render_movie, Movie, MovieOutput, Shot, ShotOutput, MOVIE_MANIFEST_SCHEMA};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Cpu,
