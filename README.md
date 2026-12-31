@@ -31,8 +31,14 @@ clip library (`idle|walk|wave|point|lift|look_at`) placed by intent —
 crossfades and `CHR*` diagnostics. Rigged remake of the short:
 `examples/short_rigged/` via
 `cargo run --release --example short_rigged -- short-out cpu`.
-Honest scope: no IK, facial/lip-sync, or cloth yet; asset library / movie
-DSL / audio export (Phase C) are roadmap, see [docs/PLAN.md](docs/PLAN.md). M1-M3 movie upgrade (easing,
+Phase C adds the asset library (`use robot|alien|star|tree|cottage|lamp|
+rock|signpost|set_day|set_night as <name> { pos rot scale color }`), a
+`.movie` DSL (shots + timed dialogue in one file), and
+`umbra movie film.movie -o film.mp4` — burned-in subtitles, sidecar `.srt`,
+and a muxed audio track (user WAV per line, else placeholder tones; no TTS
+yet). Acceptance short: `examples/lost_lamp/` (30 s, presets only).
+Honest scope: no IK, facial/lip-sync, cloth, or speech synthesis yet,
+see [docs/PLAN.md](docs/PLAN.md). M1-M3 movie upgrade (easing,
 track/auto-focus, storyboard, subdiv/tube/cyclorama, shutter, .mp4 via
 external ffmpeg) is merged; GPU parity/speed claims are not yet
 independently verified on real GPU hardware.

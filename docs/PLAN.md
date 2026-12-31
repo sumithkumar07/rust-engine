@@ -146,13 +146,23 @@ Build upward, no rewrite. Each phase ships something watchable.
 - Honest scope: no IK foot planting, facial/lip-sync, cloth, or talk clip
   yet; clips are procedural joint tracks, not motion capture.
 
-### Phase C — Asset library, movie DSL, finishing
-- Asset library of reusable characters/props/sets/materials an agent can
-  search and instance; a movie-level DSL (shots, beats, dialogue, camera
-  moves) compiling down to scenes; video + audio export (MP4 with dialogue/
-  music/subtitles) so a prompt can end in a finished file.
-- Acceptance: one prompt -> agent plans shots -> rendered MP4 with sound,
-  with every intermediate scene still checkable and deterministic.
+### Phase C — Asset library, movie DSL, dialogue/audio (done, 2026-12-31)
+- Asset library: `use robot|alien|star|tree|cottage|lamp|rock|signpost|
+  set_day|set_night as <name> { pos rot scale color }` in any scene,
+  expanded deterministically by the facade before parsing (`AST*`
+  diagnostics). Characters are rigged; `play "<name>"` clips work at once.
+  Listed in `umbra spec` so agents can discover presets.
+- Movie DSL: one `.movie` file — title, fps/resolution/samples, shots
+  (scene file, frame range, camera note), timed dialogue per shot —
+  parsed with `MOV010+` diagnostics, compiling to the director layer.
+  `umbra movie film.movie -o film.mp4 --json` renders end-to-end.
+- Dialogue/audio: sidecar `.srt`, subtitles burned into the MP4, audio
+  track muxed (user PCM16 WAV per line via `audio "line.wav"`, else a
+  soft placeholder tone per line). Manifest records dialogue.
+- Acceptance met: `examples/lost_lamp/` — new 30 s short built only from
+  asset presets + `.movie` file, MP4 with burned subtitles + audio stream.
+- Honest scope: placeholder tones are NOT speech; no TTS, lip-sync,
+  music, or facial animation yet. ffmpeg (external) does encode/mux.
 
 ## M1-M3 Movie Upgrade (merged 2026-12-31)
 

@@ -1,0 +1,18 @@
+// Shot 4: Milo lifts the spark into the lamp. It relights.
+scene "lost lamp shot 4" {
+    render { width 480; height 270; samples 8; seed 14; tonemap "agx"; }
+    camera main { pos [0.4, 1.65, 6.8]; target [0.4, 1.15, -0.4]; fov 42; }
+    use set_night as set { }
+    use cottage as home { pos [-3.0, 0, -2.2]; rot 16; }
+    use lamp as lamp1 { pos [1.55, 0, -0.7]; }
+    use star as spark { pos [0.45, 1.25, -0.25]; scale 0.6; }
+    use robot as milo { pos [0.35, 0, 0.15]; rot 35; color [0.85, 0.4, 0.15]; }
+    use alien as zib { pos [-0.85, 0, 0.35]; rot 45; }
+    play "milo" { clip lift; from 6; to 71; crossfade 6; }
+    play "zib" { clip idle; from 0; to 71; }
+    animate "spark" {
+        pos 0 [0.45, 1.25, -0.25]; pos 30 [0.95, 1.8, -0.5];
+        pos 52 [1.55, 2.02, -0.7]; pos 71 [1.55, 2.02, -0.7];
+        scale 52 [1, 1, 1]; scale 60 [1.7, 1.7, 1.7]; scale 71 [1.35, 1.35, 1.35];
+    }
+}

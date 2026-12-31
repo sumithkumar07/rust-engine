@@ -1171,7 +1171,9 @@ pub fn dsl_spec_text() -> String {
          Environment: ground_fade true|dist; sky true|false; sun_direction [x,y,z]; fog_density d;\n\
          Nodes: node base|roughness checker|fbm|marble|voronoi|ramp ...; node bump noise scale amt;\n\
          Imports: import \"rel.glb|gltf|obj|stl|usda|usdc|ply|fbx|abc\" as <alias>; instance <alias> { pos ...; };\n\
-         CLI/MCP: umbra spec | check|render|export|pack|batch FILE [--json --preview --strict --exposure EV --shutter 0..1 --fps N --frames A:B --storyboard N --backend cpu|gpu|raster|gpu-raster --denoise] | mcp | worker\n",
+         Assets: use robot|alien|star|tree|cottage|lamp|rock|signpost|set_day|set_night as <name> { pos [x,y,z]; rot yaw; scale s; color [r,g,b]; } (characters: play \"<name>\" clips);\n\
+         Movie file (.movie): movie \"T\" { fps 12; width 480; height 270; samples 8; shot \"s\" { scene \"s.umbra\"; frames 0..59; camera \"wide\"; dialogue \"Hero\" at 1.0 for 2.5 \"Hi!\"; } } -> umbra movie file.movie -o out.mp4;\n\
+         CLI/MCP: umbra spec | check|render|export|pack|batch FILE [--json --preview --strict --exposure EV --shutter 0..1 --fps N --frames A:B --storyboard N --backend cpu|gpu|raster|gpu-raster --denoise] | mcp | worker | movie FILE -o out.mp4\n",
     );
     out
 }

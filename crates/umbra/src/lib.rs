@@ -23,8 +23,13 @@ pub use umbra_scene::{
 #[cfg(feature = "gpu")]
 pub use umbra_gpu::{GpuPathTracer, GpuRasterPreview};
 
+pub mod assets;
+pub use assets::{asset_dsl, expand_scene_assets, AssetParams, ASSET_PRESETS};
 pub mod movie;
-pub use movie::{render_movie, Movie, MovieOutput, Shot, ShotOutput, MOVIE_MANIFEST_SCHEMA};
+pub use movie::{
+    parse_movie, render_movie, render_movie_dsl, DialogueLine, Movie, MovieDsl, MovieOutput, Shot,
+    ShotOutput, MOVIE_MANIFEST_SCHEMA,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -1431,7 +1436,9 @@ pub fn read_script_file(path: &Path) -> Result<String, UmbraError> {
 }
 
 fn parse_source(source: &str) -> Result<umbra_dsl::Document, UmbraError> {
-    umbra_dsl::parse(source).map_err(|diagnostics| UmbraError::Parse { diagnostics })
+    // Phase C asset library: expand `use <preset> as <name> { ... }` lines.
+    let expanded = expand_scene_assets(source)?;
+    umbra_dsl::parse(&expanded).map_err(|diagnostics| UmbraError::Parse { diagnostics })
 }
 
 fn apply_render_options(opts: &RenderOptions, graph: &mut SceneGraph) {

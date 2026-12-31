@@ -1,0 +1,14 @@
+// Shot 3: close-up. Zib explains; Milo looks at the spark.
+scene "lost lamp shot 3" {
+    render { width 480; height 270; samples 8; seed 13; tonemap "agx"; }
+    camera main { pos [0, 1.45, 4.6]; target [0, 1.05, 0]; fov 40; }
+    use set_night as set { }
+    use lamp as lamp1 { pos [2.3, 0, -1.4]; }
+    use star as spark { pos [0, 2.15, -0.4]; scale 0.55; }
+    use robot as milo { pos [-0.75, 0, 0]; rot 55; color [0.85, 0.4, 0.15]; }
+    use alien as zib { pos [0.8, 0, 0]; rot -55; }
+    play "zib" { clip point; from 0; to 71; }
+    play "milo" { clip look_at; from 0; to 71; yaw 18; pitch -12; }
+    animate "spark" { pos 0 [0, 2.15, -0.4]; pos 71 [0.15, 1.85, -0.2]; }
+    animate "main" { pos 0 [0, 1.45, 4.6]; pos 71 [0, 1.4, 4.0]; }
+}

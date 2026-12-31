@@ -1,0 +1,17 @@
+// Shot 2: Milo and Zib walk to the signpost, following the spark.
+scene "lost lamp shot 2" {
+    render { width 480; height 270; samples 8; seed 12; tonemap "agx"; }
+    camera main { pos [0, 1.6, 8.6]; target [0, 0.95, 0]; fov 42; }
+    use set_night as set { }
+    use signpost as sign { pos [3.0, 0, -0.7]; rot -18; }
+    use rock as boulder { pos [-3.2, 0, 0.7]; }
+    use tree as pine { pos [-3.8, 0, -2.2]; }
+    use tree as pine2 { pos [4.1, 0, -2.6]; scale 1.3; }
+    use star as spark { pos [2.7, 1.9, -0.5]; scale 0.65; }
+    use robot as milo { pos [-2.7, 0, 0]; rot 90; color [0.85, 0.4, 0.15]; }
+    use alien as zib { pos [-3.5, 0, 0.55]; rot 90; }
+    play "milo" { clip walk; from 0; to 71; speed 0.85; move [4.6, 0, 0]; }
+    play "zib" { clip walk; from 0; to 71; speed 1.6; move [4.6, 0, 0]; }
+    animate "spark" { pos 0 [2.7, 1.9, -0.5]; pos 36 [2.9, 2.25, -0.5]; pos 71 [2.7, 1.9, -0.5]; }
+    animate "main" { pos 0 [-0.4, 1.6, 8.6]; pos 71 [0.5, 1.55, 8.0]; }
+}

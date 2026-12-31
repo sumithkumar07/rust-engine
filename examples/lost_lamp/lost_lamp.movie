@@ -1,0 +1,29 @@
+// The Lost Lamp - Phase C acceptance short (30s, asset library + dialogue).
+movie "The Lost Lamp" {
+    fps 12; width 480; height 270; samples 8;
+    shot "dusk" {
+        scene "shot1_dusk.umbra"; frames 0..71; camera "wide, cottage at dusk";
+        dialogue "Milo" at 1.0 for 2.6 "The lamp is out again, Zib.";
+        dialogue "Zib" at 3.8 for 2.2 "Look - a spark escaped!";
+    }
+    shot "walk" {
+        scene "shot2_walk.umbra"; frames 0..71; camera "side tracking walk";
+        dialogue "Milo" at 0.8 for 2.4 "Follow it to the signpost!";
+        dialogue "Zib" at 3.6 for 2.2 "My legs are too small for this.";
+    }
+    shot "closeup" {
+        scene "shot3_closeup.umbra"; frames 0..71; camera "close two-shot";
+        dialogue "Zib" at 0.8 for 2.8 "Lift the spark into the lamp, Milo.";
+        dialogue "Milo" at 4.0 for 1.8 "Like this?";
+    }
+    shot "relight" {
+        scene "shot4_relight.umbra"; frames 0..71; camera "medium, lamp right";
+        dialogue "Milo" at 2.0 for 2.2 "Almost... there!";
+        dialogue "Zib" at 4.4 for 1.6 "It is glowing!";
+    }
+    shot "dawn" {
+        scene "shot5_dawn.umbra"; frames 0..71; camera "wide pull-back, dawn";
+        dialogue "Zib" at 1.0 for 2.4 "The village can see again.";
+        dialogue "Milo" at 3.8 for 2.2 "Goodnight, little spark.";
+    }
+}

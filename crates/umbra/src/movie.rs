@@ -72,6 +72,20 @@ pub struct Movie {
     pub title: String,
     pub fps: u32,
     pub shots: Vec<Shot>,
+    /// Dialogue lines with global (movie-level) timing, for subtitles/audio.
+    pub dialogue: Vec<DialogueLine>,
+}
+
+/// One spoken line. Timing is global movie seconds. `audio` is an optional
+/// user-supplied WAV (PCM16) path relative to the movie file; without it a
+/// soft placeholder tone is generated (no TTS — see docs/PLAN.md Phase C).
+#[derive(Clone, Debug)]
+pub struct DialogueLine {
+    pub speaker: String,
+    pub start_seconds: f64,
+    pub duration_seconds: f64,
+    pub text: String,
+    pub audio: Option<String>,
 }
 
 impl Movie {
@@ -80,6 +94,7 @@ impl Movie {
             title: title.into(),
             fps,
             shots,
+            dialogue: Vec::new(),
         }
     }
 
@@ -195,6 +210,7 @@ pub struct MovieOutput {
     pub total_frames: u64,
     pub duration_seconds: f64,
     pub total_duration_ms: u64,
+    pub dialogue: Vec<DialogueLine>,
     /// Path of the written `manifest.json` (`umbra/movie/v1`).
     pub manifest_path: PathBuf,
 }
@@ -287,6 +303,7 @@ pub fn render_movie(
         total_frames: global,
         duration_seconds: movie.duration_seconds(),
         total_duration_ms: total_t0.elapsed().as_millis() as u64,
+        dialogue: movie.dialogue.clone(),
         manifest_path: out_dir.join("manifest.json"),
     };
     std::fs::write(&output.manifest_path, manifest_json(&output))
@@ -370,6 +387,593 @@ fn manifest_json(output: &MovieOutput) -> String {
             "    },\n"
         });
     }
+    s.push_str("  ],\n  \"dialogue\": [\n");
+    for (i, d) in output.dialogue.iter().enumerate() {
+        s.push_str(&format!(
+            "    {{\"speaker\": \"{}\", \"start_seconds\": {:.3}, \"duration_seconds\": {:.3}, \"text\": \"{}\", \"audio\": {}}}{}\n",
+            json_escape(&d.speaker), d.start_seconds, d.duration_seconds,
+            json_escape(&d.text),
+            d.audio.as_ref().map(|a| format!("\"{}\"", json_escape(a))).unwrap_or_else(|| "null".into()),
+            if i + 1 == output.dialogue.len() { "" } else { "," }
+        ));
+    }
     s.push_str("  ]\n}\n");
     s
+}
+
+// ---------------------------------------------------------------------------
+// Phase C: .movie DSL + dialogue/subtitles/audio.
+//
+// ```text
+// movie "The Lost Lamp" {
+//   fps 12; width 480; height 270; samples 8;
+//   shot "opening" {
+//     scene "shot1.umbra"; frames 0..71; camera "wide, cottage at dusk";
+//     dialogue "Milo" at 1.0 for 2.5 "The lamp is out again!";
+//     dialogue "Zib"  at 4.0 for 2.0 "Then we relight it." audio "zib1.wav";
+//   }
+// }
+// ```
+// Dialogue timing is shot-relative seconds; it is converted to global
+// movie timing on compile. Diagnostics: MOV010+ (parse), MOV020+ (semantic).
+
+/// Parsed `.movie` file: a [`Movie`] plus render settings from the file.
+#[derive(Clone, Debug)]
+pub struct MovieDsl {
+    pub movie: Movie,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub samples: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Ident(String),
+    Str(String),
+    Num(f64),
+    Range(u32, u32),
+    LBrace,
+    RBrace,
+    Semi,
+}
+
+fn tokenize_movie(src: &str) -> Result<Vec<(Tok, u32)>, UmbraError> {
+    let mut toks = Vec::new();
+    let mut line = 1u32;
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let err = |msg: String, line: u32| UmbraError::Parse {
+        diagnostics: vec![Diagnostic::error(
+            "MOV010",
+            msg,
+            Span {
+                line: line as usize,
+                column: 1,
+                ..Span::default()
+            },
+        )],
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\n' => {
+                line += 1;
+                i += 1;
+            }
+            c if c.is_whitespace() => i += 1,
+            '/' if chars.get(i + 1) == Some(&'/') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '{' => {
+                toks.push((Tok::LBrace, line));
+                i += 1;
+            }
+            '}' => {
+                toks.push((Tok::RBrace, line));
+                i += 1;
+            }
+            ';' => {
+                toks.push((Tok::Semi, line));
+                i += 1;
+            }
+            '"' => {
+                let start = line;
+                i += 1;
+                let mut s = String::new();
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 1;
+                        s.push(match chars[i] {
+                            'n' => '\n',
+                            other => other,
+                        });
+                    } else {
+                        if chars[i] == '\n' {
+                            line += 1;
+                        }
+                        s.push(chars[i]);
+                    }
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return Err(err("unterminated string in .movie file".into(), start));
+                }
+                i += 1;
+                toks.push((Tok::Str(s), start));
+            }
+            c if c.is_ascii_digit()
+                || (c == '-' && chars.get(i + 1).is_some_and(|d| d.is_ascii_digit())) =>
+            {
+                let start = i;
+                if c == '-' {
+                    i += 1;
+                }
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                // frame range 0..59
+                if chars.get(i) == Some(&'.') && chars.get(i + 1) == Some(&'.') {
+                    let a: String = chars[start..i].iter().collect();
+                    i += 2;
+                    let bstart = i;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let b: String = chars[bstart..i].iter().collect();
+                    let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) else {
+                        return Err(err("bad frame range".into(), line));
+                    };
+                    toks.push((Tok::Range(a, b), line));
+                } else {
+                    if chars.get(i) == Some(&'.') {
+                        i += 1;
+                        while i < chars.len() && chars[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                    let text: String = chars[start..i].iter().collect();
+                    let n: f64 = text
+                        .parse()
+                        .map_err(|_| err(format!("bad number '{text}'"), line))?;
+                    toks.push((Tok::Num(n), line));
+                }
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                toks.push((Tok::Ident(chars[start..i].iter().collect()), line));
+            }
+            other => {
+                return Err(err(
+                    format!("unexpected character '{other}' in .movie file"),
+                    line,
+                ))
+            }
+        }
+    }
+    Ok(toks)
+}
+
+struct MovieParser {
+    toks: Vec<(Tok, u32)>,
+    pos: usize,
+}
+
+impl MovieParser {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos).map(|(t, _)| t)
+    }
+    fn line(&self) -> u32 {
+        self.toks.get(self.pos).map(|(_, l)| *l).unwrap_or(1)
+    }
+    fn next(&mut self) -> Option<Tok> {
+        let t = self.toks.get(self.pos).map(|(t, _)| t.clone());
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+    fn err(&self, code: &'static str, msg: String) -> UmbraError {
+        UmbraError::Parse {
+            diagnostics: vec![Diagnostic::error(
+                code,
+                msg,
+                Span {
+                    line: self.line() as usize,
+                    column: 1,
+                    ..Span::default()
+                },
+            )
+            .with_hint("see docs/DSL.md (.movie format) or `umbra spec`")],
+        }
+    }
+    fn expect_ident(&mut self, want: &str) -> Result<(), UmbraError> {
+        match self.next() {
+            Some(Tok::Ident(s)) if s == want => Ok(()),
+            other => Err(self.err("MOV011", format!("expected '{want}', found {other:?}"))),
+        }
+    }
+    fn expect_str(&mut self, what: &str) -> Result<String, UmbraError> {
+        match self.next() {
+            Some(Tok::Str(s)) => Ok(s),
+            other => Err(self.err("MOV011", format!("expected {what} string, found {other:?}"))),
+        }
+    }
+    fn expect_num(&mut self, what: &str) -> Result<f64, UmbraError> {
+        match self.next() {
+            Some(Tok::Num(n)) => Ok(n),
+            other => Err(self.err("MOV011", format!("expected {what} number, found {other:?}"))),
+        }
+    }
+    fn expect(&mut self, want: &Tok) -> Result<(), UmbraError> {
+        match self.next() {
+            Some(t) if &t == want => Ok(()),
+            other => Err(self.err("MOV011", format!("expected {want:?}, found {other:?}"))),
+        }
+    }
+    fn semi(&mut self) {
+        if self.peek() == Some(&Tok::Semi) {
+            self.pos += 1;
+        }
+    }
+}
+
+/// Parse a `.movie` file. Scene files are resolved relative to `base_dir`
+/// and read into shot scene sources; dialogue timing becomes global.
+pub fn parse_movie(source: &str, base_dir: &Path) -> Result<MovieDsl, UmbraError> {
+    let mut p = MovieParser {
+        toks: tokenize_movie(source)?,
+        pos: 0,
+    };
+    p.expect_ident("movie")?;
+    let title = p.expect_str("movie title")?;
+    p.expect(&Tok::LBrace)?;
+    let (mut fps, mut width, mut height, mut samples) = (12u32, None, None, None);
+    let mut shots: Vec<Shot> = Vec::new();
+    let mut dialogue: Vec<DialogueLine> = Vec::new();
+    let mut shot_start_frame: u64 = 0;
+    loop {
+        match p.next() {
+            Some(Tok::RBrace) | None => break,
+            Some(Tok::Ident(kw)) => {
+                match kw.as_str() {
+                    "fps" => {
+                        fps = p.expect_num("fps")? as u32;
+                        p.semi();
+                    }
+                    "width" => {
+                        width = Some(p.expect_num("width")? as u32);
+                        p.semi();
+                    }
+                    "height" => {
+                        height = Some(p.expect_num("height")? as u32);
+                        p.semi();
+                    }
+                    "samples" => {
+                        samples = Some(p.expect_num("samples")? as u32);
+                        p.semi();
+                    }
+                    "shot" => {
+                        let name = p.expect_str("shot name")?;
+                        p.expect(&Tok::LBrace)?;
+                        let (mut scene_file, mut frames, mut camera) =
+                            (None::<String>, None::<(u32, u32)>, None::<String>);
+                        let mut lines: Vec<DialogueLine> = Vec::new();
+                        loop {
+                            match p.next() {
+                            Some(Tok::RBrace) | None => break,
+                            Some(Tok::Ident(k)) => match k.as_str() {
+                                "scene" => { scene_file = Some(p.expect_str("scene file")?); p.semi(); }
+                                "frames" => match p.next() {
+                                    Some(Tok::Range(a, b)) => { frames = Some((a, b)); p.semi(); }
+                                    other => return Err(p.err("MOV012", format!("shot '{name}': frames needs a range like 0..59, found {other:?}"))),
+                                },
+                                "camera" => { camera = Some(p.expect_str("camera note")?); p.semi(); }
+                                "dialogue" => {
+                                    let speaker = p.expect_str("dialogue speaker")?;
+                                    p.expect_ident("at")?;
+                                    let at = p.expect_num("dialogue start seconds")?;
+                                    p.expect_ident("for")?;
+                                    let dur = p.expect_num("dialogue duration seconds")?;
+                                    let text = p.expect_str("dialogue text")?;
+                                    let mut audio = None;
+                                    if matches!(p.peek(), Some(Tok::Ident(s)) if s == "audio") {
+                                        p.pos += 1;
+                                        audio = Some(p.expect_str("dialogue audio wav")?);
+                                    }
+                                    p.semi();
+                                    if at < 0.0 || dur <= 0.0 {
+                                        return Err(p.err("MOV021", format!("shot '{name}': dialogue timing must be at >= 0 and for > 0")));
+                                    }
+                                    lines.push(DialogueLine {
+                                        speaker,
+                                        start_seconds: at, // shot-relative for now
+                                        duration_seconds: dur,
+                                        text,
+                                        audio,
+                                    });
+                                }
+                                other => return Err(p.err("MOV013", format!("shot '{name}': unknown key '{other}' (scene, frames, camera, dialogue)"))),
+                            },
+                            other => return Err(p.err("MOV013", format!("shot '{name}': unexpected {other:?}"))),
+                        }
+                        }
+                        let Some(scene_file) = scene_file else {
+                            return Err(p.err("MOV020", format!("shot '{name}' has no scene file")));
+                        };
+                        if scene_file.contains("..") || Path::new(&scene_file).is_absolute() {
+                            return Err(p.err("MOV022", format!("shot '{name}': scene path must stay inside the movie directory")));
+                        }
+                        let (a, b) = frames.unwrap_or((0, 59));
+                        let scene_src = std::fs::read_to_string(base_dir.join(&scene_file))
+                            .map_err(|e| {
+                                p.err(
+                                    "MOV023",
+                                    format!("shot '{name}': cannot read scene '{scene_file}': {e}"),
+                                )
+                            })?;
+                        let shot_seconds = shot_start_frame as f64 / f64::from(fps.max(1));
+                        for mut d in lines {
+                            d.start_seconds += shot_seconds;
+                            dialogue.push(d);
+                        }
+                        let mut shot = Shot::new(name, scene_src, a..=b);
+                        if let Some(note) = camera {
+                            shot = shot.with_camera_note(note);
+                        }
+                        shot_start_frame += shot.frame_count();
+                        shots.push(shot);
+                    }
+                    other => {
+                        return Err(p.err(
+                            "MOV014",
+                            format!(
+                                "unknown movie key '{other}' (fps, width, height, samples, shot)"
+                            ),
+                        ))
+                    }
+                }
+            }
+            other => return Err(p.err("MOV014", format!("unexpected {other:?} in movie body"))),
+        }
+    }
+    let mut movie = Movie::new(title, fps, shots);
+    movie.dialogue = dialogue;
+    movie.validate()?;
+    Ok(MovieDsl {
+        movie,
+        width,
+        height,
+        samples,
+    })
+}
+
+/// SRT subtitle text for the movie's dialogue (global timing).
+pub fn subtitles_srt(movie: &Movie) -> String {
+    fn ts(sec: f64) -> String {
+        let ms = (sec * 1000.0).round() as u64;
+        format!(
+            "{:02}:{:02}:{:02},{:03}",
+            ms / 3_600_000,
+            (ms / 60_000) % 60,
+            (ms / 1000) % 60,
+            ms % 1000
+        )
+    }
+    let mut out = String::new();
+    for (i, d) in movie.dialogue.iter().enumerate() {
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}: {}\n\n",
+            i + 1,
+            ts(d.start_seconds),
+            ts(d.start_seconds + d.duration_seconds),
+            d.speaker,
+            d.text
+        ));
+    }
+    out
+}
+
+const AUDIO_RATE: u32 = 22_050;
+
+/// Build the dialogue audio track as 16-bit mono WAV bytes: user WAVs
+/// (PCM16, any rate/channels, resampled nearest) mixed at their line
+/// offsets, otherwise a soft placeholder tone per line (pitch varies by
+/// speaker). Placeholder only — this is not speech/TTS.
+pub fn dialogue_wav(movie: &Movie, base_dir: &Path) -> Result<Vec<u8>, UmbraError> {
+    let total = (movie.duration_seconds() * f64::from(AUDIO_RATE)).ceil() as usize
+        + AUDIO_RATE as usize / 2;
+    let mut mix = vec![0f32; total.max(1)];
+    for d in &movie.dialogue {
+        let start = (d.start_seconds * f64::from(AUDIO_RATE)) as usize;
+        let len = (d.duration_seconds * f64::from(AUDIO_RATE)) as usize;
+        if let Some(rel) = &d.audio {
+            if rel.contains("..") || Path::new(rel).is_absolute() {
+                return Err(io_error(format!(
+                    "dialogue audio path '{rel}' must stay inside the movie directory"
+                )));
+            }
+            let bytes = std::fs::read(base_dir.join(rel))
+                .map_err(|e| io_error(format!("cannot read dialogue audio '{rel}': {e}")))?;
+            let (rate, samples) = parse_wav_pcm16(&bytes)
+                .ok_or_else(|| io_error(format!("dialogue audio '{rel}' is not a PCM16 WAV")))?;
+            for i in 0..len.min(mix.len().saturating_sub(start)) {
+                let src = (i as f64 * f64::from(rate) / f64::from(AUDIO_RATE)) as usize;
+                if let Some(&s) = samples.get(src) {
+                    mix[start + i] += s;
+                }
+            }
+        } else {
+            // Placeholder: gentle two-tone blip, pitch keyed by speaker name.
+            let hash: u32 = d
+                .speaker
+                .bytes()
+                .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
+            let freq = 220.0 + f64::from(hash % 220);
+            for i in 0..len.min(mix.len().saturating_sub(start)) {
+                let t = i as f64 / f64::from(AUDIO_RATE);
+                let env = ((i as f64 / len.max(1) as f64) * std::f64::consts::PI).sin();
+                let f = if (t * 3.0) as u32 % 2 == 0 {
+                    freq
+                } else {
+                    freq * 1.25
+                };
+                mix[start + i] += (0.16 * env * (2.0 * std::f64::consts::PI * f * t).sin()) as f32;
+            }
+        }
+    }
+    let mut wav = Vec::with_capacity(44 + mix.len() * 2);
+    let data_len = (mix.len() * 2) as u32;
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&AUDIO_RATE.to_le_bytes());
+    wav.extend_from_slice(&(AUDIO_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for s in mix {
+        wav.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    Ok(wav)
+}
+
+fn parse_wav_pcm16(bytes: &[u8]) -> Option<(u32, Vec<f32>)> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut rate = 0u32;
+    let mut channels = 1u16;
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body = bytes.get(pos + 8..pos + 8 + size)?;
+        match id {
+            b"fmt " => {
+                if u16::from_le_bytes(body.get(0..2)?.try_into().ok()?) != 1 {
+                    return None;
+                }
+                channels = u16::from_le_bytes(body.get(2..4)?.try_into().ok()?);
+                rate = u32::from_le_bytes(body.get(4..8)?.try_into().ok()?);
+                if u16::from_le_bytes(body.get(14..16)?.try_into().ok()?) != 16 {
+                    return None;
+                }
+            }
+            b"data" => {
+                if rate == 0 {
+                    return None;
+                }
+                let ch = usize::from(channels.max(1));
+                let mut out = Vec::new();
+                for frame in body.chunks_exact(2 * ch) {
+                    let mut acc = 0f32;
+                    for c in 0..ch {
+                        acc += f32::from(i16::from_le_bytes([frame[2 * c], frame[2 * c + 1]]))
+                            / 32768.0;
+                    }
+                    out.push(acc / ch as f32);
+                }
+                return Some((rate, out));
+            }
+            _ => {}
+        }
+        pos += 8 + size + (size % 2);
+    }
+    None
+}
+
+/// Render a `.movie` file end-to-end: frames via [`render_movie`], sidecar
+/// `.srt` + dialogue `.wav` beside the output, then ffmpeg assembles the
+/// MP4 with burned-in subtitles and the audio track muxed. Returns the
+/// movie output (manifest includes dialogue). Requires ffmpeg on PATH.
+pub fn render_movie_dsl(
+    movie_path: &Path,
+    out_mp4: &Path,
+    opts: &SceneOptions,
+    render_opts: &RenderOptions,
+) -> Result<MovieOutput, UmbraError> {
+    let base_dir = movie_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let source = std::fs::read_to_string(movie_path).map_err(|e| {
+        io_error(format!(
+            "cannot read movie file {}: {e}",
+            movie_path.display()
+        ))
+    })?;
+    let parsed = parse_movie(&source, &base_dir)?;
+    let mut ro = render_opts.clone();
+    if ro.width.is_none() {
+        ro.width = parsed.width;
+    }
+    if ro.height.is_none() {
+        ro.height = parsed.height;
+    }
+    if ro.samples.is_none() {
+        ro.samples = parsed.samples;
+    }
+    let work = out_mp4.with_extension("umbra-movie");
+    let output = render_movie(&parsed.movie, opts, &ro, &work)?;
+    let srt_path = out_mp4.with_extension("srt");
+    std::fs::write(&srt_path, subtitles_srt(&parsed.movie))
+        .map_err(|e| io_error(format!("cannot write subtitles: {e}")))?;
+    let wav_path = work.join("dialogue.wav");
+    std::fs::write(&wav_path, dialogue_wav(&parsed.movie, &base_dir)?)
+        .map_err(|e| io_error(format!("cannot write dialogue audio: {e}")))?;
+    // Burn subtitles when there is dialogue; escape path for filter syntax.
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-framerate",
+        &parsed.movie.fps.to_string(),
+        "-i",
+    ])
+    .arg(work.join("frames/frame_%04d.png"))
+    .arg("-i")
+    .arg(&wav_path);
+    if !parsed.movie.dialogue.is_empty() {
+        let srt = srt_path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(':', "\\:")
+            .replace('\'', "\\'");
+        cmd.args([
+            "-vf",
+            &format!(
+                "subtitles='{srt}':force_style='FontSize=15,PrimaryColour=&HFFFFFF,Outline=1'"
+            ),
+        ]);
+    }
+    cmd.args([
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+    ])
+    .arg(out_mp4);
+    let status = cmd
+        .status()
+        .map_err(|e| io_error(format!("cannot run ffmpeg (needed for .mp4): {e}")))?;
+    if !status.success() {
+        return Err(io_error(format!(
+            "ffmpeg failed assembling {}",
+            out_mp4.display()
+        )));
+    }
+    Ok(output)
 }

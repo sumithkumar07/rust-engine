@@ -99,7 +99,13 @@ then `play "robot" { clip wave; from 60; to 83; crossfade 6; }`.
 Clips: idle, walk, wave, point, lift, look_at (yaw/pitch params).
 Diagnostics `CHR*`: unknown character/clip/joint, overlapping clips,
 foot-slide warning. Working example: `examples/short_rigged/`.
-Honest scope: no IK, facial/lip-sync, dialogue, or audio yet (Phase C).
+Asset library (Phase C): `use robot|alien|star|tree|cottage|lamp|rock|signpost|set_day|set_night as <name> { pos [x,y,z]; rot yaw; scale s; color [r,g,b]; }`
+inside any scene; characters are rigged, so `play "<name>" { clip walk; ... }`
+works immediately. Movie DSL: one `.movie` file with shots + timed dialogue,
+rendered end-to-end (burned subtitles, sidecar `.srt`, muxed audio; user WAV
+per line via `audio "line.wav"`, else placeholder tones — not speech):
+`umbra movie film.movie -o film.mp4 --json`. Example: `examples/lost_lamp/`.
+Honest scope: no IK, facial/lip-sync, cloth, or TTS yet.
 
 ## Use it as a CLI (any language)
 
@@ -113,6 +119,7 @@ cargo run --release --bin umbra -- batch  a.umbra b.umbra -o out_dir --json
 cargo run --release --bin umbra -- spec   --json
 cargo run --release --bin umbra -- render scene.umbra --frames 0:59 --storyboard 6 -o board.png --json
 cargo run --release --bin umbra -- render scene.umbra --frames 0:59 --fps 12 -o movie.mp4 --json # needs ffmpeg on PATH
+cargo run --release --bin umbra -- movie  film.movie -o film.mp4 --json # shots+dialogue -> MP4, needs ffmpeg
 cargo run --release --bin umbra -- mcp    # stdio MCP server, 6 tools: umbra_spec/check/render/render_sequence/storyboard/export
 cargo run --release --bin umbra -- worker # persistent worker, keeps GPU state warm
 ```

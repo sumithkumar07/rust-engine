@@ -1,0 +1,15 @@
+// The Lost Lamp, shot 1: dusk at the cottage, the lamp is out.
+scene "lost lamp shot 1" {
+    render { width 480; height 270; samples 8; seed 11; tonemap "agx"; }
+    camera main { pos [0, 1.7, 8.2]; target [0, 1.0, -0.5]; fov 42; }
+    use set_night as set { }
+    use cottage as home { pos [-2.7, 0, -2.0]; rot 14; }
+    use lamp as lamp1 { pos [2.0, 0, -0.8]; }
+    use tree as pine { pos [3.4, 0, -2.4]; scale 1.25; }
+    use tree as pine2 { pos [-4.2, 0, -1.2]; scale 0.9; }
+    use robot as milo { pos [-0.9, 0, 0]; rot 65; color [0.85, 0.4, 0.15]; }
+    use alien as zib { pos [0.75, 0, 0.1]; rot -65; }
+    play "milo" { clip idle; from 0; to 71; }
+    play "zib" { clip point; from 30; to 71; crossfade 6; }
+    animate "main" { pos 0 [0, 1.7, 8.2]; pos 71 [0.2, 1.6, 7.4]; }
+}

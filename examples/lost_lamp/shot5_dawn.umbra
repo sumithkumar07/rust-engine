@@ -1,0 +1,15 @@
+// Shot 5: dawn, lamp lit, both wave goodbye to the spark.
+scene "lost lamp shot 5" {
+    render { width 480; height 270; samples 8; seed 15; tonemap "agx"; }
+    camera main { pos [0, 1.8, 7.6]; target [0, 1.05, -0.5]; fov 42; }
+    use set_day as set { }
+    use cottage as home { pos [-2.8, 0, -2.1]; rot 14; }
+    use lamp as lamp1 { pos [2.1, 0, -0.9]; }
+    use tree as pine { pos [3.6, 0, -2.4]; scale 1.2; }
+    use signpost as sign { pos [-3.6, 0, 0.4]; rot 20; }
+    use robot as milo { pos [-0.7, 0, 0]; rot 18; color [0.85, 0.4, 0.15]; }
+    use alien as zib { pos [0.75, 0, 0.1]; rot -14; }
+    play "milo" { clip wave; from 0; to 71; }
+    play "zib" { clip wave; from 10; to 71; crossfade 6; }
+    animate "main" { pos 0 [0, 1.8, 7.6]; pos 71 [0, 2.0, 8.6]; }
+}

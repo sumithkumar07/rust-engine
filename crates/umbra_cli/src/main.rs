@@ -149,6 +149,14 @@ enum Commands {
     },
     /// Start slim JSON-RPC 2.0 MCP server over stdio (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_export`)
     Mcp,
+    /// Render a `.movie` file (shots + dialogue) to MP4 with burned-in subtitles and audio (needs ffmpeg)
+    Movie {
+        /// Path to the `.movie` file
+        file: PathBuf,
+        /// Output `.mp4` path (sidecar `.srt` written beside it)
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
     /// Start persistent JSON-lines worker keeping GPU device and pipelines resident across requests
     Worker,
 }
@@ -165,6 +173,7 @@ impl Cli {
             Some(Commands::Batch { .. }) => "batch",
             Some(Commands::Mcp) => "mcp",
             Some(Commands::Worker) => "worker",
+            Some(Commands::Movie { .. }) => "movie",
             None => "-",
         }
     }
@@ -249,6 +258,7 @@ fn main() {
 fn run(cli: &Cli) -> (i32, Value) {
     match cli.command.as_ref().unwrap() {
         Commands::Pack { file, output } => return run_pack(file, output.as_ref()),
+        Commands::Movie { file, output } => return run_movie(cli, file, output.as_ref()),
         Commands::Batch { files, out_dir } => return run_batch(cli, files, out_dir),
         _ => {}
     }
@@ -261,6 +271,7 @@ fn run(cli: &Cli) -> (i32, Value) {
         | Commands::Mcp
         | Commands::Worker
         | Commands::Pack { .. }
+        | Commands::Movie { .. }
         | Commands::Batch { .. } => {
             unreachable!()
         }
@@ -823,4 +834,46 @@ fn run_batch(cli: &Cli, files: &[PathBuf], out_dir: &Path) -> (i32, Value) {
         "results": results,
     });
     (worst_code, agg)
+}
+
+fn run_movie(cli: &Cli, file: &Path, explicit_output: Option<&PathBuf>) -> (i32, Value) {
+    let input = file.to_string_lossy().to_string();
+    let out = explicit_output
+        .cloned()
+        .unwrap_or_else(|| file.with_extension("mp4"));
+    let opts = SceneOptions {
+        force: cli.force,
+        strict: cli.strict,
+        ..Default::default()
+    };
+    let render_opts = RenderOptions {
+        width: cli.width,
+        height: cli.height,
+        samples: cli.samples,
+        seed: cli.seed,
+        backend: cli.backend.as_deref().and_then(Backend::from_name),
+        denoise: true,
+        ..Default::default()
+    };
+    match umbra::render_movie_dsl(file, &out, &opts, &render_opts) {
+        Ok(m) => {
+            let mut r = report("movie", &input, "ok", 0, &[], None, None);
+            r["movie"] = json!({
+                "title": m.title,
+                "output": out.to_string_lossy(),
+                "subtitles": out.with_extension("srt").to_string_lossy(),
+                "manifest": m.manifest_path.to_string_lossy(),
+                "fps": m.fps,
+                "total_frames": m.total_frames,
+                "duration_seconds": m.duration_seconds,
+                "dialogue_lines": m.dialogue.len(),
+                "shots": m.shots.iter().map(|s| json!({
+                    "name": s.name, "first_frame": s.first_frame,
+                    "frame_count": s.frames.len(), "duration_ms": s.duration_ms,
+                })).collect::<Vec<_>>(),
+            });
+            (0, r)
+        }
+        Err(e) => err_to_report("movie", &input, &e),
+    }
 }

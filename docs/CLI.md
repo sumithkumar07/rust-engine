@@ -13,6 +13,7 @@ Binary: `umbra` (crate `umbra_cli`). Stable contract version: `umbra/report/v1`.
 | `umbra export <file.umbra> --format glb\|obj\|stl\|3mf\|usda\|ply\|fbx\|usdc\|abc -o out.glb [--scene] [--json]` | Compile scene and write interchange file (`usdc`/`abc` are Umbra-specific container subsets; `glb`/`obj`/`stl`/`3mf`/`usda`/`ply`/`fbx` target standard open formats) |
 | `umbra pack <file.umbra> [-o out.upkg] [--json]` | Bundle script + referenced assets + SHA-256 `umbra_manifest.json` |
 | `umbra batch <a.umbra> <b.umbra> -o out_dir [--json]` | Deterministically render multiple scenes in one batch |
+| `umbra movie <file.movie> -o out.mp4 [--json]` | Render a `.movie` file (shots + timed dialogue) to MP4 with burned-in subtitles, sidecar `.srt`, and muxed audio (user WAV per line or placeholder tones; needs ffmpeg) |
 | `umbra mcp` | Run slim stdio JSON-RPC 2.0 MCP server (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_render_sequence`, `umbra_storyboard`, `umbra_export`) |
 | `umbra worker` | Run persistent JSON-lines warm worker keeping the `wgpu` device, pipelines, and BLAS caches hot across requests |
 
