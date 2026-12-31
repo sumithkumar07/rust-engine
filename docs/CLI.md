@@ -23,6 +23,8 @@ Binary: `umbra` (crate `umbra_cli`). Stable contract version: `umbra/report/v1`.
 - `--seed N`: deterministic RNG seed; overrides script.
 - `--samples N`, `--width N`, `--height N`: override script `render` settings.
 - `--preview`: 480x270, 16 samples, fast feedback for agent iteration; output defaults to `preview.png`.
+- `--quality preview|draft|final`: render-quality preset bundle, all denoised — preview 480x270/16spp, draft (alias review) 960x540/32spp, final 1280x720/128spp. Explicit `--width/--height/--samples/--preview` override the preset. Also `quality`/`seed_mode` keys in `.movie` files and `quality`/`seed_mode` args on MCP render tools. See docs/BENCHMARKS.md for measured preset costs.
+- `--seed-mode temporal|stable`: sequence RNG strategy. `temporal` (default) hashes the seed per frame (uncorrelated noise, can boil at low spp); `stable` reuses one seed every frame (screen-space-fixed grain, no boiling). Both deterministic.
 - `--backend cpu|gpu|raster|gpu-raster`: select `RenderBackend` (`cpu` path tracer, `gpu` wgpu compute path tracer, `raster` CPU shadow-mapped PBR rasterizer, `gpu-raster` wgpu hardware raster preview).
 - `--post-pass <name>`: apply deterministic post-process plugin (`bloom`, `vignette`).
 - `--tonemap agx|aces|none`.

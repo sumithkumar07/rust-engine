@@ -149,9 +149,16 @@ full schema and [docs/DSL.md](docs/DSL.md) for the scene language.
   backend verified byte-identical across Windows/Linux for the Cornell
   example; do not expect CPU/GPU byte parity). Compare `output_sha256` to
   verify nothing changed.
-- **Preview first:** `--preview` / `RenderOptions::preview()` is 480x270 at
-  16 samples. Always denoise previews. Raise samples/resolution only for
-  final renders.
+- **Preview first, presets not guesses:** `--quality preview|draft|final`
+  (facade `RenderOptions::quality(QualityPreset::…)`, MCP `quality` arg,
+  `.movie` `quality` key) bundles resolution+samples+denoise: preview
+  480x270/16spp, draft 960x540/32spp, final 1280x720/128spp. Explicit
+  width/height/samples override a preset. `--preview` remains the legacy
+  480x270/16spp flag. For animation at preview/draft spp use
+  `--seed-mode stable` (same seed every frame) to avoid temporal noise
+  boiling; `temporal` (default) decorrelates noise per frame. Measured
+  preset/sequence costs: docs/BENCHMARKS.md (`cargo run --release
+  --example bench`).
 - **Backends:** `cpu` (deterministic path tracer, default), `raster` (fast
   CPU rasterizer, lighting differs from path tracer — framing/blocking
   preview, not look-development), `gpu` / `gpu-raster` (headless wgpu;

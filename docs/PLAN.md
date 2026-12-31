@@ -203,7 +203,17 @@ emissive meshes group into one area-sampled mesh light on CPU (GPU
 still expands per-triangle internally); documentation truth pass
 (RIS not ReSTIR, stylised sky, GPU software-fallback behaviour);
 `render_frames` empty range is a typed error, not a panic. Verified:
-131/131 workspace tests (release, `--locked`), fmt/clippy clean;
+131/131 workspace tests at Phase D (release, `--locked`), fmt/clippy clean;
 Cornell golden hash changed with grouped emitter sampling. CI workflow
 still needs the repo owner to add `.github/workflows/ci.yml` (the
 agent's GitHub app lacks workflows permission).
+
+Hardening step 1 (2027-01-01, no new features): render quality presets
+(preview/draft/final) across facade/CLI/MCP/movie DSL with explicit-flag
+override; `--seed-mode stable` against temporal boiling; sequence cache
+(static scenes compile+audit once, animated non-strict audits first frame
+only, strict still audits every frame); 6-scene exact-hash visual
+regression suite (`crates/umbra/tests/visual.rs`); benchmark harness
+(`--example bench`) + docs/BENCHMARKS.md baselines. Measured honestly:
+sequence cache is within noise on current scenes (PNG encode + raster
+render dominate), it removes the part-count-growing audit/compile term.

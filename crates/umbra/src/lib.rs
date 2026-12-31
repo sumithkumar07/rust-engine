@@ -120,6 +120,85 @@ pub struct SceneOptions {
     pub strict: bool,
 }
 
+/// Named render-quality preset (hardening step 1). A preset sets
+/// resolution, samples, and denoising as one documented bundle so an
+/// agent does not have to guess numbers; any explicit width/height/
+/// samples/`preview` override still wins over the preset.
+///
+/// - `Preview`: 480x270, 16 spp, denoise — fast iteration. Pair with
+///   `--backend raster` for ~20-60x faster look-dev on CPU machines.
+/// - `Draft` (alias `review`): 960x540, 32 spp, denoise — review cuts.
+/// - `Final`: 1280x720, 128 spp, denoise — delivery quality. Slow on
+///   CPU; prefer GPU backend where available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QualityPreset {
+    Preview,
+    Draft,
+    Final,
+}
+
+impl QualityPreset {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "preview" => Some(Self::Preview),
+            "draft" | "review" => Some(Self::Draft),
+            "final" => Some(Self::Final),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Draft => "draft",
+            Self::Final => "final",
+        }
+    }
+
+    /// (width, height, samples, denoise) for this preset.
+    pub fn settings(self) -> (u32, u32, u32, bool) {
+        match self {
+            Self::Preview => (480, 270, 16, true),
+            Self::Draft => (960, 540, 32, true),
+            Self::Final => (1280, 720, 128, true),
+        }
+    }
+}
+
+/// Per-frame RNG seed strategy for sequences.
+///
+/// - `Temporal` (default, historical): seed is hashed with the frame
+///   number, so noise is uncorrelated between frames. Correct for
+///   convergence, but at low spp the spatial denoiser output can
+///   visibly boil in animation.
+/// - `Stable`: the same base seed every frame. Noise pattern stays
+///   fixed in screen space, which reads as film grain instead of
+///   boiling and is far less distracting at preview/draft spp.
+///   Both modes are fully deterministic for a given scene+options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SeedMode {
+    #[default]
+    Temporal,
+    Stable,
+}
+
+impl SeedMode {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "temporal" => Some(Self::Temporal),
+            "stable" => Some(Self::Stable),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Temporal => "temporal",
+            Self::Stable => "stable",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RenderOptions {
     pub width: Option<u32>,
@@ -135,12 +214,23 @@ pub struct RenderOptions {
     pub denoise: bool,
     pub restir: bool,
     pub post_passes: Vec<String>,
+    /// Quality preset bundle; explicit fields above override it.
+    pub quality: Option<QualityPreset>,
+    /// Sequence seed strategy (see [`SeedMode`]).
+    pub seed_mode: SeedMode,
 }
 
 impl RenderOptions {
     pub fn preview() -> Self {
         Self {
             preview: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn quality(preset: QualityPreset) -> Self {
+        Self {
+            quality: Some(preset),
             ..Default::default()
         }
     }
@@ -341,6 +431,7 @@ pub fn render(
     let cam_name = active_camera_name(&graph);
     let reg = PluginRegistry::default();
     let mut first_scene: Option<CheckReport> = None;
+    let mut cache = SequenceCache::default();
     let (compiled, audit, fb, backend_name, duration_ms) = compile_and_render_step(
         &mut graph,
         frame,
@@ -350,6 +441,8 @@ pub fn render(
         render_opts,
         &reg,
         None,
+        &mut cache,
+        opts.strict,
     )?;
 
     let quality =
@@ -556,6 +649,7 @@ pub fn render_frames(
     let total_t0 = Instant::now();
     let mut entries = Vec::new();
     let mut first_scene: Option<CheckReport> = None;
+    let mut cache = SequenceCache::default();
     let mut total_rays = 0u64;
     let mut width = graph.render.width;
     let mut height = graph.render.height;
@@ -674,6 +768,8 @@ pub fn render_frames(
             render_opts,
             &reg,
             Some(&mut gpu_session),
+            &mut cache,
+            opts.strict,
         )?;
         if entries.is_empty() {
             width = compiled.render.width;
@@ -1056,6 +1152,7 @@ pub fn render_storyboard(
     let rows = count.div_ceil(columns);
 
     let mut first_scene: Option<CheckReport> = None;
+    let mut cache = SequenceCache::default();
     let mut tiles = Vec::with_capacity(sampled.len());
     let mut sheet_rgb: Vec<u8> = Vec::new();
     let mut tile_w = 0u32;
@@ -1080,6 +1177,8 @@ pub fn render_storyboard(
             render_opts,
             &reg,
             None,
+            &mut cache,
+            opts.strict,
         )?;
         if opts.strict {
             let errs = strict_spatial_diagnostics(&tile_audit);
@@ -1196,13 +1295,38 @@ fn build_sequence_graph(
     Ok((graph, diags))
 }
 
-fn temporal_seed(base_seed: u64, frame: f32) -> u64 {
-    if frame == 0.0 {
+fn frame_seed(base_seed: u64, frame: f32, mode: SeedMode) -> u64 {
+    // Stable: identical seed every frame (screen-space-fixed noise,
+    // no temporal boiling). Temporal: hash seed with frame (below).
+    if mode == SeedMode::Stable || frame == 0.0 {
         return base_seed;
     }
     let mut x = base_seed ^ (frame.to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x ^ (x >> 27)
+}
+
+/// Per-sequence cache (hardening step 1). The audit found sequences
+/// paying full compile+audit on every frame. Two safe reuses:
+/// - Static scene (no animations/emitters/track/dynamic physics):
+///   the compiled scene and audit are frame-invariant, so compile
+///   and audit once and reuse for every frame. Only the seed (and
+///   overlay timing) varies per frame.
+/// - Animated scene, non-strict: compile per frame (transforms move)
+///   but audit only the first frame; later frames reuse that audit
+///   for reporting. Strict mode always audits every frame, keeping
+///   the Phase D one-strict-contract guarantee exact.
+#[derive(Default)]
+struct SequenceCache {
+    static_compiled: Option<(CompiledScene, SpatialAudit)>,
+}
+
+fn scene_is_static(graph: &SceneGraph) -> bool {
+    graph.animations.is_empty()
+        && graph.emitters.is_empty()
+        && graph.nodes.iter().all(|n| {
+            n.track.is_none() && n.physics.mode != umbra_scene::physics::PhysicsMode::Dynamic
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1215,7 +1339,24 @@ fn compile_and_render_step(
     render_opts: &RenderOptions,
     reg: &PluginRegistry,
     gpu_session: GpuSessionArg<'_>,
+    cache: &mut SequenceCache,
+    strict: bool,
 ) -> Result<(CompiledScene, SpatialAudit, Framebuffer, &'static str, u64), UmbraError> {
+    if let Some((compiled, audit)) = &cache.static_compiled {
+        let (compiled, audit) = (compiled.clone(), audit.clone());
+        return render_compiled_step(
+            graph,
+            frame,
+            diags,
+            first_scene,
+            cam_name,
+            render_opts,
+            reg,
+            gpu_session,
+            compiled,
+            audit,
+        );
+    }
     evaluate_at_frame(graph, frame);
     let compiled = compile(graph).map_err(|errs| {
         diags.extend(errs);
@@ -1225,8 +1366,51 @@ fn compile_and_render_step(
             render: None,
         }
     })?;
-    let aspect = compiled.render.width as f32 / compiled.render.height.max(1) as f32;
-    let audit = audit_scene(&compiled, aspect);
+    let audit = if !strict {
+        match first_scene.as_ref() {
+            // Animated + non-strict: reuse first-frame audit (see cache doc).
+            Some(first) => first.audit.clone(),
+            None => audit_scene(
+                &compiled,
+                compiled.render.width as f32 / compiled.render.height.max(1) as f32,
+            ),
+        }
+    } else {
+        audit_scene(
+            &compiled,
+            compiled.render.width as f32 / compiled.render.height.max(1) as f32,
+        )
+    };
+    if scene_is_static(graph) {
+        cache.static_compiled = Some((compiled.clone(), audit.clone()));
+    }
+    render_compiled_step(
+        graph,
+        frame,
+        diags,
+        first_scene,
+        cam_name,
+        render_opts,
+        reg,
+        gpu_session,
+        compiled,
+        audit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_compiled_step(
+    graph: &mut SceneGraph,
+    frame: f32,
+    diags: &mut Vec<Diagnostic>,
+    first_scene: &mut Option<CheckReport>,
+    cam_name: &str,
+    render_opts: &RenderOptions,
+    reg: &PluginRegistry,
+    gpu_session: GpuSessionArg<'_>,
+    compiled: CompiledScene,
+    audit: SpatialAudit,
+) -> Result<(CompiledScene, SpatialAudit, Framebuffer, &'static str, u64), UmbraError> {
     if first_scene.is_none() {
         diags.extend(audit_warning_diagnostics(&audit));
         *first_scene = Some(CheckReport {
@@ -1299,20 +1483,21 @@ fn compile_and_render_step(
                     let mut sub_settings = sub_compiled.render.clone();
                     sub_settings.samples = spp_per_step;
                     sub_settings.denoise = false;
-                    sub_settings.seed = temporal_seed(sub_compiled.render.seed, frame)
-                        .wrapping_add((step as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+                    sub_settings.seed =
+                        frame_seed(sub_compiled.render.seed, frame, render_opts.seed_mode)
+                            .wrapping_add((step as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
                     sub_pairs.push((sub_compiled, sub_settings));
                 }
                 evaluate_at_frame(graph, frame);
             } else {
                 let mut single = compiled.render.clone();
-                single.seed = temporal_seed(single.seed, frame);
+                single.seed = frame_seed(single.seed, frame, render_opts.seed_mode);
                 sub_pairs.push((compiled.clone(), single));
             }
             let refs: Vec<(&CompiledScene, RenderSettings)> =
                 sub_pairs.iter().map(|(c, s)| (c, s.clone())).collect();
             let mut final_settings = compiled.render.clone();
-            final_settings.seed = temporal_seed(final_settings.seed, frame);
+            final_settings.seed = frame_seed(final_settings.seed, frame, render_opts.seed_mode);
             let res = match gpu_session {
                 Some(session) => session.render_frame(&refs, &final_settings),
                 None => GpuTemporalSession::render_stateless(&refs, &final_settings),
@@ -1346,7 +1531,7 @@ fn compile_and_render_step(
             let mut sub_settings = sub_compiled.render.clone();
             sub_settings.samples = spp_per_step;
             sub_settings.denoise = false;
-            sub_settings.seed = temporal_seed(sub_compiled.render.seed, frame)
+            sub_settings.seed = frame_seed(sub_compiled.render.seed, frame, render_opts.seed_mode)
                 .wrapping_add((step as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
             let (sub_accum, rays) = backend_impl
                 .render_linear(&sub_compiled, &sub_settings)
@@ -1386,7 +1571,7 @@ fn compile_and_render_step(
         )
     } else {
         let mut settings = compiled.render.clone();
-        settings.seed = temporal_seed(settings.seed, frame);
+        settings.seed = frame_seed(settings.seed, frame, render_opts.seed_mode);
         backend_impl.render(&compiled, &settings).map_err(|e| {
             map_render_err(e, diags);
             UmbraError::Render {
@@ -1881,6 +2066,14 @@ fn parse_source(source: &str) -> Result<umbra_dsl::Document, UmbraError> {
 }
 
 fn apply_render_options(opts: &RenderOptions, graph: &mut SceneGraph) {
+    // Preset first: explicit width/height/samples/preview below override it.
+    if let Some(preset) = opts.quality {
+        let (w, h, spp, denoise) = preset.settings();
+        graph.render.width = w;
+        graph.render.height = h;
+        graph.render.samples = spp;
+        graph.render.denoise = denoise;
+    }
     if opts.preview {
         graph.render.width = 480;
         graph.render.height = 270;

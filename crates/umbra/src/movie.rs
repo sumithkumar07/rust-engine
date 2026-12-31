@@ -442,6 +442,8 @@ pub struct MovieDsl {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub samples: Option<u32>,
+    pub quality: Option<crate::QualityPreset>,
+    pub seed_mode: Option<crate::SeedMode>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -621,6 +623,12 @@ impl MovieParser {
             other => Err(self.err("MOV011", format!("expected {what} string, found {other:?}"))),
         }
     }
+    fn expect_word(&mut self, what: &str) -> Result<String, UmbraError> {
+        match self.next() {
+            Some(Tok::Ident(s)) => Ok(s),
+            other => Err(self.err("MOV011", format!("expected {what} word, found {other:?}"))),
+        }
+    }
     fn expect_num(&mut self, what: &str) -> Result<f64, UmbraError> {
         match self.next() {
             Some(Tok::Num(n)) => Ok(n),
@@ -651,6 +659,7 @@ pub fn parse_movie(source: &str, base_dir: &Path) -> Result<MovieDsl, UmbraError
     let title = p.expect_str("movie title")?;
     p.expect(&Tok::LBrace)?;
     let (mut fps, mut width, mut height, mut samples) = (12u32, None, None, None);
+    let (mut quality, mut seed_mode) = (None, None);
     let mut shots: Vec<Shot> = Vec::new();
     let mut dialogue: Vec<DialogueLine> = Vec::new();
     let mut shot_start_frame: u64 = 0;
@@ -673,6 +682,20 @@ pub fn parse_movie(source: &str, base_dir: &Path) -> Result<MovieDsl, UmbraError
                     }
                     "samples" => {
                         samples = Some(p.expect_num("samples")? as u32);
+                        p.semi();
+                    }
+                    "quality" => {
+                        let name = p.expect_word("quality preset")?;
+                        quality = Some(crate::QualityPreset::from_name(&name).ok_or_else(|| {
+                            p.err("MOV014", format!("unknown quality preset '{name}' (preview, draft, final)"))
+                        })?);
+                        p.semi();
+                    }
+                    "seed_mode" => {
+                        let name = p.expect_word("seed mode")?;
+                        seed_mode = Some(crate::SeedMode::from_name(&name).ok_or_else(|| {
+                            p.err("MOV014", format!("unknown seed_mode '{name}' (temporal, stable)"))
+                        })?);
                         p.semi();
                     }
                     "shot" => {
@@ -751,7 +774,7 @@ pub fn parse_movie(source: &str, base_dir: &Path) -> Result<MovieDsl, UmbraError
                         return Err(p.err(
                             "MOV014",
                             format!(
-                                "unknown movie key '{other}' (fps, width, height, samples, shot)"
+                                "unknown movie key '{other}' (fps, width, height, samples, quality, seed_mode, shot)"
                             ),
                         ))
                     }
@@ -768,6 +791,8 @@ pub fn parse_movie(source: &str, base_dir: &Path) -> Result<MovieDsl, UmbraError
         width,
         height,
         samples,
+        quality,
+        seed_mode,
     })
 }
 
@@ -940,6 +965,12 @@ pub fn render_movie_dsl(
     }
     if ro.samples.is_none() {
         ro.samples = parsed.samples;
+    }
+    if ro.quality.is_none() {
+        ro.quality = parsed.quality;
+    }
+    if parsed.seed_mode.is_some() && ro.seed_mode == crate::SeedMode::default() {
+        ro.seed_mode = parsed.seed_mode.unwrap_or_default();
     }
     let work = out_mp4.with_extension("umbra-movie");
     let output = render_movie(&parsed.movie, opts, &ro, &work)?;

@@ -2,7 +2,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use umbra::{Backend, ExportFormat, RenderOptions, SceneOptions};
+use umbra::{Backend, ExportFormat, QualityPreset, RenderOptions, SceneOptions, SeedMode};
 
 use crate::report::{check_report_scene_json, diagnostics_json, err_to_report, quality_json};
 
@@ -175,6 +175,8 @@ fn tool_defs() -> Value {
                     "exposure": { "type": "number" },
                     "shutter": { "type": "number" },
                     "denoise": { "type": "boolean" },
+                    "quality": { "type": "string", "enum": ["preview", "draft", "final"] },
+                    "seed_mode": { "type": "string", "enum": ["temporal", "stable"] },
                     "strict": { "type": "boolean" }
                 }
             }
@@ -199,7 +201,9 @@ fn tool_defs() -> Value {
                     "exposure": { "type": "number" },
                     "shutter": { "type": "number" },
                     "fps": { "type": "integer" },
-                    "denoise": { "type": "boolean" }
+                    "denoise": { "type": "boolean" },
+                    "quality": { "type": "string", "enum": ["preview", "draft", "final"] },
+                    "seed_mode": { "type": "string", "enum": ["temporal", "stable"] }
                 }
             }
         },
@@ -224,6 +228,8 @@ fn tool_defs() -> Value {
                     "exposure": { "type": "number" },
                     "shutter": { "type": "number" },
                     "denoise": { "type": "boolean" },
+                    "quality": { "type": "string", "enum": ["preview", "draft", "final"] },
+                    "seed_mode": { "type": "string", "enum": ["temporal", "stable"] },
                     "strict": { "type": "boolean" }
                 }
             }
@@ -241,6 +247,8 @@ fn tool_defs() -> Value {
                     "height": { "type": "integer" },
                     "samples": { "type": "integer" },
                     "backend": { "type": "string", "enum": ["cpu", "gpu", "raster", "gpu-raster"] },
+                    "quality": { "type": "string", "enum": ["preview", "draft", "final"] },
+                    "seed_mode": { "type": "string", "enum": ["temporal", "stable"] },
                     "strict": { "type": "boolean" }
                 }
             }
@@ -626,7 +634,33 @@ fn parse_render_args(args: &Value) -> Result<RenderOptions, (bool, Value)> {
         },
         None => None,
     };
+    let quality = match args.get("quality").and_then(Value::as_str) {
+        Some(q) => match QualityPreset::from_name(q) {
+            Some(p) => Some(p),
+            None => {
+                return Err((
+                    true,
+                    json!({ "error": format!("unknown quality preset '{q}' (preview, draft, final)") }),
+                ));
+            }
+        },
+        None => None,
+    };
+    let seed_mode = match args.get("seed_mode").and_then(Value::as_str) {
+        Some(m) => match SeedMode::from_name(m) {
+            Some(v) => v,
+            None => {
+                return Err((
+                    true,
+                    json!({ "error": format!("unknown seed_mode '{m}' (temporal, stable)") }),
+                ));
+            }
+        },
+        None => SeedMode::default(),
+    };
     Ok(RenderOptions {
+        quality,
+        seed_mode,
         width: args.get("width").and_then(Value::as_u64).map(|v| v as u32),
         height: args.get("height").and_then(Value::as_u64).map(|v| v as u32),
         samples: args

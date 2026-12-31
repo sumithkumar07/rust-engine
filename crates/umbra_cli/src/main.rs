@@ -9,7 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use umbra::{
-    dsl_spec_text, Backend, Diagnostic, ExportFormat, RenderOptions, SceneOptions, Span, Tonemap,
+    dsl_spec_text, Backend, Diagnostic, ExportFormat, QualityPreset, RenderOptions, SceneOptions,
+    SeedMode, Span, Tonemap,
 };
 
 use report::{
@@ -56,6 +57,12 @@ struct Cli {
     /// Fast preview preset (480x270 at 16 samples/pixel, outputs preview.png by default)
     #[arg(long, global = true)]
     preview: bool,
+    /// Render quality preset: preview (480x270/16spp), draft (960x540/32spp), final (1280x720/128spp); all denoised, explicit --width/--height/--samples override
+    #[arg(long, global = true)]
+    quality: Option<String>,
+    /// Sequence seed strategy: temporal (default, uncorrelated noise) or stable (same seed every frame, no boiling)
+    #[arg(long = "seed-mode", global = true)]
+    seed_mode: Option<String>,
     /// Render backend: cpu, gpu, raster, or gpu-raster
     #[arg(long, global = true)]
     backend: Option<String>,
@@ -380,6 +387,36 @@ fn run(cli: &Cli) -> (i32, Value) {
         None
     };
 
+    let quality_opt = if let Some(q) = &cli.quality {
+        match QualityPreset::from_name(q) {
+            Some(p) => Some(p),
+            None => {
+                let d = Diagnostic::error(
+                    "RND001",
+                    format!("unknown quality preset '{q}' (expected preview, draft, final)"),
+                    Span::default(),
+                );
+                return (5, report(cmd, &input, "error", 5, &[d], None, None));
+            }
+        }
+    } else {
+        None
+    };
+    let seed_mode_opt = if let Some(m) = &cli.seed_mode {
+        match SeedMode::from_name(m) {
+            Some(v) => v,
+            None => {
+                let d = Diagnostic::error(
+                    "RND001",
+                    format!("unknown seed mode '{m}' (expected temporal, stable)"),
+                    Span::default(),
+                );
+                return (5, report(cmd, &input, "error", 5, &[d], None, None));
+            }
+        }
+    } else {
+        SeedMode::default()
+    };
     let tonemap_opt = if let Some(t) = &cli.tonemap {
         match Tonemap::from_name(t) {
             Some(tm) => Some(tm),
@@ -420,6 +457,8 @@ fn run(cli: &Cli) -> (i32, Value) {
         denoise: cli.denoise,
         restir: cli.restir,
         post_passes: cli.post_pass.clone(),
+        quality: quality_opt,
+        seed_mode: seed_mode_opt,
     };
 
     if let Some((start_frame, end_frame)) = frame_range {
@@ -821,6 +860,8 @@ fn run_batch(cli: &Cli, files: &[PathBuf], out_dir: &Path) -> (i32, Value) {
             width: cli.width,
             height: cli.height,
             preview: cli.preview,
+            quality: cli.quality.clone(),
+            seed_mode: cli.seed_mode.clone(),
             backend: cli.backend.clone(),
             tonemap: cli.tonemap.clone(),
             denoise: cli.denoise,
@@ -874,6 +915,12 @@ fn run_movie(cli: &Cli, file: &Path, explicit_output: Option<&PathBuf>) -> (i32,
         seed: cli.seed,
         backend: cli.backend.as_deref().and_then(Backend::from_name),
         denoise: true,
+        quality: cli.quality.as_deref().and_then(QualityPreset::from_name),
+        seed_mode: cli
+            .seed_mode
+            .as_deref()
+            .and_then(SeedMode::from_name)
+            .unwrap_or_default(),
         ..Default::default()
     };
     match umbra::render_movie_dsl(file, &out, &opts, &render_opts) {

@@ -363,6 +363,15 @@ fn parse_worker_render_opts(
         denoise: req.get("denoise").and_then(Value::as_bool).unwrap_or(false),
         restir: req.get("restir").and_then(Value::as_bool).unwrap_or(false),
         post_passes: Vec::new(),
+        quality: req
+            .get("quality")
+            .and_then(Value::as_str)
+            .and_then(umbra::QualityPreset::from_name),
+        seed_mode: req
+            .get("seed_mode")
+            .and_then(Value::as_str)
+            .and_then(umbra::SeedMode::from_name)
+            .unwrap_or_default(),
     })
 }
 
