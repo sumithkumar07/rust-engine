@@ -13,8 +13,8 @@ Binary: `umbra` (crate `umbra_cli`). Stable contract version: `umbra/report/v1`.
 | `umbra export <file.umbra> --format glb\|obj\|stl\|3mf\|usda\|ply\|fbx\|usdc\|abc -o out.glb [--scene] [--json]` | Compile scene and write interchange file (`usdc`/`abc` are Umbra-specific container subsets; `glb`/`obj`/`stl`/`3mf`/`usda`/`ply`/`fbx` target standard open formats) |
 | `umbra pack <file.umbra> [-o out.upkg] [--json]` | Bundle script + referenced assets + SHA-256 `umbra_manifest.json` |
 | `umbra batch <a.umbra> <b.umbra> -o out_dir [--json]` | Deterministically render multiple scenes in one batch |
-| `umbra mcp` | Run slim stdio JSON-RPC 2.0 MCP server (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_export`) |
-| `umbra worker` | Run persistent JSON-lines warm worker keeping the `wgpu` device/pipelines hot across requests |
+| `umbra mcp` | Run slim stdio JSON-RPC 2.0 MCP server (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_render_sequence`, `umbra_storyboard`, `umbra_export`) |
+| `umbra worker` | Run persistent JSON-lines warm worker keeping the `wgpu` device, pipelines, and BLAS caches hot across requests |
 
 ### Common flags
 - `--json`: machine-readable single JSON object on **stdout**, nothing else. Human progress/diagnostics go to stderr.
@@ -30,7 +30,10 @@ Binary: `umbra` (crate `umbra_cli`). Stable contract version: `umbra/report/v1`.
 - `--denoise`: apply deterministic edge-preserving À-Trous denoising before tonemapping (`cpu` and `gpu`).
 - `--restir`: enable RIS / reservoir candidate resampling across multiple scene lights.
 - `--frame N`: evaluate keyframe animation at frame `N` before `check`, `info`, `export`, or single-frame `render`.
-- `--frames START:END`: render a deterministic frame sequence (up to `1000` frames; writes `<stem>_0000.png` or substitutes `{frame}` in `-o`) and report each frame in `render.frames`.
+- `--frames START:END`: render a deterministic frame sequence (up to `1000` frames; writes `<stem>_0000.png`, substitutes `{frame}` in `-o`, or encodes `-o movie.mp4` when `ffmpeg` is on PATH) and report each frame in `render.frames`.
+- `--storyboard COUNT`: with `--frames START:END`, sample `COUNT` (`1..=64`) frames evenly into one labeled contact-sheet PNG (`render.columns`, `render.rows`, `render.tiles`).
+- `--shutter VAL`: shutter duration in frames (`0.0..=1.0`, default `0.0`) for sub-frame camera/object/light motion blur (`render`, `--frame`, `--frames`, `--storyboard`).
+- `--fps N`: frame rate (`1..=120`, default `24`) for `.mp4` sequence video encoding.
 - `--verbose`: debug logging to stderr.
 - `--schema`: print the JSON report schema version and exit.
 

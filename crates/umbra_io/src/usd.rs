@@ -405,6 +405,7 @@ fn parse_usdc(bytes: &[u8]) -> Result<ImportedAsset, IoError> {
             metallic,
             roughness,
             emission,
+            ..Default::default()
         });
     }
     if materials.is_empty() {
@@ -550,11 +551,7 @@ fn parse_usda(text: &str) -> Result<ImportedAsset, IoError> {
             let block = collect_brace_block(&lines, &mut i);
             let mut mat = ImportedMaterial {
                 name: mname.clone(),
-                base: Vec3::splat(0.8),
-                opacity: 1.0,
-                metallic: 0.0,
-                roughness: 0.5,
-                emission: Vec3::ZERO,
+                ..Default::default()
             };
             for bl in &block {
                 let bt = bl.trim();
@@ -746,14 +743,7 @@ fn parse_usda(text: &str) -> Result<ImportedAsset, IoError> {
 }
 
 fn default_mat() -> ImportedMaterial {
-    ImportedMaterial {
-        name: "default".into(),
-        base: Vec3::splat(0.8),
-        opacity: 1.0,
-        metallic: 0.0,
-        roughness: 0.5,
-        emission: Vec3::ZERO,
-    }
+    ImportedMaterial::default()
 }
 
 fn sanitize_ident(name: &str, idx: usize) -> String {

@@ -33,8 +33,12 @@ struct Params {
     restir_mode: u32,
     sample_start: u32,
     chunk_samples: u32,
-    pad_a: u32,
-    pad_b: u32,
+    ground_fade: f32,
+    tlas_node_count: u32,
+    tlas_node_offset: u32,
+    tlas_inst_offset: u32,
+    explicit_light_count: u32,
+    pad_d: u32,
 };
 
 struct BvhNode {
@@ -54,13 +58,28 @@ struct Tri {
     n0: vec3<f32>,
     emissive: u32,
     n1: vec3<f32>,
-    pad1: u32,
+    orig_tri_idx: u32,
     n2: vec3<f32>,
     pad2: u32,
     uv0: vec2<f32>,
     uv1: vec2<f32>,
     uv2: vec2<f32>,
     pad3: vec2<f32>,
+};
+
+struct WorldTri {
+    v0: vec3<f32>,
+    e1: vec3<f32>,
+    e2: vec3<f32>,
+    n0: vec3<f32>,
+    n1: vec3<f32>,
+    n2: vec3<f32>,
+    uv0: vec2<f32>,
+    uv1: vec2<f32>,
+    uv2: vec2<f32>,
+    mat_id: u32,
+    area: f32,
+    light_id: i32,
 };
 
 struct Material {
@@ -192,6 +211,11 @@ fn eval_physical_sky(dir: vec3<f32>, sun_dir: vec3<f32>, turbidity: f32) -> vec3
         sun_disk = vec3<f32>(14.0, 12.5, 9.5);
     }
     if d.y < 0.0 {
+        if params.ground_fade > 1e-4 {
+            let k = clamp(-d.y * 8.0, 0.0, 1.0);
+            let deep = vec3<f32>(0.14, 0.15, 0.17);
+            return haze * 0.85 * (1.0 - k) + deep * k;
+        }
         return vec3<f32>(0.08, 0.075, 0.07) * max(1.0 + d.y * 0.5, 0.2);
     }
     return max(rayleigh + sun_glow + sun_disk, vec3<f32>(0.0));
@@ -414,12 +438,65 @@ struct Hit {
     u: f32,
     v: f32,
     tri_id: u32,
+    inst_id: i32,
 };
 
-fn intersect_bvh(orig: vec3<f32>, dir: vec3<f32>, t_max: f32, hit: ptr<function, Hit>) -> bool {
-    if params.node_count == 0u {
-        return false;
+fn mul_mat4_point(r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, p: vec3<f32>) -> vec3<f32> {
+    let p4 = vec4<f32>(p, 1.0);
+    return vec3<f32>(dot(r0, p4), dot(r1, p4), dot(r2, p4));
+}
+
+fn mul_mat4_vec(r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(r0.xyz, v), dot(r1.xyz, v), dot(r2.xyz, v));
+}
+
+fn fetch_hit_tri(h: Hit) -> WorldTri {
+    let local = tris[h.tri_id];
+    if h.inst_id < 0 {
+        return WorldTri(
+            local.v0,
+            local.e1,
+            local.e2,
+            local.n0,
+            local.n1,
+            local.n2,
+            local.uv0,
+            local.uv1,
+            local.uv2,
+            local.mat_id,
+            local.area,
+            local.light_id,
+        );
     }
+    let ib = params.tlas_inst_offset + u32(h.inst_id) * 10u;
+    let m0 = scene_data[ib + 3u];
+    let m1 = scene_data[ib + 4u];
+    let m2 = scene_data[ib + 5u];
+    let nm0 = scene_data[ib + 6u];
+    let nm1 = scene_data[ib + 7u];
+    let nm2 = scene_data[ib + 8u];
+    let inst_meta = scene_data[ib + 9u];
+    let v0 = mul_mat4_point(m0, m1, m2, local.v0);
+    let e1 = mul_mat4_vec(m0, m1, m2, local.e1);
+    let e2 = mul_mat4_vec(m0, m1, m2, local.e2);
+    let n0 = safe_norm(mul_mat4_vec(nm0, nm1, nm2, local.n0), vec3<f32>(0.0, 1.0, 0.0));
+    let n1 = safe_norm(mul_mat4_vec(nm0, nm1, nm2, local.n1), vec3<f32>(0.0, 1.0, 0.0));
+    let n2 = safe_norm(mul_mat4_vec(nm0, nm1, nm2, local.n2), vec3<f32>(0.0, 1.0, 0.0));
+    let mat_id = bitcast<u32>(inst_meta.z);
+    let base_light = bitcast<i32>(inst_meta.w);
+    let light_id = select(-1, base_light + i32(local.orig_tri_idx), base_light >= 0);
+    let area = 0.5 * length(cross(e1, e2));
+    return WorldTri(v0, e1, e2, n0, n1, n2, local.uv0, local.uv1, local.uv2, mat_id, area, light_id);
+}
+
+fn intersect_blas(
+    root_node: u32,
+    orig: vec3<f32>,
+    dir: vec3<f32>,
+    t_max_in: f32,
+    inst_id: i32,
+    hit: ptr<function, Hit>,
+) -> bool {
     let inv_dir = vec3<f32>(
         select(1e12, 1.0 / dir.x, abs(dir.x) > 1e-12),
         select(1e12, 1.0 / dir.y, abs(dir.y) > 1e-12),
@@ -427,8 +504,8 @@ fn intersect_bvh(orig: vec3<f32>, dir: vec3<f32>, t_max: f32, hit: ptr<function,
     );
     var stack: array<u32, 64>;
     var sp: u32 = 1u;
-    stack[0] = 0u;
-    var limit = t_max;
+    stack[0] = root_node;
+    var limit = t_max_in;
     var found = false;
 
     loop {
@@ -468,6 +545,7 @@ fn intersect_bvh(orig: vec3<f32>, dir: vec3<f32>, t_max: f32, hit: ptr<function,
                     (*hit).u = u;
                     (*hit).v = v;
                     (*hit).tri_id = tid;
+                    (*hit).inst_id = inst_id;
                     found = true;
                 }
             }
@@ -475,6 +553,64 @@ fn intersect_bvh(orig: vec3<f32>, dir: vec3<f32>, t_max: f32, hit: ptr<function,
             stack[sp] = n.left_first;
             stack[sp + 1u] = n.left_first + 1u;
             sp += 2u;
+        }
+    }
+    return found;
+}
+
+fn intersect_bvh(orig: vec3<f32>, dir: vec3<f32>, t_max: f32, hit: ptr<function, Hit>) -> bool {
+    if params.tlas_node_count == 0u {
+        if params.node_count == 0u {
+            return false;
+        }
+        return intersect_blas(0u, orig, dir, t_max, -1, hit);
+    }
+    let inv_dir = vec3<f32>(
+        select(1e12, 1.0 / dir.x, abs(dir.x) > 1e-12),
+        select(1e12, 1.0 / dir.y, abs(dir.y) > 1e-12),
+        select(1e12, 1.0 / dir.z, abs(dir.z) > 1e-12)
+    );
+    var tstack: array<u32, 64>;
+    var tsp: u32 = 1u;
+    tstack[0] = 0u;
+    var limit = t_max;
+    var found = false;
+
+    loop {
+        if tsp == 0u {
+            break;
+        }
+        tsp -= 1u;
+        let tn_off = params.tlas_node_offset + tstack[tsp] * 2u;
+        let v0 = scene_data[tn_off];
+        let v1 = scene_data[tn_off + 1u];
+        if !aabb_hit(v0.xyz, v1.xyz, orig, inv_dir, limit) {
+            continue;
+        }
+        let left_first = bitcast<u32>(v0.w);
+        let count = bitcast<u32>(v1.w);
+        if count > 0u {
+            for (var k = 0u; k < count; k += 1u) {
+                let inst_id = left_first + k;
+                let ib = params.tlas_inst_offset + inst_id * 10u;
+                let inv0 = scene_data[ib];
+                let inv1 = scene_data[ib + 1u];
+                let inv2 = scene_data[ib + 2u];
+                let inst_meta = scene_data[ib + 9u];
+                let blas_node_off = bitcast<u32>(inst_meta.x);
+                let lorig = mul_mat4_point(inv0, inv1, inv2, orig);
+                let ldir = mul_mat4_vec(inv0, inv1, inv2, dir);
+                var cand: Hit;
+                if intersect_blas(blas_node_off, lorig, ldir, limit, i32(inst_id), &cand) {
+                    limit = cand.t;
+                    *hit = cand;
+                    found = true;
+                }
+            }
+        } else if tsp + 2u < 64u {
+            tstack[tsp] = left_first;
+            tstack[tsp + 1u] = left_first + 1u;
+            tsp += 2u;
         }
     }
     return found;
@@ -569,18 +705,47 @@ fn eval_bsdf_rgb(wo: vec3<f32>, wi: vec3<f32>, n: vec3<f32>, bsdf: Bsdf) -> vec4
     return vec4<f32>(val, pdf);
 }
 
+fn surface_opacity(m: Material, uv: vec2<f32>, p: vec3<f32>, gn_raw: vec3<f32>) -> f32 {
+    var alpha = m.opacity;
+    if m.trans_flags.y >= 0.0 {
+        alpha *= sample_tex(i32(m.trans_flags.y), uv).w;
+    }
+    alpha = clamp(alpha, 0.0, 1.0);
+    if params.ground_fade > 1e-4 && abs(p.y) < 0.05 && abs(gn_raw.y) > 0.92 {
+        let fade_r = params.ground_fade;
+        let r = length(vec2<f32>(p.x, p.z));
+        let r0 = fade_r * 0.55;
+        if r > r0 {
+            let t = clamp((r - r0) / max(fade_r - r0, 1e-4), 0.0, 1.0);
+            let s = t * t * (3.0 - 2.0 * t);
+            alpha *= 1.0 - s;
+        }
+    }
+    return alpha;
+}
+
 fn shadow_transmittance(orig_in: vec3<f32>, wi: vec3<f32>, max_dist_in: f32) -> vec3<f32> {
     var orig = orig_in;
     var max_d = max_dist_in;
     var trans = vec3<f32>(1.0);
-    for (var step_i = 0u; step_i < 4u; step_i += 1u) {
+    for (var step_i = 0u; step_i < 8u; step_i += 1u) {
         var h: Hit;
         if !intersect_bvh(orig, wi, max_d, &h) {
             return trans;
         }
-        let m = load_mat(tris[h.tri_id].mat_id);
-        if m.trans_flags.x > 0.5 && m.rough_metal_cc_ccr.y < 0.1 {
-            trans *= m.base * m.trans_flags.x;
+        let tri = fetch_hit_tri(h);
+        let m = load_mat(tri.mat_id);
+        let uv = tri.uv0 * (1.0 - h.u - h.v) + tri.uv1 * h.u + tri.uv2 * h.v;
+        let hp = orig + wi * h.t;
+        let h_gn = safe_norm(cross(tri.e1, tri.e2), vec3<f32>(0.0, 1.0, 0.0));
+        let alpha = surface_opacity(m, uv, hp, h_gn);
+        let is_glass = m.trans_flags.x > 0.5 && m.rough_metal_cc_ccr.y < 0.1;
+        if alpha < 0.9999 || is_glass {
+            var step_t = vec3<f32>(max(0.0, 1.0 - alpha));
+            if is_glass {
+                step_t += m.base * (m.trans_flags.x * alpha);
+            }
+            trans *= step_t;
             if max(trans.x, max(trans.y, trans.z)) < 1e-4 {
                 return vec3<f32>(0.0);
             }
@@ -725,7 +890,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         for (var bounce = 0u; bounce <= params.max_bounces; bounce += 1u) {
             var hit: Hit;
-            let has_hit = intersect_bvh(orig, dir, 1e30, &hit);
+            var has_hit = false;
+            for (var alpha_skip = 0u; alpha_skip < 8u; alpha_skip += 1u) {
+                if !intersect_bvh(orig, dir, 1e30, &hit) {
+                    has_hit = false;
+                    break;
+                }
+                let tri_h = fetch_hit_tri(hit);
+                let mat_h = load_mat(tri_h.mat_id);
+                if mat_h.opacity < 0.9999 || mat_h.trans_flags.y >= 0.0 || params.ground_fade > 1e-4 {
+                    let hp = orig + dir * hit.t;
+                    let h_gn = safe_norm(cross(tri_h.e1, tri_h.e2), vec3<f32>(0.0, 1.0, 0.0));
+                    let h_uv = tri_h.uv0 * (1.0 - hit.u - hit.v) + tri_h.uv1 * hit.u + tri_h.uv2 * hit.v;
+                    let alpha = surface_opacity(mat_h, h_uv, hp, h_gn);
+                    if alpha < 0.9999 && pcg_next(&rng) > alpha {
+                        orig = hp + dir * 2e-4;
+                        continue;
+                    }
+                }
+                has_hit = true;
+                break;
+            }
             if params.fog_density > 1e-6 {
                 let sig = params.fog_density;
                 let hit_dist = select(50.0, hit.t, has_hit);
@@ -767,7 +952,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 rad += throughput * bg;
                 break;
             }
-            let tri = tris[hit.tri_id];
+            let tri = fetch_hit_tri(hit);
             let mat = load_mat(tri.mat_id);
             let p = orig + dir * hit.t;
             let gn_raw = safe_norm(cross(tri.e1, tri.e2), vec3<f32>(0.0, 1.0, 0.0));
@@ -896,12 +1081,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let origin_off = p + sn * 1e-4;
             if params.light_count > 0u {
                 if params.restir_mode != 0u && params.light_count > 1u {
-                    let m = min(params.light_count, 6u);
+                    let m = min(params.light_count, 8u);
+                    let exp_n = params.explicit_light_count;
+                    let has_split = exp_n > 0u && exp_n < params.light_count;
                     var w_sum = 0.0;
                     var sel_idx = 0u;
                     var sel_target = 0.0;
                     for (var k = 0u; k < m; k += 1u) {
-                        let ci = u32(pcg_next(&rng) * f32(params.light_count)) % params.light_count;
+                        var ci = 0u;
+                        var inv_q = f32(params.light_count);
+                        if has_split {
+                            if pcg_next(&rng) < 0.5 {
+                                ci = u32(pcg_next(&rng) * f32(exp_n)) % exp_n;
+                                inv_q = 2.0 * f32(exp_n);
+                            } else {
+                                let tri_n = params.light_count - exp_n;
+                                ci = exp_n + (u32(pcg_next(&rng) * f32(tri_n)) % tri_n);
+                                inv_q = 2.0 * f32(tri_n);
+                            }
+                        } else {
+                            ci = u32(pcg_next(&rng) * f32(params.light_count)) % params.light_count;
+                        }
                         let lt = load_light(ci);
                         let kind = u32(lt.kind_pos.x + 0.5);
                         var to_l = safe_norm(lt.kind_pos.yzw - origin_off, vec3<f32>(0.0, 1.0, 0.0));
@@ -912,9 +1112,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                             dist2 = 1.0;
                         }
                         let cos_ci = max(dot(sn, to_l), 0.0);
-                        let rad_c = lt.color_area.xyz;
+                        let area_scale = select(max(lt.dir_power.w, 1e-6), 1.0, kind >= 3u);
+                        let rad_c = lt.color_area.xyz * area_scale;
                         let p_hat = max((rad_c.x + rad_c.y + rad_c.z) * cos_ci / dist2, 1e-6);
-                        let w_cand = p_hat * f32(params.light_count);
+                        let w_cand = p_hat * inv_q;
                         w_sum += w_cand;
                         if pcg_next(&rng) * w_sum < w_cand {
                             sel_idx = ci;

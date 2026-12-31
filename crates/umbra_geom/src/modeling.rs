@@ -532,3 +532,590 @@ fn append_transformed(dst: &mut Mesh, src: &Mesh, m: Mat4, flip_winding: bool) {
         }
     }
 }
+
+/// Applies `levels` (clamped to `1..=3`) of Catmull-Clark surface subdivision, preserving watertightness.
+pub fn subdiv_mesh(mesh: &Mesh, levels: u32) -> Mesh {
+    if mesh.indices.len() < 3 || levels == 0 {
+        return mesh.clone();
+    }
+    let steps = levels.clamp(1, 3);
+
+    // Build canonical welded vertex topology so split-normal boxes subdivide smoothly without seams.
+    let inv = 1e5_f32;
+    let mut v_map: BTreeMap<[i64; 3], usize> = BTreeMap::new();
+    let mut pos: Vec<Vec3> = Vec::new();
+    let mut uvs: Vec<Vec2> = Vec::new();
+    let mut remap = Vec::with_capacity(mesh.positions.len());
+    for (i, &p) in mesh.positions.iter().enumerate() {
+        let key = [
+            (p.x * inv).round() as i64,
+            (p.y * inv).round() as i64,
+            (p.z * inv).round() as i64,
+        ];
+        if let Some(&id) = v_map.get(&key) {
+            remap.push(id);
+        } else {
+            let id = pos.len();
+            pos.push(p);
+            uvs.push(mesh.uvs.get(i).copied().unwrap_or(Vec2::new(0.0, 0.0)));
+            v_map.insert(key, id);
+            remap.push(id);
+        }
+    }
+
+    let mut tris: Vec<[usize; 3]> = Vec::new();
+    let mut tri_norms: Vec<Vec3> = Vec::new();
+    for t in mesh.indices.as_chunks::<3>().0 {
+        let a = remap[t[0] as usize];
+        let b = remap[t[1] as usize];
+        let c = remap[t[2] as usize];
+        if a == b || b == c || c == a {
+            continue;
+        }
+        let cross = (pos[b] - pos[a]).cross(pos[c] - pos[a]);
+        let area2 = cross.length();
+        if area2 < 1e-10 {
+            continue;
+        }
+        tris.push([a, b, c]);
+        tri_norms.push(cross / area2);
+    }
+    if tris.is_empty() {
+        return mesh.clone();
+    }
+
+    // Merge coplanar triangle pairs sharing a diagonal into quads before Catmull-Clark.
+    let mut dir_edge_tri: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for (ti, t) in tris.iter().enumerate() {
+        for k in 0..3 {
+            dir_edge_tri.insert((t[k], t[(k + 1) % 3]), ti);
+        }
+    }
+    let mut used = vec![false; tris.len()];
+    let mut faces: Vec<Vec<usize>> = Vec::new();
+    for ti in 0..tris.len() {
+        if used[ti] {
+            continue;
+        }
+        let t = tris[ti];
+        let mut merged = false;
+        for k in 0..3 {
+            let u = t[k];
+            let v = t[(k + 1) % 3];
+            let opp0 = t[(k + 2) % 3];
+            if let Some(&other) = dir_edge_tri.get(&(v, u)) {
+                if other != ti && !used[other] && tri_norms[ti].dot(tri_norms[other]) > 0.999 {
+                    let to = tris[other];
+                    let Some(opp_pos) = to.iter().position(|&x| x != u && x != v) else {
+                        continue;
+                    };
+                    let opp1 = to[opp_pos];
+                    if opp1 == opp0 {
+                        continue;
+                    }
+                    // Verify convex quad orientation in plane before accepting merge.
+                    let quad = [opp0, u, opp1, v];
+                    let n = tri_norms[ti];
+                    let convex = (0..4).all(|qi| {
+                        let p0 = pos[quad[qi]];
+                        let p1 = pos[quad[(qi + 1) % 4]];
+                        let p2 = pos[quad[(qi + 2) % 4]];
+                        (p1 - p0).cross(p2 - p1).dot(n) > 1e-8
+                    });
+                    if convex {
+                        used[ti] = true;
+                        used[other] = true;
+                        faces.push(quad.to_vec());
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !merged {
+            used[ti] = true;
+            faces.push(t.to_vec());
+        }
+    }
+
+    for _ in 0..steps {
+        let mut face_pts = Vec::with_capacity(faces.len());
+        let mut face_uvs = Vec::with_capacity(faces.len());
+        let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); pos.len()];
+        let mut edge_faces: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        let mut vert_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); pos.len()];
+
+        for (fi, f) in faces.iter().enumerate() {
+            let mut sum_p = Vec3::ZERO;
+            let mut sum_uv = Vec2::new(0.0, 0.0);
+            let k = f.len() as f32;
+            for i in 0..f.len() {
+                let u = f[i];
+                let v = f[(i + 1) % f.len()];
+                sum_p += pos[u];
+                sum_uv = Vec2::new(sum_uv.x + uvs[u].x, sum_uv.y + uvs[u].y);
+                vert_faces[u].push(fi);
+                let ek = if u < v { (u, v) } else { (v, u) };
+                edge_faces.entry(ek).or_default().push(fi);
+            }
+            face_pts.push(sum_p * (1.0 / k));
+            face_uvs.push(Vec2::new(sum_uv.x / k, sum_uv.y / k));
+        }
+
+        let mut next_pos = Vec::with_capacity(pos.len() + faces.len() + edge_faces.len());
+        let mut next_uvs = Vec::with_capacity(next_pos.capacity());
+        next_pos.resize(pos.len(), Vec3::ZERO);
+        next_uvs.clone_from(&uvs);
+
+        let face_base = pos.len();
+        for i in 0..faces.len() {
+            next_pos.push(face_pts[i]);
+            next_uvs.push(face_uvs[i]);
+        }
+
+        let mut edge_pt_idx: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut is_boundary = vec![false; pos.len()];
+        let mut boundary_mids: Vec<Vec<Vec3>> = vec![Vec::new(); pos.len()];
+
+        for (&ek, adj) in &edge_faces {
+            vert_edges[ek.0].push(ek);
+            vert_edges[ek.1].push(ek);
+            let mid = (pos[ek.0] + pos[ek.1]) * 0.5;
+            let mid_uv = Vec2::new(
+                (uvs[ek.0].x + uvs[ek.1].x) * 0.5,
+                (uvs[ek.0].y + uvs[ek.1].y) * 0.5,
+            );
+            let ep = if adj.len() == 2 {
+                (pos[ek.0] + pos[ek.1] + face_pts[adj[0]] + face_pts[adj[1]]) * 0.25
+            } else {
+                is_boundary[ek.0] = true;
+                is_boundary[ek.1] = true;
+                boundary_mids[ek.0].push(mid);
+                boundary_mids[ek.1].push(mid);
+                mid
+            };
+            let idx = next_pos.len();
+            next_pos.push(ep);
+            next_uvs.push(mid_uv);
+            edge_pt_idx.insert(ek, idx);
+        }
+
+        for vi in 0..pos.len() {
+            if is_boundary[vi] {
+                let m = boundary_mids[vi].len();
+                next_pos[vi] = if m == 0 {
+                    pos[vi]
+                } else {
+                    let avg_m = boundary_mids[vi]
+                        .iter()
+                        .copied()
+                        .fold(Vec3::ZERO, |a, b| a + b)
+                        * (1.0 / m as f32);
+                    pos[vi] * 0.5 + avg_m * 0.5
+                };
+                continue;
+            }
+            let n = vert_faces[vi].len();
+            let ne = vert_edges[vi].len();
+            if n < 3 || ne == 0 {
+                next_pos[vi] = pos[vi];
+                continue;
+            }
+            let f_avg = vert_faces[vi]
+                .iter()
+                .map(|&fi| face_pts[fi])
+                .fold(Vec3::ZERO, |a, b| a + b)
+                * (1.0 / n as f32);
+            let r_avg = vert_edges[vi]
+                .iter()
+                .map(|&(u, v)| (pos[u] + pos[v]) * 0.5)
+                .fold(Vec3::ZERO, |a, b| a + b)
+                * (1.0 / ne as f32);
+            next_pos[vi] = (f_avg + r_avg * 2.0 + pos[vi] * (n as f32 - 3.0)) * (1.0 / n as f32);
+        }
+
+        let mut next_faces = Vec::with_capacity(faces.len() * 4);
+        for (fi, f) in faces.iter().enumerate() {
+            let fp = face_base + fi;
+            let k = f.len();
+            for i in 0..k {
+                let v = f[i];
+                let vp = f[(i + k - 1) % k];
+                let vn = f[(i + 1) % k];
+                let ek_next = if v < vn { (v, vn) } else { (vn, v) };
+                let ek_prev = if v < vp { (v, vp) } else { (vp, v) };
+                next_faces.push(vec![v, edge_pt_idx[&ek_next], fp, edge_pt_idx[&ek_prev]]);
+            }
+        }
+        pos = next_pos;
+        uvs = next_uvs;
+        faces = next_faces;
+    }
+
+    let mut out = Mesh {
+        positions: pos,
+        normals: vec![Vec3::Y; faces.len()], // overwritten by recompute_vertex_normals
+        uvs,
+        indices: Vec::with_capacity(faces.len() * 6),
+    };
+    out.normals.resize(out.positions.len(), Vec3::Y);
+    for f in faces {
+        if f.len() == 4 {
+            let (a, b, c, d) = (f[0], f[1], f[2], f[3]);
+            let d_ac = (out.positions[a] - out.positions[c]).length_squared();
+            let d_bd = (out.positions[b] - out.positions[d]).length_squared();
+            if d_ac <= d_bd {
+                out.add_tri(a as u32, b as u32, c as u32);
+                out.add_tri(a as u32, c as u32, d as u32);
+            } else {
+                out.add_tri(b as u32, c as u32, d as u32);
+                out.add_tri(b as u32, d as u32, a as u32);
+            }
+        } else {
+            for k in 1..f.len().saturating_sub(1) {
+                out.add_tri(f[0] as u32, f[k] as u32, f[k + 1] as u32);
+            }
+        }
+    }
+    recompute_vertex_normals(&mut out);
+    out
+}
+
+fn catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    ((p1 * 2.0)
+        + (p2 - p0) * t
+        + (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2
+        + (-p0 + p1 * 3.0 - p2 * 3.0 + p3) * t3)
+        * 0.5
+}
+
+/// Sweeps a watertight capped circular tube of `radius` along a 3D Catmull-Rom spline through `control_pts`.
+pub fn sweep_spline_tube(
+    radius: f32,
+    control_pts: &[Vec3],
+    path_steps: u32,
+    radial_segs: u32,
+) -> Mesh {
+    let mut pts: Vec<Vec3> = Vec::with_capacity(control_pts.len());
+    for &p in control_pts {
+        if pts
+            .last()
+            .is_none_or(|prev| (*prev - p).length_squared() > 1e-8)
+        {
+            pts.push(p);
+        }
+    }
+    if pts.len() < 2 || radius <= 1e-6 {
+        return Mesh::default();
+    }
+    let steps = path_steps.clamp(4, 128) as usize;
+    let rseg = radial_segs.clamp(6, 48) as usize;
+
+    let mut spine = Vec::with_capacity(steps + 1);
+    if pts.len() == 2 {
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            spine.push(pts[0] + (pts[1] - pts[0]) * t);
+        }
+    } else {
+        let m = pts.len();
+        let segs = m - 1;
+        for i in 0..=steps {
+            let u = (i as f32 / steps as f32) * segs as f32;
+            let seg = (u.floor() as usize).min(segs - 1);
+            let lt = (u - seg as f32).clamp(0.0, 1.0);
+            let p1 = pts[seg];
+            let p2 = pts[seg + 1];
+            let p0 = if seg == 0 {
+                p1 * 2.0 - p2
+            } else {
+                pts[seg - 1]
+            };
+            let p3 = if seg + 2 >= m {
+                p2 * 2.0 - p1
+            } else {
+                pts[seg + 2]
+            };
+            spine.push(catmull_rom(p0, p1, p2, p3, lt));
+        }
+    }
+
+    let mut mesh = Mesh::default();
+    let n_rings = spine.len();
+    let mut tangents = Vec::with_capacity(n_rings);
+    for i in 0..n_rings {
+        let dir = if i == 0 {
+            spine[1] - spine[0]
+        } else if i + 1 == n_rings {
+            spine[i] - spine[i - 1]
+        } else {
+            spine[i + 1] - spine[i - 1]
+        };
+        tangents.push(dir.normalize_or(Vec3::Y));
+    }
+
+    let mut normals = Vec::with_capacity(n_rings);
+    let onb0 = umbra_math::Onb::from_normal(tangents[0]);
+    let mut cur_n = onb0.tangent;
+    normals.push(cur_n);
+    for i in 1..n_rings {
+        let t_prev = tangents[i - 1];
+        let t_cur = tangents[i];
+        let axis = t_prev.cross(t_cur);
+        if axis.length_squared() > 1e-10 {
+            let cos_a = t_prev.dot(t_cur).clamp(-1.0, 1.0);
+            let q = Quat::from_axis_angle(axis.normalize(), cos_a.acos());
+            cur_n = q.to_mat4().transform_vec(cur_n);
+        }
+        cur_n = (cur_n - t_cur * cur_n.dot(t_cur)).normalize_or(cur_n);
+        normals.push(cur_n);
+    }
+
+    let mut rings: Vec<Vec<u32>> = Vec::with_capacity(n_rings);
+    for i in 0..n_rings {
+        let t = tangents[i];
+        let n = normals[i];
+        let b = t.cross(n).normalize_or(Vec3::Z);
+        let v_uv = i as f32 / (n_rings - 1) as f32;
+        let mut ring = Vec::with_capacity(rseg);
+        for s in 0..rseg {
+            let ang = 2.0 * std::f32::consts::PI * (s as f32 / rseg as f32);
+            let (sa, ca) = ang.sin_cos();
+            let rad_dir = (n * ca + b * sa).normalize();
+            let pos = spine[i] + rad_dir * radius;
+            let u_uv = s as f32 / rseg as f32;
+            ring.push(mesh.add_vertex(pos, rad_dir, Vec2::new(u_uv, v_uv)));
+        }
+        rings.push(ring);
+    }
+
+    for i in 0..(n_rings - 1) {
+        for s in 0..rseg {
+            let ns = (s + 1) % rseg;
+            let a = rings[i][s];
+            let b = rings[i][ns];
+            let c = rings[i + 1][ns];
+            let d = rings[i + 1][s];
+            mesh.add_tri(a, b, c);
+            mesh.add_tri(a, c, d);
+        }
+    }
+
+    // Closed manifold start & end caps with distinct normal vertices.
+    let n0 = -tangents[0];
+    let c0 = mesh.add_vertex(spine[0], n0, Vec2::new(0.5, 0.0));
+    let mut cap0 = Vec::with_capacity(rseg);
+    for s in 0..rseg {
+        let pos = mesh.positions[rings[0][s] as usize];
+        cap0.push(mesh.add_vertex(pos, n0, Vec2::new(s as f32 / rseg as f32, 0.0)));
+    }
+    for s in 0..rseg {
+        let ns = (s + 1) % rseg;
+        mesh.add_tri(c0, cap0[ns], cap0[s]);
+    }
+
+    let last = n_rings - 1;
+    let n1 = tangents[last];
+    let c1 = mesh.add_vertex(spine[last], n1, Vec2::new(0.5, 1.0));
+    let mut cap1 = Vec::with_capacity(rseg);
+    for s in 0..rseg {
+        let pos = mesh.positions[rings[last][s] as usize];
+        cap1.push(mesh.add_vertex(pos, n1, Vec2::new(s as f32 / rseg as f32, 1.0)));
+    }
+    for s in 0..rseg {
+        let ns = (s + 1) % rseg;
+        mesh.add_tri(c1, cap1[s], cap1[ns]);
+    }
+
+    mesh
+}
+
+/// Linearly tapers X and Z coordinates from 1.0 at the mesh's base Y up to `top_scale` at its top Y.
+pub fn taper_mesh(mesh: &Mesh, top_scale: f32) -> Mesh {
+    let mut out = mesh.clone();
+    let bounds = out.bounds();
+    let span_y = bounds.max.y - bounds.min.y;
+    if span_y <= 1e-5 {
+        return out;
+    }
+    let scale_end = top_scale.clamp(0.05, 4.0);
+    for p in &mut out.positions {
+        let t = ((p.y - bounds.min.y) / span_y).clamp(0.0, 1.0);
+        let s = 1.0 + (scale_end - 1.0) * t;
+        p.x *= s;
+        p.z *= s;
+    }
+    recompute_vertex_normals(&mut out);
+    out
+}
+
+fn slice_mesh_at_y(mesh: &Mesh, y_cut: f32) -> Mesh {
+    const INV_Q: f32 = 1e5;
+    let quant = |p: Vec3| -> [i64; 3] {
+        [
+            (p.x * INV_Q).round() as i64,
+            (p.y * INV_Q).round() as i64,
+            (p.z * INV_Q).round() as i64,
+        ]
+    };
+    let mut out = Mesh {
+        positions: mesh.positions.clone(),
+        normals: mesh.normals.clone(),
+        uvs: mesh.uvs.clone(),
+        indices: Vec::with_capacity(mesh.indices.len() + 32),
+    };
+    let mut cut_verts: BTreeMap<([i64; 3], [i64; 3]), u32> = BTreeMap::new();
+    let mut edge_cut = |ia: u32, ib: u32, dst: &mut Mesh| -> u32 {
+        let pa = mesh.positions[ia as usize];
+        let pb = mesh.positions[ib as usize];
+        let qa = quant(pa);
+        let qb = quant(pb);
+        let (lo_i, hi_i, key) = if qa <= qb {
+            (ia as usize, ib as usize, (qa, qb))
+        } else {
+            (ib as usize, ia as usize, (qb, qa))
+        };
+        if let Some(&vid) = cut_verts.get(&key) {
+            return vid;
+        }
+        let plo = mesh.positions[lo_i];
+        let phi = mesh.positions[hi_i];
+        let dy = phi.y - plo.y;
+        let t = if dy.abs() > 1e-7 {
+            ((y_cut - plo.y) / dy).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let p = Vec3::new(
+            plo.x + (phi.x - plo.x) * t,
+            y_cut,
+            plo.z + (phi.z - plo.z) * t,
+        );
+        let n = (mesh.normals.get(lo_i).copied().unwrap_or(Vec3::Y) * (1.0 - t)
+            + mesh.normals.get(hi_i).copied().unwrap_or(Vec3::Y) * t)
+            .normalize_or(Vec3::Y);
+        let uv0 = mesh.uvs.get(lo_i).copied().unwrap_or(Vec2::new(0.0, 0.0));
+        let uv1 = mesh.uvs.get(hi_i).copied().unwrap_or(Vec2::new(0.0, 0.0));
+        let uv = Vec2::new(uv0.x + (uv1.x - uv0.x) * t, uv0.y + (uv1.y - uv0.y) * t);
+        let vid = dst.add_vertex(p, n, uv);
+        cut_verts.insert(key, vid);
+        vid
+    };
+
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let v = [tri[0], tri[1], tri[2]];
+        let d = [
+            mesh.positions[v[0] as usize].y - y_cut,
+            mesh.positions[v[1] as usize].y - y_cut,
+            mesh.positions[v[2] as usize].y - y_cut,
+        ];
+        let eps = 1e-5;
+        let pos_mask = [d[0] > eps, d[1] > eps, d[2] > eps];
+        let neg_mask = [d[0] < -eps, d[1] < -eps, d[2] < -eps];
+        let pos_cnt = pos_mask.iter().filter(|&&b| b).count();
+        let neg_cnt = neg_mask.iter().filter(|&&b| b).count();
+        if pos_cnt == 0 || neg_cnt == 0 {
+            out.add_tri(v[0], v[1], v[2]);
+            continue;
+        }
+        if pos_cnt == 1 && neg_cnt == 1 {
+            // One vertex sits right on the plane; split opposite edge.
+            let mid_k = (0..3).find(|&k| !pos_mask[k] && !neg_mask[k]).unwrap();
+            let a = v[mid_k];
+            let b = v[(mid_k + 1) % 3];
+            let c = v[(mid_k + 2) % 3];
+            let m = edge_cut(b, c, &mut out);
+            out.add_tri(a, b, m);
+            out.add_tri(a, m, c);
+        } else {
+            // Strictly 1 vertex on one side, 2 on the other.
+            let lone_k = if pos_cnt == 1 {
+                pos_mask.iter().position(|&b| b).unwrap()
+            } else {
+                neg_mask.iter().position(|&b| b).unwrap()
+            };
+            let a = v[lone_k];
+            let b = v[(lone_k + 1) % 3];
+            let c = v[(lone_k + 2) % 3];
+            let mab = edge_cut(a, b, &mut out);
+            let mac = edge_cut(a, c, &mut out);
+            out.add_tri(a, mab, mac);
+            out.add_tri(mab, b, c);
+            out.add_tri(mab, c, mac);
+        }
+    }
+    out
+}
+
+/// Bends a mesh smoothly around the +Z axis toward +X along its Y span, preserving ground base height.
+pub fn bend_mesh(mesh: &Mesh, angle_deg: f32) -> Mesh {
+    if angle_deg.abs() < 0.05 || mesh.indices.len() < 3 {
+        return mesh.clone();
+    }
+    let bounds = mesh.bounds();
+    let span_y = bounds.max.y - bounds.min.y;
+    if span_y <= 1e-5 {
+        return mesh.clone();
+    }
+
+    // Slice mesh horizontally so low-segment primitives curve smoothly without distorting end caps.
+    let mut work = mesh.clone();
+    let slices = 16usize;
+    for s in 1..slices {
+        let y_cut = bounds.min.y + span_y * (s as f32 / slices as f32);
+        work = slice_mesh_at_y(&work, y_cut);
+    }
+
+    let theta_total = angle_deg.clamp(-180.0, 180.0).to_radians();
+    let radius = span_y / theta_total;
+    for p in &mut work.positions {
+        let u = ((p.y - bounds.min.y) / span_y).clamp(0.0, 1.0);
+        let a = u * theta_total;
+        let (sa, ca) = a.sin_cos();
+        let arm = radius - p.x;
+        p.x = radius - arm * ca;
+        p.y = bounds.min.y + arm * sa;
+    }
+    recompute_vertex_normals(&mut work);
+    work
+}
+
+/// Generates a watertight studio photography L-cove cyclorama (floor top at `y=0`, curved cove into back wall).
+pub fn cyclorama_cove(width: f32, height: f32, radius: f32) -> Mesh {
+    let w = width.max(0.5);
+    let h = height.max(0.5);
+    let r = radius.clamp(0.1, h * 0.85);
+    let thick = (h * 0.025).clamp(0.04, 0.16);
+    let z_front = w * 0.45;
+    let z_curve = -w * 0.15;
+    let z_wall = z_curve - r;
+    let arc_segs = 12usize;
+
+    let mut prof: Vec<Vec2> = Vec::with_capacity(arc_segs * 2 + 8);
+    // Inner top surface from +Z front back to cove wall top.
+    prof.push(Vec2::new(z_front, 0.0));
+    prof.push(Vec2::new(z_front, -thick));
+    prof.push(Vec2::new(z_curve, -thick));
+    let r_out = r + thick;
+    for i in 1..=arc_segs {
+        let a = std::f32::consts::FRAC_PI_2 * (i as f32 / arc_segs as f32);
+        let z = z_curve - r_out * a.sin();
+        let y = r - r_out * a.cos();
+        prof.push(Vec2::new(z, y));
+    }
+    prof.push(Vec2::new(z_wall - thick, h));
+    prof.push(Vec2::new(z_wall, h));
+    for i in (0..=arc_segs).rev() {
+        let a = std::f32::consts::FRAC_PI_2 * (i as f32 / arc_segs as f32);
+        let z = z_curve - r * a.sin();
+        let y = r - r * a.cos();
+        prof.push(Vec2::new(z, y));
+    }
+
+    let mut mesh = extrude_polygon(&prof, w);
+    let rot = Mat4::from_euler_xyz_deg(Vec3::new(0.0, -90.0, 0.0));
+    mesh.apply_transform(rot, rot.normal_matrix());
+    mesh
+}

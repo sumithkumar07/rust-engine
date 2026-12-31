@@ -1292,6 +1292,8 @@ fn mcp_stdio_and_warm_worker_modes_work() {
     // 1. Real stdio MCP JSON-RPC 2.0 session
     let mcp_png = dir.join("mcp.png");
     let mcp_glb = dir.join("mcp.glb");
+    let mcp_story = dir.join("mcp_story.png");
+    let mcp_seq = dir.join("mcp_seq.png");
     let mut mcp_child = std::process::Command::new(env!("CARGO_BIN_EXE_umbra"))
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -1308,6 +1310,8 @@ fn mcp_stdio_and_warm_worker_modes_work() {
             serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"umbra_check","arguments":{"script":script,"strict":true}}}),
             serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"umbra_render","arguments":{"script":script,"out_path":mcp_png,"width":64,"height":48,"samples":4,"backend":"cpu"}}}),
             serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"umbra_export","arguments":{"script":script,"format":"glb","out_path":mcp_glb}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"umbra_storyboard","arguments":{"script":script,"start_frame":0,"end_frame":10,"count":4,"width":48,"height":32,"samples":2,"backend":"cpu","out_path":mcp_story}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"umbra_render_sequence","arguments":{"script":script,"start_frame":0,"end_frame":1,"width":48,"height":32,"samples":2,"backend":"cpu","out_path":mcp_seq}}}),
         ];
         for r in reqs {
             writeln!(stdin, "{r}").unwrap();
@@ -1319,11 +1323,11 @@ fn mcp_stdio_and_warm_worker_modes_work() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(mcp_lines.len(), 6);
+    assert_eq!(mcp_lines.len(), 8);
     assert_eq!(mcp_lines[0]["result"]["serverInfo"]["name"], "umbra");
     let tools = mcp_lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
-    for (idx, line) in mcp_lines.iter().enumerate().skip(2).take(4) {
+    assert_eq!(tools.len(), 6);
+    for (idx, line) in mcp_lines.iter().enumerate().skip(2).take(6) {
         assert_eq!(
             line["result"]["isError"],
             serde_json::json!(false),
@@ -1332,11 +1336,15 @@ fn mcp_stdio_and_warm_worker_modes_work() {
     }
     assert!(mcp_png.exists());
     assert!(mcp_glb.exists());
+    assert!(mcp_story.exists());
+    assert!(dir.join("mcp_seq_0000.png").exists());
+    assert!(dir.join("mcp_seq_0001.png").exists());
 
     // 2. Persistent stdio warm worker session (sequential requests + malformed recovery + quit)
     let w_png1 = dir.join("w1.png");
     let w_png2 = dir.join("w2.png");
     let w_glb = dir.join("w.glb");
+    let w_story = dir.join("w_story.png");
     let backend_choice = if umbra::GpuPathTracer::is_available() {
         "gpu"
     } else {
@@ -1377,6 +1385,12 @@ fn mcp_stdio_and_warm_worker_modes_work() {
             serde_json::json!({"cmd":"export","script":script,"format":"glb","out":w_glb})
         )
         .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"cmd":"storyboard","script":script,"frames":"0:10","count":4,"width":48,"height":32,"samples":2,"backend":"cpu","out":w_story})
+        )
+        .unwrap();
         writeln!(stdin, "{}", serde_json::json!({"cmd":"quit"})).unwrap();
     }
     let w_out = worker_child.wait_with_output().unwrap();
@@ -1385,15 +1399,246 @@ fn mcp_stdio_and_warm_worker_modes_work() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(w_lines.len(), 7);
+    assert_eq!(w_lines.len(), 8);
     assert_eq!(w_lines[0]["schema"], "umbra/spec/v1");
     assert_eq!(w_lines[1]["exit_code"], 5);
     assert_eq!(w_lines[2]["status"], "ok");
     assert_eq!(w_lines[3]["render"]["backend"], backend_choice);
     assert_eq!(w_lines[4]["render"]["backend"], backend_choice);
     assert_eq!(w_lines[5]["export"]["format"], "glb");
-    assert_eq!(w_lines[6]["cmd"], "quit");
-    assert!(w_png1.exists() && w_png2.exists() && w_glb.exists());
+    assert_eq!(w_lines[6]["render"]["columns"], 2);
+    assert_eq!(w_lines[7]["cmd"], "quit");
+    assert!(w_png1.exists() && w_png2.exists() && w_glb.exists() && w_story.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m1_storyboard_easing_tracking_light_material_anim_work() {
+    let dir = std::env::temp_dir().join(format!("umbra_m1_cli_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let scene = dir.join("m1_scene.umbra");
+    std::fs::write(
+        &scene,
+        r#"
+        camera main { pos [0, 1.5, 4.5]; track "hero"; fov 42; }
+        material floor_mat { base [0.5, 0.5, 0.5]; roughness 0.85; }
+        material hero_mat { base [0.2, 0.5, 0.9]; emission [0.2, 0.3, 0.9]; emission_strength 0.5; }
+        part floor { mesh plane 12 12; material floor_mat; }
+        part hero { mesh sphere 0.5; material hero_mat; ground true; }
+        light key { type point; pos [0, 3, 2]; power 40; }
+        animate hero { interpolation bounce; pos 0 [-1.2, 0.5, 0]; pos 12 [1.2, 0.5, 0]; }
+        animate hero_mat { interpolation smooth; base 0 [0.2, 0.5, 0.9]; base 12 [0.95, 0.25, 0.1]; emission_strength 0 0.2; emission_strength 12 2.5; }
+        animate key { interpolation ease_out; pos 0 [-1, 3, 2]; pos 12 [1, 3.5, 2]; power 0 25; power 12 90; }
+        "#,
+    )
+    .unwrap();
+
+    let story_png = dir.join("story.png");
+    let (code, v) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--frames",
+        "0:12",
+        "--storyboard",
+        "6",
+        "--width",
+        "64",
+        "--height",
+        "48",
+        "--samples",
+        "2",
+        "-o",
+        story_png.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "storyboard CLI failed: {v}");
+    assert_eq!(v["render"]["columns"], 3);
+    assert_eq!(v["render"]["rows"], 2);
+    assert_eq!(v["render"]["width"], 192);
+    assert_eq!(v["render"]["height"], 96);
+    assert_eq!(v["render"]["tiles"].as_array().unwrap().len(), 6);
+    assert!(story_png.exists());
+
+    // Without --frames, --storyboard must fail cleanly with exit 5.
+    let (bad_code, _) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--storyboard",
+        "4",
+        "--json",
+    ]);
+    assert_eq!(bad_code, 5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m2_subdiv_tube_taper_bend_cyclorama_opacity_and_ground_fade_work() {
+    let dir = std::env::temp_dir().join(format!("umbra_m2_cli_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cove_scene = dir.join("m2_cove.umbra");
+    std::fs::write(
+        &cove_scene,
+        r#"
+        camera main { pos [0, 1.8, 5.5]; target [0, 0.7, 0]; fov 44; }
+        material cove_m  { base [0.82, 0.82, 0.84]; roughness 0.85; }
+        material sub_m   { base [0.25, 0.65, 0.92]; roughness 0.28; }
+        material veil_m  { base [0.95, 0.35, 0.2]; roughness 0.3; opacity 0.4; }
+        part studio { mesh cyclorama 10 5 1.8; material cove_m; }
+        part orb    { mesh box 1 1 1; subdiv 2; material sub_m; ground true; }
+        part horn   { mesh cylinder 0.25 1.8; taper 0.2; bend 55; material sub_m; ground true; pos [-1.6, 0, 0]; }
+        part tentacle { mesh tube 0.09 [[1.2, 0.1, 0], [1.6, 0.8, 0.3], [2.1, 1.2, -0.2]]; material sub_m; }
+        part screen { mesh box 1.1 1.0 0.15; material veil_m; pos [0, 0.6, 1.2]; }
+        light key { type area; shape rect [3, 2]; pos [0, 4.2, 2.5]; rot [-55, 0, 0]; power 160; }
+        "#,
+    )
+    .unwrap();
+    let (chk_code, chk_v) = run_cli(&["check", cove_scene.to_str().unwrap(), "--strict", "--json"]);
+    assert_eq!(chk_code, 0, "M2 studio scene failed strict check: {chk_v}");
+
+    let cove_png = dir.join("m2_cove.png");
+    let (r_code, r_v) = run_cli(&[
+        "render",
+        cove_scene.to_str().unwrap(),
+        "--width",
+        "80",
+        "--height",
+        "60",
+        "--samples",
+        "4",
+        "-o",
+        cove_png.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(r_code, 0, "M2 cove render failed: {r_v}");
+    assert!(cove_png.exists());
+
+    let fade_scene = dir.join("m2_fade.umbra");
+    std::fs::write(
+        &fade_scene,
+        r#"
+        camera main { pos [0, 1.5, 4.5]; target [0, 0.6, 0]; fov 44; }
+        material m { base [0.65, 0.65, 0.65]; roughness 0.8; }
+        part floor { mesh plane 20; material m; }
+        part orb { mesh box 1 1 1; subdiv 2; material m; ground true; }
+        light sun { type directional; direction [-0.4, -1.0, -0.5]; power 3.0; }
+        environment { sky true; sun_direction [0.3, 0.6, 0.4]; turbidity 2.5; ground_fade 8.0; }
+        "#,
+    )
+    .unwrap();
+    let fade_png = dir.join("m2_fade.png");
+    let (f_code, f_v) = run_cli(&[
+        "render",
+        fade_scene.to_str().unwrap(),
+        "--width",
+        "80",
+        "--height",
+        "60",
+        "--samples",
+        "4",
+        "--exposure",
+        "-1.0",
+        "-o",
+        fade_png.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(f_code, 0, "M2 ground_fade render failed: {f_v}");
+    assert!(fade_png.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m3_shutter_motion_blur_and_mp4_contract_work() {
+    let dir = std::env::temp_dir().join(format!("umbra_m3_cli_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let scene = dir.join("m3_motion.umbra");
+    std::fs::write(
+        &scene,
+        r#"
+        render { width 64; height 48; samples 8; fps 30; }
+        camera main { pos [0, 1.4, 4.5]; target [0, 0.6, 0]; fov 45; }
+        material floor_m { base [0.55, 0.55, 0.55]; roughness 0.8; }
+        material mover_m { base [0.95, 0.35, 0.2]; roughness 0.3; }
+        part floor { mesh plane 14; material floor_m; }
+        part mover { mesh box 0.8 0.8 0.8; material mover_m; pos [-1.8, 0.4, 0]; }
+        light sun { type directional; direction [-0.4, -1.0, -0.4]; power 3.0; }
+        animate mover { pos 0 [-1.8, 0.4, 0]; pos 2 [1.8, 0.4, 0]; }
+        "#,
+    )
+    .unwrap();
+
+    let sharp_png = dir.join("sharp.png");
+    let blur_png = dir.join("blur.png");
+    let (cs, rs) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--frame",
+        "0",
+        "--shutter",
+        "0",
+        "-o",
+        sharp_png.to_str().unwrap(),
+        "--json",
+    ]);
+    let (cb, rb) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--frame",
+        "0",
+        "--shutter",
+        "0.75",
+        "-o",
+        blur_png.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cs, 0, "sharp failed: {rs}");
+    assert_eq!(cb, 0, "blur failed: {rb}");
+    assert_ne!(rb["render"]["output_sha256"], rs["render"]["output_sha256"]);
+
+    // Invalid shutter/fps rejected cleanly with exit 5 SCN005.
+    assert_eq!(
+        run_cli(&[
+            "render",
+            scene.to_str().unwrap(),
+            "--shutter",
+            "1.5",
+            "--json"
+        ])
+        .0,
+        5
+    );
+    assert_eq!(
+        run_cli(&["render", scene.to_str().unwrap(), "--fps", "0", "--json"]).0,
+        5
+    );
+
+    let mp4 = dir.join("out.mp4");
+    let (cm, rm) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "--frames",
+        "0:2",
+        "--fps",
+        "24",
+        "-o",
+        mp4.to_str().unwrap(),
+        "--json",
+    ]);
+    if umbra::ffmpeg_available() {
+        assert_eq!(cm, 0, "mp4 render failed: {rm}");
+        assert!(mp4.exists());
+    } else {
+        assert_eq!(cm, 3, "expected clean IO003 without ffmpeg: {rm}");
+        assert_eq!(rm["diagnostics"][0]["code"], "IO003");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

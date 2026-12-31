@@ -76,6 +76,7 @@ pub enum Primitive {
     Cone,
     Torus,
     Disk,
+    Cyclorama,
 }
 
 impl Primitive {
@@ -88,6 +89,7 @@ impl Primitive {
             "cone" => Some(Self::Cone),
             "torus" => Some(Self::Torus),
             "disk" => Some(Self::Disk),
+            "cyclorama" => Some(Self::Cyclorama),
             _ => None,
         }
     }
@@ -172,6 +174,19 @@ pub fn make_primitive(prim: Primitive, args: &[f32], span: Span) -> Result<Mesh,
                 return Err(Diagnostic::error("DSL004", "disk radius must be > 0", span));
             }
             Ok(disk(r, 32))
+        }
+        Primitive::Cyclorama => {
+            let w = expect_arg(args, 0, "width", span)?;
+            let h = args.get(1).copied().unwrap_or(w * 0.5);
+            let r = args.get(2).copied().unwrap_or(h * 0.35);
+            if w <= 0.0 || h <= 0.0 || r <= 0.0 {
+                return Err(Diagnostic::error(
+                    "DSL004",
+                    "cyclorama width, height, and radius must be > 0",
+                    span,
+                ));
+            }
+            Ok(modeling::cyclorama_cove(w, h, r))
         }
     }
 }
@@ -694,6 +709,11 @@ impl Bvh {
             })
             .collect();
         let (nodes, order) = build_bvh_from_bounds(&item_bounds, LEAF_SIZE);
+        Self { nodes, order }
+    }
+
+    pub fn build_aabbs(item_bounds: &[Aabb], leaf_size: usize) -> Self {
+        let (nodes, order) = build_bvh_from_bounds(item_bounds, leaf_size.max(1));
         Self { nodes, order }
     }
 
@@ -1647,6 +1667,37 @@ mod tests {
 
         let arr = modeling::array_linear(&box_mesh(0.2, 0.2, 0.2), 3, Vec3::new(0.5, 0.0, 0.0));
         assert_eq!(arr.triangle_count(), 36);
+
+        let sub = modeling::subdiv_mesh(&box_mesh(1.0, 1.0, 1.0), 2);
+        assert!(sub.triangle_count() >= 192);
+        let d_sub = validate_mesh(&sub, "subdiv", span, true);
+        assert!(d_sub.is_empty(), "{d_sub:?}");
+
+        let tube = modeling::sweep_spline_tube(
+            0.12,
+            &[
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.4, 0.6, 0.2),
+                Vec3::new(1.0, 0.9, -0.3),
+                Vec3::new(1.5, 0.3, 0.0),
+            ],
+            20,
+            12,
+        );
+        assert!(tube.triangle_count() > 200);
+        let d_tube = validate_mesh(&tube, "tube", span, true);
+        assert!(d_tube.is_empty(), "{d_tube:?}");
+        assert!(repair::signed_volume(&tube) > 0.0);
+
+        let bent = modeling::bend_mesh(&modeling::taper_mesh(&cylinder(0.3, 2.0, 16), 0.25), 55.0);
+        assert!(bent.triangle_count() > 100);
+        let d_bent = validate_mesh(&bent, "bent", span, true);
+        assert!(d_bent.is_empty(), "{d_bent:?}");
+
+        let cove = modeling::cyclorama_cove(10.0, 5.0, 2.0);
+        let d_cove = validate_mesh(&cove, "cyclorama", span, true);
+        assert!(d_cove.is_empty(), "{d_cove:?}");
+        assert!(repair::signed_volume(&cove) > 0.1);
     }
 
     #[test]
@@ -1692,5 +1743,16 @@ mod tests {
         let thin = box_mesh(2.0, 0.02, 2.0);
         let d_thin = repair::validate_mesh_extended(&thin, "thin", span, true, false, Some(0.1));
         assert!(d_thin.iter().any(|d| d.code == "GEO011"));
+
+        // Cylinder CSG boolean preserves hard top/bottom cap crease normals while staying manifold.
+        let outer = cylinder(1.0, 0.8, 24);
+        let inner = cylinder(0.4, 1.4, 24);
+        let drilled = csg::csg_op(&outer, &inner, csg::CsgOp::Subtract);
+        let d_drilled = validate_mesh(&drilled, "drilled", span, true);
+        assert!(d_drilled.is_empty(), "{d_drilled:?}");
+        assert!(
+            drilled.normals.iter().any(|n| n.y > 0.98),
+            "expected preserved flat cap normal near +Y after CSG"
+        );
     }
 }

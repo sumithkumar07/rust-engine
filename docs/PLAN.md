@@ -142,3 +142,14 @@ Build upward, no rewrite. Each phase ships something watchable.
   music/subtitles) so a prompt can end in a finished file.
 - Acceptance: one prompt -> agent plans shots -> rendered MP4 with sound,
   with every intermediate scene still checkable and deterministic.
+
+## M1-M3 Movie Upgrade (merged 2026-12-31)
+
+Sumith's source milestones merged into the workspace on top of Phase A:
+M1 easing curves, animated lights/materials, camera/light `track` +
+auto-focus, storyboard contact sheets, MCP 6 tools; M2 Catmull-Clark
+`subdiv`, spline `tube`, `taper`/`bend`, `cyclorama`, stochastic opacity,
+`ground_fade`; M3 cached GPU buffers, `--shutter` motion blur, `--fps` +
+`.mp4` encoding via external `ffmpeg`. CPU-side features verified in the
+merge; GPU parity/speed claims remain unverified until run on real GPU
+hardware. Phase B (characters) is next.

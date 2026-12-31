@@ -253,7 +253,13 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || bytes[i] == b'_'
+                        || (bytes[i] == b'.'
+                            && i + 1 < bytes.len()
+                            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')))
+                {
                     i += 1;
                     col += 1;
                 }
@@ -446,6 +452,8 @@ impl StatementKind {
                 "backend",
                 "denoise",
                 "restir",
+                "shutter",
+                "fps",
             ],
             Self::Camera => &[
                 "type",
@@ -457,6 +465,7 @@ impl StatementKind {
                 "aperture",
                 "focus_distance",
                 "exposure",
+                "track",
             ],
             Self::Material => &[
                 "base",
@@ -485,7 +494,10 @@ impl StatementKind {
                 "scale",
                 "on",
                 "ground",
+                "subdiv",
                 "bevel",
+                "taper",
+                "bend",
                 "array",
                 "radial_array",
                 "mirror",
@@ -516,6 +528,7 @@ impl StatementKind {
                 "color",
                 "power",
                 "radius",
+                "track",
             ],
             Self::Environment => &[
                 "color",
@@ -525,6 +538,7 @@ impl StatementKind {
                 "sun_direction",
                 "turbidity",
                 "fog_density",
+                "ground_fade",
             ],
             Self::Import => &["path", "as"],
             Self::Animate => &[
@@ -534,6 +548,14 @@ impl StatementKind {
                 "target",
                 "fov",
                 "morph",
+                "power",
+                "color",
+                "base",
+                "emission",
+                "emission_strength",
+                "roughness",
+                "metallic",
+                "opacity",
                 "interpolation",
             ],
             Self::Skeleton => &["bone"],
@@ -647,7 +669,15 @@ impl Parser {
             return None;
         }
         let kind = StatementKind::from_keyword(&kw.text)?;
-        if !top_level && matches!(kind, StatementKind::Scene | StatementKind::Import) {
+        if (depth > 0 && kind == StatementKind::Scene)
+            || (!top_level && kind == StatementKind::Import)
+        {
+            self.errors.push(Diagnostic::error(
+                "DSL002",
+                format!("'{}' is not allowed inside this block", kind.keyword()),
+                kw.span,
+            ));
+            self.advance();
             return None;
         }
         self.advance();
@@ -744,7 +774,7 @@ impl Parser {
                 && self.peek().kind == TokenKind::Ident
                 && StatementKind::from_keyword(&self.peek().text).is_some()
             {
-                if let Some(child) = self.parse_statement(false, depth + 1) {
+                if let Some(child) = self.parse_statement(kind == StatementKind::Scene, depth + 1) {
                     children.push(child);
                 }
                 continue;
@@ -1075,6 +1105,8 @@ pub fn dsl_spec_text() -> String {
         let keys = kind.allowed_keys();
         if keys.is_empty() {
             let _ = writeln!(out, "- {} \"title\" {{ ... }}", kind.keyword());
+        } else if kind == StatementKind::Import {
+            let _ = writeln!(out, "- import \"<path>\" as <alias>;");
         } else if kind.requires_name() {
             let _ = writeln!(out, "- {} <name> {{ {} }}", kind.keyword(), keys.join(" "));
         } else {
@@ -1083,18 +1115,19 @@ pub fn dsl_spec_text() -> String {
     }
     out.push_str(
         "Vars/Math: let w = 1.5; pos [w*0.5, (w+0.2)/2, -0.5];\n\
-         Shapes (`mesh`):\n\
-         plane W [D] | box W H D | sphere R | cylinder R H | cone R H | torus R r | disk R\n\
-         extrude H [x0,z0,x1,z1,...] | lathe SEGS [r0,y0,r1,y1,...] [DEG]\n\
-         Part ops (applied in order): pos [x,y,z]; rot [rx,ry,rz]; scale s|[sx,sy,sz];\n\
+         Shapes (`mesh`): plane W [D] | box W H D | sphere R | cylinder R H | cone R H | torus R r | disk R | cyclorama W [H] [R]\n\
+         extrude H [x0,z0,...] | lathe SEGS [r0,y0,...] [DEG] | tube R [SEGS] [x0,y0,z0,...]\n\
+         Part ops (in order): pos [x,y,z]; rot [rx,ry,rz]; scale s|[sx,sy,sz];\n\
          ground true|y; on \"earlier_part.top|bottom|left|right|front|back|center\" [gap];\n\
-         bevel w; array [n,dx,dy,dz]; radial_array [n,ax,ay,az]; mirror \"x\"|\"y\"|\"z\";\n\
-         union|subtract|intersect \"earlier_part\"; weld [eps]; repair true; manifold true|false; visible false;\n\
+         subdiv 1..3; bevel w; taper k; bend deg; array N [dx,dy,dz]; radial_array N deg [ax,ay,az] ([ox,oy,oz]); mirror [nx,ny,nz];\n\
+         union|subtract|intersect \"earlier\"; weld [eps]; repair true; manifold true|false; visible false;\n\
          skeleton <skel>; skin auto; morph <name> [dx,dy,dz];\n\
-         Lights: type area|directional|point; shape rect [w,h] | disk r | sphere r; direction [x,y,z]; angle deg; power W;\n\
-         Nodes (material): node base|roughness checker|fbm|marble|voronoi|ramp ...; node bump noise scale amt;\n\
-         Imports: import \"rel.glb|gltf|obj|stl|usda|usdc|ply|fbx|abc\" as <alias>; instance \"<alias>\";\n\
-         CLI: umbra spec | check|info|render|export|pack|batch FILE [--json --preview --strict --exposure EV --backend cpu|gpu|raster|gpu-raster --denoise]\n",
+         Animate <target>: interpolation linear|step|ease_in|ease_out|smooth|bounce; pos|rot|scale|target|fov|power|color|base|emission|emission_strength|roughness|metallic|opacity;\n\
+         Lights: type area|directional|point; shape rect [w,h] | disk r | sphere r; direction [x,y,z]; angle deg; power W; track <node>;\n\
+         Environment: ground_fade true|dist; sky true|false; sun_direction [x,y,z]; fog_density d;\n\
+         Nodes: node base|roughness checker|fbm|marble|voronoi|ramp ...; node bump noise scale amt;\n\
+         Imports: import \"rel.glb|gltf|obj|stl|usda|usdc|ply|fbx|abc\" as <alias>; instance <alias> { pos ...; };\n\
+         CLI/MCP: umbra spec | check|render|export|pack|batch FILE [--json --preview --strict --exposure EV --shutter 0..1 --fps N --frames A:B --storyboard N --backend cpu|gpu|raster|gpu-raster --denoise] | mcp | worker\n",
     );
     out
 }
@@ -1278,5 +1311,29 @@ mod tests {
         "#;
         let err = parse(bad_div).unwrap_err();
         assert!(err.iter().any(|d| d.code == "DSL004"));
+    }
+
+    #[test]
+    fn import_in_scene_dot_idents_and_nested_errors_terminate_cleanly() {
+        let ok_src = r#"
+            scene "SceneImport" {
+                import "asset.glb" as hero;
+                instance hero { pos [0, 0, 0]; }
+                animate arm.upper { rot 0 [0, 0, 0]; rot 1 [0, 0, 45]; }
+            }
+        "#;
+        let doc = parse(ok_src).unwrap();
+        assert_eq!(doc.statements.len(), 3);
+        assert_eq!(doc.statements[0].kind, StatementKind::Import);
+        assert_eq!(doc.statements[2].name.as_deref(), Some("arm.upper"));
+
+        let bad_nested = r#"
+            group g {
+                import "bad.glb" as x;
+                scene "inner" {}
+            }
+        "#;
+        let err = parse(bad_nested).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "DSL002"));
     }
 }

@@ -27,6 +27,27 @@ pub struct ImportedMaterial {
     pub metallic: f32,
     pub roughness: f32,
     pub emission: Vec3,
+    pub ior: f32,
+    pub transmission: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
+}
+
+impl Default for ImportedMaterial {
+    fn default() -> Self {
+        Self {
+            name: "default".into(),
+            base: Vec3::splat(0.8),
+            opacity: 1.0,
+            metallic: 0.0,
+            roughness: 0.5,
+            emission: Vec3::ZERO,
+            ior: 1.5,
+            transmission: 0.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.1,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -209,8 +230,18 @@ pub fn export_glb(scene: &CompiledScene, path: &str) -> Result<(), IoError> {
     }
 
     let mut extensions_used: Vec<String> = Vec::new();
-    if materials.iter().any(|m| m.get("extensions").is_some()) {
-        extensions_used.push("KHR_materials_emissive_strength".to_string());
+    for ext_name in [
+        "KHR_materials_emissive_strength",
+        "KHR_materials_transmission",
+        "KHR_materials_ior",
+        "KHR_materials_clearcoat",
+    ] {
+        if materials
+            .iter()
+            .any(|m| m.get("extensions").and_then(|e| e.get(ext_name)).is_some())
+        {
+            extensions_used.push(ext_name.to_string());
+        }
     }
     let mut punctual_lights: Vec<Value> = Vec::new();
     for light in &scene.lights {
@@ -315,13 +346,37 @@ fn material_to_json(mat: &umbra_scene::Material) -> Value {
             "roughnessFactor": mat.roughness,
         },
     });
+    let mut exts = serde_json::Map::new();
     let rad = mat.radiance();
     if rad.max_elem() > 1e-4 {
         let strength = rad.max_elem().max(1.0);
         let emissive = rad / strength;
         mat_json["emissiveFactor"] = json!([emissive.x, emissive.y, emissive.z]);
-        mat_json["extensions"] =
-            json!({ "KHR_materials_emissive_strength": { "emissiveStrength": strength } });
+        exts.insert(
+            "KHR_materials_emissive_strength".into(),
+            json!({ "emissiveStrength": strength }),
+        );
+    }
+    if mat.transmission > 1e-4 {
+        exts.insert(
+            "KHR_materials_transmission".into(),
+            json!({ "transmissionFactor": mat.transmission }),
+        );
+    }
+    if (mat.ior - 1.5).abs() > 1e-4 || mat.transmission > 1e-4 {
+        exts.insert("KHR_materials_ior".into(), json!({ "ior": mat.ior }));
+    }
+    if mat.clearcoat > 1e-4 {
+        exts.insert(
+            "KHR_materials_clearcoat".into(),
+            json!({
+                "clearcoatFactor": mat.clearcoat,
+                "clearcoatRoughnessFactor": mat.clearcoat_roughness,
+            }),
+        );
+    }
+    if !exts.is_empty() {
+        mat_json["extensions"] = Value::Object(exts);
     }
     mat_json
 }
@@ -441,12 +496,31 @@ pub fn import_gltf(path: &str) -> Result<ImportedAsset, IoError> {
                 .get("emissiveFactor")
                 .and_then(as_vec3)
                 .unwrap_or([0.0, 0.0, 0.0]);
-            let strength = m
-                .get("extensions")
+            let exts = m.get("extensions");
+            let strength = exts
                 .and_then(|e| e.get("KHR_materials_emissive_strength"))
                 .and_then(|e| e.get("emissiveStrength"))
                 .and_then(as_f32)
                 .unwrap_or(1.0);
+            let transmission = exts
+                .and_then(|e| e.get("KHR_materials_transmission"))
+                .and_then(|e| e.get("transmissionFactor"))
+                .and_then(as_f32)
+                .unwrap_or(0.0);
+            let ior = exts
+                .and_then(|e| e.get("KHR_materials_ior"))
+                .and_then(|e| e.get("ior"))
+                .and_then(as_f32)
+                .unwrap_or(1.5);
+            let cc_ext = exts.and_then(|e| e.get("KHR_materials_clearcoat"));
+            let clearcoat = cc_ext
+                .and_then(|e| e.get("clearcoatFactor"))
+                .and_then(as_f32)
+                .unwrap_or(0.0);
+            let clearcoat_roughness = cc_ext
+                .and_then(|e| e.get("clearcoatRoughnessFactor"))
+                .and_then(as_f32)
+                .unwrap_or(0.1);
             materials.push(ImportedMaterial {
                 name: m
                     .get("name")
@@ -464,6 +538,10 @@ pub fn import_gltf(path: &str) -> Result<ImportedAsset, IoError> {
                     .and_then(as_f32)
                     .unwrap_or(1.0),
                 emission: Vec3::new(emission[0], emission[1], emission[2]) * strength,
+                ior,
+                transmission,
+                clearcoat,
+                clearcoat_roughness,
             });
         }
     }
@@ -471,10 +549,7 @@ pub fn import_gltf(path: &str) -> Result<ImportedAsset, IoError> {
         materials.push(ImportedMaterial {
             name: "default".into(),
             base: Vec3::ONE,
-            opacity: 1.0,
-            metallic: 0.0,
-            roughness: 0.5,
-            emission: Vec3::ZERO,
+            ..Default::default()
         });
     }
 
@@ -1226,5 +1301,49 @@ mod tests {
             });
         }
         out
+    }
+
+    #[test]
+    fn glb_preserves_transmission_ior_and_clearcoat_extensions() {
+        let src = r#"
+            camera main { pos [0, 1, 4]; target [0, 0.5, 0]; }
+            material glass { base [0.9, 0.98, 1.0]; roughness 0.04; transmission 0.92; ior 1.49; }
+            material paint { base [0.8, 0.1, 0.1]; metallic 0.7; roughness 0.25; clearcoat 0.65; clearcoat_roughness 0.08; }
+            part g { mesh sphere 0.5; material glass; pos [-0.8, 0.5, 0]; }
+            part p { mesh box 0.8 0.8 0.8; material paint; pos [0.8, 0.5, 0]; }
+            light sun { type directional; direction [0, -1, 0]; power 2.0; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (graph, diags) = umbra_scene::build_from_document(&doc);
+        assert!(diags.is_empty(), "{diags:?}");
+        let compiled = umbra_scene::compile(&graph).unwrap();
+
+        let path = std::env::temp_dir().join(format!("umbra_gltf_ext_{}.glb", std::process::id()));
+        let path_str = path.to_string_lossy().to_string();
+        export_glb(&compiled, &path_str).unwrap();
+
+        let json_doc = parse_glb_json(&std::fs::read(&path).unwrap());
+        let exts = json_doc["extensionsUsed"].as_array().unwrap();
+        assert!(exts.iter().any(|e| e == "KHR_materials_transmission"));
+        assert!(exts.iter().any(|e| e == "KHR_materials_ior"));
+        assert!(exts.iter().any(|e| e == "KHR_materials_clearcoat"));
+
+        let imported = import_gltf(&path_str).unwrap();
+        let imp_glass = imported
+            .materials
+            .iter()
+            .find(|m| m.name == "glass")
+            .unwrap();
+        assert!((imp_glass.transmission - 0.92).abs() < 1e-4);
+        assert!((imp_glass.ior - 1.49).abs() < 1e-4);
+        let imp_paint = imported
+            .materials
+            .iter()
+            .find(|m| m.name == "paint")
+            .unwrap();
+        assert!((imp_paint.clearcoat - 0.65).abs() < 1e-4);
+        assert!((imp_paint.clearcoat_roughness - 0.08).abs() < 1e-4);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

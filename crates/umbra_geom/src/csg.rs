@@ -292,7 +292,65 @@ fn polygons_to_mesh(polys: Vec<Polygon>) -> Mesh {
     let mut welded = weld_vertices(&mesh, 2e-4);
     resolve_t_junctions(&mut welded, 2e-4);
     fix_winding_and_normals(&mut welded);
+    split_crease_normals(&mut welded, 0.65);
     welded
+}
+
+fn split_crease_normals(mesh: &mut Mesh, min_cos: f32) {
+    use std::collections::BTreeMap;
+
+    let nt = mesh.indices.len() / 3;
+    if nt == 0 {
+        return;
+    }
+    let mut tri_n = Vec::with_capacity(nt);
+    let mut vert_tris = vec![Vec::new(); mesh.positions.len()];
+    for (ti, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+        let p0 = mesh.positions[tri[0] as usize];
+        let p1 = mesh.positions[tri[1] as usize];
+        let p2 = mesh.positions[tri[2] as usize];
+        let n = (p1 - p0).cross(p2 - p0).normalize_or(Vec3::Y);
+        tri_n.push(n);
+        for &vi in tri {
+            vert_tris[vi as usize].push(ti);
+        }
+    }
+
+    let mut out = Mesh::default();
+    let mut map: BTreeMap<(u32, i32, i32, i32, i32, i32), u32> = BTreeMap::new();
+    for (ti, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+        let fn0 = tri_n[ti];
+        let mut out_tri = [0u32; 3];
+        for (c, &vi) in tri.iter().enumerate() {
+            let mut sum = Vec3::ZERO;
+            for &tj in &vert_tris[vi as usize] {
+                let fn1 = tri_n[tj];
+                if fn0.dot(fn1) >= min_cos {
+                    sum += fn1;
+                }
+            }
+            let sn = sum.normalize_or(fn0);
+            let uv = mesh
+                .uvs
+                .get(vi as usize)
+                .copied()
+                .unwrap_or(Vec2::new(0.0, 0.0));
+            let key = (
+                vi,
+                (uv.x * 1e4).round() as i32,
+                (uv.y * 1e4).round() as i32,
+                (sn.x * 1e3).round() as i32,
+                (sn.y * 1e3).round() as i32,
+                (sn.z * 1e3).round() as i32,
+            );
+            let new_idx = *map
+                .entry(key)
+                .or_insert_with(|| out.add_vertex(mesh.positions[vi as usize], sn, uv));
+            out_tri[c] = new_idx;
+        }
+        out.add_tri(out_tri[0], out_tri[1], out_tri[2]);
+    }
+    *mesh = out;
 }
 
 /// Splits triangles whose edges pass strictly through another existing vertex (T-junctions) so CSG seams are manifold.

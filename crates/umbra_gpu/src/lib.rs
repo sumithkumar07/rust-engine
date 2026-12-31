@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
 use umbra_geom::Bvh;
-use umbra_math::{Mat4, Ray, Vec3};
-use umbra_render::{atrous_denoise, Framebuffer, PixelAccum, RenderBackend, RenderError};
+use umbra_math::{Aabb, Mat4, Ray, Vec3};
+use umbra_render::{finalize_framebuffer, Framebuffer, PixelAccum, RenderBackend, RenderError};
 use umbra_scene::material_nodes::{NodeSlot, NoiseKind, ShaderNodeOp};
 use umbra_scene::{AreaShape, CompiledScene, LightKind, RenderSettings, Tonemap, Triangle};
 use wgpu::util::DeviceExt;
@@ -71,6 +72,45 @@ impl ByteWriter {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BlasSpan {
+    node_off: u32,
+    tri_off: u32,
+}
+
+struct CachedGeom {
+    sig: (u64, u64, usize),
+    bvh_buf: Arc<wgpu::Buffer>,
+    tri_buf: Arc<wgpu::Buffer>,
+    node_count: u32,
+    tri_count: u32,
+    blas_spans: Vec<BlasSpan>,
+}
+
+struct CachedSceneData {
+    sig: (u64, u64, usize),
+    buf: Arc<wgpu::Buffer>,
+}
+
+struct CachedOutput {
+    capacity: u64,
+    out_buf: Arc<wgpu::Buffer>,
+    staging_buf: Arc<wgpu::Buffer>,
+}
+
+struct CachedBlasBuild {
+    nodes: Vec<umbra_geom::BvhNodeView>,
+    order: Vec<u32>,
+}
+
+#[derive(Default)]
+struct GpuSceneCache {
+    blas_bvhs: HashMap<(u64, u64, usize), Arc<CachedBlasBuild>>,
+    geom: Option<CachedGeom>,
+    scene_data: Option<CachedSceneData>,
+    output_pool: Vec<CachedOutput>,
+}
+
 struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -78,6 +118,8 @@ struct GpuState {
     pt_pipeline: wgpu::ComputePipeline,
     raster_layout: wgpu::BindGroupLayout,
     raster_pipeline: wgpu::RenderPipeline,
+    cache: Mutex<GpuSceneCache>,
+    exec_lock: Mutex<()>,
 }
 
 static GPU_STATE: OnceLock<Result<GpuState, String>> = OnceLock::new();
@@ -247,7 +289,115 @@ fn init_gpu_state() -> Result<GpuState, RenderError> {
         pt_pipeline,
         raster_layout,
         raster_pipeline,
+        cache: Mutex::new(GpuSceneCache::default()),
+        exec_lock: Mutex::new(()),
     })
+}
+
+fn hash_bytes_128(slice: &[u8]) -> (u64, u64) {
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
+    for chunk in slice.chunks(8) {
+        let mut buf = [0u8; 8];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let v = u64::from_le_bytes(buf);
+        h1 ^= v;
+        h1 = h1.wrapping_mul(0x100_0000_01b3);
+        h2 = h2
+            .wrapping_add(v)
+            .rotate_left(17)
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    (h1, h2)
+}
+
+fn hash_f32_vec(h1: &mut u64, h2: &mut u64, v: f32) {
+    let x = v.to_bits() as u64;
+    *h1 = (*h1 ^ x).wrapping_mul(0x100_0000_01b3);
+    *h2 = (*h2)
+        .wrapping_add(x ^ 0x517c_c1b7_2722_0a95)
+        .rotate_left(13);
+}
+
+fn hash_vec3(h1: &mut u64, h2: &mut u64, v: Vec3) {
+    hash_f32_vec(h1, h2, v.x);
+    hash_f32_vec(h1, h2, v.y);
+    hash_f32_vec(h1, h2, v.z);
+}
+
+fn hash_tri(h1: &mut u64, h2: &mut u64, t: &Triangle) {
+    hash_vec3(h1, h2, t.v0);
+    hash_vec3(h1, h2, t.e1);
+    hash_vec3(h1, h2, t.e2);
+    hash_vec3(h1, h2, t.n0);
+    *h1 = (*h1 ^ (t.material_id as u64)).wrapping_mul(0x100_0000_01b3);
+    *h2 = (*h2 ^ u64::from(t.emissive)).rotate_left(9);
+}
+
+fn dense_base_light_id(ids: &[i32]) -> Option<i32> {
+    let first = *ids.first()?;
+    if first < 0 {
+        return None;
+    }
+    for (k, &id) in ids.iter().enumerate() {
+        if id != first + k as i32 {
+            return None;
+        }
+    }
+    Some(first)
+}
+
+fn can_use_gpu_tlas(scene: &CompiledScene) -> bool {
+    if !scene.use_tlas || scene.tlas.instances.is_empty() || scene.blases.is_empty() {
+        return false;
+    }
+    scene.tlas.instances.iter().all(|inst| {
+        inst.singular
+            || !inst.emissive
+            || (inst.emissive_tri_light_ids.len() == scene.blases[inst.blas_id as usize].tris.len()
+                && dense_base_light_id(&inst.emissive_tri_light_ids).is_some())
+    })
+}
+
+fn push_tri_bytes(w: &mut ByteWriter, t: &Triangle, light_id: i32, orig_tri_idx: u32) {
+    w.push_vec3(t.v0);
+    w.push_u32(t.material_id);
+    w.push_vec3(t.e1);
+    w.push_f32(t.area);
+    w.push_vec3(t.e2);
+    w.push_i32(light_id);
+    w.push_vec3(t.n0);
+    w.push_u32(u32::from(t.emissive));
+    w.push_vec3(t.n1);
+    w.push_u32(orig_tri_idx);
+    w.push_vec3(t.n2);
+    w.push_u32(0);
+    w.push_f32(t.uv0.x);
+    w.push_f32(t.uv0.y);
+    w.push_f32(t.uv1.x);
+    w.push_f32(t.uv1.y);
+    w.push_f32(t.uv2.x);
+    w.push_f32(t.uv2.y);
+    w.push_f32(0.0);
+    w.push_f32(0.0);
+}
+
+fn push_mat4_rows(w: &mut ByteWriter, m: &Mat4) {
+    for row in 0..3 {
+        w.push_f32(m.m[row]);
+        w.push_f32(m.m[4 + row]);
+        w.push_f32(m.m[8 + row]);
+        w.push_f32(m.m[12 + row]);
+    }
+}
+
+fn push_mat3_rows(w: &mut ByteWriter, m: &umbra_math::Mat3) {
+    for row in 0..3 {
+        w.push_f32(m.m[row]);
+        w.push_f32(m.m[3 + row]);
+        w.push_f32(m.m[6 + row]);
+        w.push_f32(0.0);
+    }
 }
 
 fn flatten_gpu_geometry(scene: &CompiledScene) -> (Vec<Triangle>, Vec<i32>, Bvh) {
@@ -328,299 +478,581 @@ impl RenderBackend for GpuPathTracer {
         scene: &CompiledScene,
         settings: &RenderSettings,
     ) -> Result<Framebuffer, RenderError> {
-        let w = settings.width;
-        let h = settings.height;
-        if w == 0 || h == 0 || w > 8192 || h > 8192 {
-            return Err(RenderError("invalid render resolution".into()));
-        }
-        let samples = settings.samples.max(1);
-        let state = get_gpu_state()?;
-        let device = &state.device;
-        let queue = &state.queue;
-        let (tris, tri_light_ids, bvh) = flatten_gpu_geometry(scene);
-        let bvh_nodes = bvh.nodes_view();
-        let bvh_order = bvh.order();
-        let do_denoise = settings.denoise && w >= 3 && h >= 3;
+        let want_guides = settings.denoise && settings.width >= 3 && settings.height >= 3;
+        let (accum, rays, non_finite) = render_gpu_hdr(scene, settings, want_guides)?;
+        Ok(finalize_framebuffer(
+            &accum,
+            settings.width,
+            settings.height,
+            settings,
+            rays,
+            non_finite,
+        ))
+    }
 
-        let mut mat_node_vecs: Vec<[f32; 4]> = Vec::new();
-        let mut mat_graph_ranges: Vec<(u32, u32)> = Vec::with_capacity(scene.materials.len());
-        for m in &scene.materials {
-            if let Some(graph) = &m.graph {
-                if !graph.nodes.is_empty() {
-                    let start = mat_node_vecs.len() as u32;
-                    pack_material_graph(graph, &mut mat_node_vecs);
-                    mat_graph_ranges.push((start, graph.nodes.len() as u32));
-                    continue;
-                }
+    fn render_linear(
+        &self,
+        scene: &CompiledScene,
+        settings: &RenderSettings,
+    ) -> Result<(Vec<PixelAccum>, u64), RenderError> {
+        let (accum, rays, _non_finite) = render_gpu_hdr(scene, settings, true)?;
+        Ok((accum, rays))
+    }
+}
+
+fn render_gpu_hdr(
+    scene: &CompiledScene,
+    settings: &RenderSettings,
+    want_guides: bool,
+) -> Result<(Vec<PixelAccum>, u64, u64), RenderError> {
+    let w = settings.width;
+    let h = settings.height;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(RenderError("invalid render resolution".into()));
+    }
+    let samples = settings.samples.max(1);
+    let state = get_gpu_state()?;
+    let device = &state.device;
+    let queue = &state.queue;
+    let do_denoise = want_guides;
+    let use_tlas_gpu = can_use_gpu_tlas(scene);
+
+    let (geom_sig, node_count, tri_count, blas_spans, bvh_buf, tri_buf) = if use_tlas_gpu {
+        let mut h1 = 0x517c_c1b7_2722_0a95u64 ^ (scene.blases.len() as u64);
+        let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
+        let mut total_tris = 0usize;
+        let mut blas_keys = Vec::with_capacity(scene.blases.len());
+        for blas in &scene.blases {
+            let mut bh1 = 0xcbf2_9ce4_8422_2325u64 ^ (blas.tris.len() as u64);
+            let mut bh2 = 0x9e37_79b9_7f4a_7c15u64;
+            for t in &blas.tris {
+                hash_tri(&mut bh1, &mut bh2, t);
             }
-            mat_graph_ranges.push((0, 0));
+            h1 = (h1 ^ bh1).wrapping_mul(0x100_0000_01b3);
+            h2 = h2.wrapping_add(bh2).rotate_left(7);
+            total_tris += blas.tris.len();
+            blas_keys.push((bh1, bh2, blas.tris.len()));
         }
+        let sig = (h1, h2, total_tris.wrapping_add(0x1_0000_0000));
 
-        let mat_offset_v4 = 0u32;
-        let light_offset_v4 = (scene.materials.len() as u32) * 6;
-        let tex_meta_offset_v4 = light_offset_v4 + (scene.lights.len() as u32) * 5;
-        let tex_pix_offset_v4 = tex_meta_offset_v4 + (scene.textures.len() as u32);
-        let tex_pix_total_v4: u32 = scene.textures.iter().map(|t| t.pixels.len() as u32).sum();
-        let mat_node_offset_v4 = tex_pix_offset_v4 + tex_pix_total_v4;
-
-        let mut params_w = ByteWriter::new();
-        let cam = &scene.camera;
-        params_w.push_vec3(cam.pos);
-        params_w.push_f32((cam.fov_y.to_radians() * 0.5).tan());
-        params_w.push_vec3(cam.forward);
-        params_w.push_f32(cam.orthographic_size.unwrap_or(0.0));
-        params_w.push_vec3(cam.right);
-        params_w.push_f32(cam.aperture);
-        params_w.push_vec3(cam.up);
-        params_w.push_f32(cam.focus_distance);
-        params_w.push_vec3(scene.environment.color);
-        params_w.push_f32(scene.environment.strength);
-        params_w.push_vec3(scene.environment.sun_direction);
-        params_w.push_f32(scene.environment.turbidity);
-        params_w.push_u32(w);
-        params_w.push_u32(h);
-        params_w.push_u32(samples);
-        params_w.push_u32((settings.seed & 0xffff_ffff) as u32);
-        params_w.push_u32(settings.max_bounces);
-        params_w.push_u32(match settings.tonemap {
-            Tonemap::Agx => 0,
-            Tonemap::Aces => 1,
-            Tonemap::None => 2,
-        });
-        params_w.push_u32(scene.lights.len() as u32);
-        params_w.push_u32(bvh_nodes.len() as u32);
-        params_w.push_u32(bvh_order.len() as u32);
-        params_w.push_i32(scene.environment.hdri.map(|i| i as i32).unwrap_or(-1));
-        params_w.push_u32(u32::from(cam.orthographic_size.is_some()));
-        params_w.push_u32(u32::from(scene.environment.sky));
-        params_w.push_u32(mat_offset_v4);
-        params_w.push_u32(light_offset_v4);
-        params_w.push_u32(tex_meta_offset_v4);
-        params_w.push_u32(tex_pix_offset_v4);
-        params_w.push_u32(mat_node_offset_v4);
-        params_w.push_f32(scene.environment.fog_density);
-        params_w.push_u32(u32::from(do_denoise));
-        params_w.push_u32(u32::from(settings.restir && scene.lights.len() > 1));
-        params_w.push_u32(0); // sample_start at byte 176..180
-        params_w.push_u32(0); // chunk_samples at byte 180..184
-        params_w.push_u32(0);
-        params_w.push_u32(0);
-        let params_bytes = params_w.finish_non_empty(192);
-
-        let mut nodes_w = ByteWriter::new();
-        for n in &bvh_nodes {
-            nodes_w.push_vec3(n.bounds.min);
-            nodes_w.push_u32(n.left_first);
-            nodes_w.push_vec3(n.bounds.max);
-            nodes_w.push_u32(n.count);
-        }
-        let nodes_bytes = nodes_w.finish_non_empty(32);
-
-        // Emit triangles directly in BVH leaf order to keep traversal 4 storage buffers cleanly.
-        let mut tris_w = ByteWriter::new();
-        for &orig_idx in bvh_order {
-            let idx = orig_idx as usize;
-            let t = &tris[idx];
-            tris_w.push_vec3(t.v0);
-            tris_w.push_u32(t.material_id);
-            tris_w.push_vec3(t.e1);
-            tris_w.push_f32(t.area);
-            tris_w.push_vec3(t.e2);
-            tris_w.push_i32(tri_light_ids.get(idx).copied().unwrap_or(-1));
-            tris_w.push_vec3(t.n0);
-            tris_w.push_u32(u32::from(t.emissive));
-            tris_w.push_vec3(t.n1);
-            tris_w.push_u32(0);
-            tris_w.push_vec3(t.n2);
-            tris_w.push_u32(0);
-            tris_w.push_f32(t.uv0.x);
-            tris_w.push_f32(t.uv0.y);
-            tris_w.push_f32(t.uv1.x);
-            tris_w.push_f32(t.uv1.y);
-            tris_w.push_f32(t.uv2.x);
-            tris_w.push_f32(t.uv2.y);
-            tris_w.push_f32(0.0);
-            tris_w.push_f32(0.0);
-        }
-        let tris_bytes = tris_w.finish_non_empty(128);
-
-        let mut scene_w = ByteWriter::new();
-        for (mi, m) in scene.materials.iter().enumerate() {
-            scene_w.push_vec3(m.base);
-            scene_w.push_f32(m.opacity);
-            scene_w.push_vec3(m.radiance());
-            scene_w.push_f32(m.ior);
-            scene_w.push_f32(m.roughness);
-            scene_w.push_f32(m.metallic);
-            scene_w.push_f32(m.clearcoat);
-            scene_w.push_f32(m.clearcoat_roughness);
-            scene_w.push_f32(m.transmission);
-            scene_w.push_f32(m.base_texture.map(|i| i as f32).unwrap_or(-1.0));
-            scene_w.push_f32(m.roughness_texture.map(|i| i as f32).unwrap_or(-1.0));
-            scene_w.push_f32(m.metallic_texture.map(|i| i as f32).unwrap_or(-1.0));
-            scene_w.push_f32(m.normal_texture.map(|i| i as f32).unwrap_or(-1.0));
-            scene_w.push_f32(m.emission_texture.map(|i| i as f32).unwrap_or(-1.0));
-            scene_w.push_f32(m.emission_strength);
-            scene_w.push_f32(m.dispersion);
-            let (g_start, g_count) = mat_graph_ranges[mi];
-            scene_w.push_f32(g_start as f32);
-            scene_w.push_f32(g_count as f32);
-            scene_w.push_f32(0.0);
-            scene_w.push_f32(0.0);
-        }
-        for lt in &scene.lights {
-            match lt.kind {
-                LightKind::Area { shape, normal } => match shape {
-                    AreaShape::Rect { u, v, area } => {
-                        scene_w.push_f32(0.0);
-                        scene_w.push_vec3(lt.position);
-                        scene_w.push_vec3(normal);
-                        scene_w.push_f32(area);
-                        scene_w.push_vec3(lt.radiance);
-                        scene_w.push_f32(0.0);
-                        scene_w.push_vec3(u);
-                        scene_w.push_f32(0.0);
-                        scene_w.push_vec3(v);
-                        scene_w.push_f32(0.0);
-                    }
-                    AreaShape::Disk { u, v, area } => {
-                        scene_w.push_f32(1.0);
-                        scene_w.push_vec3(lt.position);
-                        scene_w.push_vec3(normal);
-                        scene_w.push_f32(area);
-                        scene_w.push_vec3(lt.radiance);
-                        scene_w.push_f32(0.0);
-                        scene_w.push_vec3(u);
-                        scene_w.push_f32(0.0);
-                        scene_w.push_vec3(v);
-                        scene_w.push_f32(0.0);
-                    }
-                    AreaShape::Triangle { v0, e1, e2, area } => {
-                        scene_w.push_f32(2.0);
-                        scene_w.push_vec3(v0);
-                        scene_w.push_vec3(normal);
-                        scene_w.push_f32(area);
-                        scene_w.push_vec3(lt.radiance);
-                        scene_w.push_f32(0.0);
-                        scene_w.push_vec3(e1);
-                        scene_w.push_f32(0.0);
-                        scene_w.push_vec3(e2);
-                        scene_w.push_f32(0.0);
-                    }
-                },
-                LightKind::Point { .. } => {
-                    scene_w.push_f32(3.0);
-                    scene_w.push_vec3(lt.position);
-                    scene_w.push_vec3(Vec3::Y);
-                    scene_w.push_f32(0.0);
-                    // GPU point lights use delta `geom = 1 / d^2`; match CPU spherical-cap integral:
-                    // E[radiance * (0.5 * source_area) * cos_light] = color * power / (4 * PI).
-                    scene_w.push_vec3(lt.color * lt.power / (4.0 * std::f32::consts::PI));
-                    scene_w.push_f32(0.0);
-                    // Store CPU-equivalent surface radiance in u_pad.xyz for volumetric fog matching.
-                    scene_w.push_vec3(lt.radiance);
-                    for _ in 0..5 {
-                        scene_w.push_f32(0.0);
-                    }
-                }
-                LightKind::Directional { direction, .. } => {
-                    scene_w.push_f32(4.0);
-                    scene_w.push_vec3(Vec3::ZERO);
-                    scene_w.push_vec3(direction);
-                    scene_w.push_f32(0.0);
-                    scene_w.push_vec3(lt.radiance);
-                    for _ in 0..9 {
-                        scene_w.push_f32(0.0);
-                    }
-                }
-            }
-        }
-        let mut offset = 0u32;
-        for tex in &scene.textures {
-            scene_w.push_f32(offset as f32);
-            scene_w.push_f32(tex.width as f32);
-            scene_w.push_f32(tex.height as f32);
-            scene_w.push_f32(0.0);
-            offset = offset.saturating_add(tex.pixels.len() as u32);
-        }
-        for tex in &scene.textures {
-            for &[r, g, b, a] in &tex.pixels {
-                scene_w.push_f32(r);
-                scene_w.push_f32(g);
-                scene_w.push_f32(b);
-                scene_w.push_f32(a);
-            }
-        }
-        for [a, b, c, d] in &mat_node_vecs {
-            scene_w.push_f32(*a);
-            scene_w.push_f32(*b);
-            scene_w.push_f32(*c);
-            scene_w.push_f32(*d);
-        }
-        let scene_bytes = scene_w.finish_non_empty(16);
-
-        let stride_v4 = if do_denoise { 3u64 } else { 1u64 };
-        let out_size = (w as u64) * (h as u64) * stride_v4 * 16;
-
-        let make_storage = |label: &str, data: &[u8]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: data,
-                usage: wgpu::BufferUsages::STORAGE,
+        let cached_hit = {
+            let guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.geom.as_ref().filter(|g| g.sig == sig).map(|g| {
+                (
+                    g.node_count,
+                    g.tri_count,
+                    g.blas_spans.clone(),
+                    Arc::clone(&g.bvh_buf),
+                    Arc::clone(&g.tri_buf),
+                )
             })
         };
-        let mut params_bytes = params_bytes;
-        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("params"),
-            contents: &params_bytes,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let bvh_buf = make_storage("bvh_nodes", &nodes_bytes);
-        let tri_buf = make_storage("tris", &tris_bytes);
-        let scene_buf = make_storage("scene_data", &scene_bytes);
+        if let Some((nc, tc, spans, bb, tb)) = cached_hit {
+            (sig, nc, tc, spans, bb, tb)
+        } else {
+            let mut nodes_w = ByteWriter::new();
+            let mut tris_w = ByteWriter::new();
+            let mut spans = Vec::with_capacity(scene.blases.len());
+            let mut cur_node_off = 0u32;
+            let mut cur_tri_off = 0u32;
+            for (bi, blas) in scene.blases.iter().enumerate() {
+                let key = blas_keys[bi];
+                let cached_bvh = {
+                    let guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.blas_bvhs.get(&key).cloned()
+                };
+                let bvh_data = if let Some(b) = cached_bvh {
+                    b
+                } else {
+                    let built = Bvh::build(&blas.tris);
+                    let arc = Arc::new(CachedBlasBuild {
+                        nodes: built.nodes_view(),
+                        order: built.order().to_vec(),
+                    });
+                    let mut guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.blas_bvhs.len() >= 256 {
+                        guard.blas_bvhs.clear();
+                    }
+                    guard.blas_bvhs.insert(key, Arc::clone(&arc));
+                    arc
+                };
+                spans.push(BlasSpan {
+                    node_off: cur_node_off,
+                    tri_off: cur_tri_off,
+                });
+                for n in &bvh_data.nodes {
+                    nodes_w.push_vec3(n.bounds.min);
+                    let lf = if n.count > 0 {
+                        n.left_first + cur_tri_off
+                    } else {
+                        n.left_first + cur_node_off
+                    };
+                    nodes_w.push_u32(lf);
+                    nodes_w.push_vec3(n.bounds.max);
+                    nodes_w.push_u32(n.count);
+                }
+                for &orig_idx in &bvh_data.order {
+                    let t = &blas.tris[orig_idx as usize];
+                    push_tri_bytes(&mut tris_w, t, -1, orig_idx);
+                }
+                cur_node_off += bvh_data.nodes.len() as u32;
+                cur_tri_off += bvh_data.order.len() as u32;
+            }
+            let nodes_bytes = nodes_w.finish_non_empty(32);
+            let tris_bytes = tris_w.finish_non_empty(128);
+            let bb = Arc::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("bvh_nodes"),
+                    contents: &nodes_bytes,
+                    usage: wgpu::BufferUsages::STORAGE,
+                }),
+            );
+            let tb = Arc::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tris"),
+                    contents: &tris_bytes,
+                    usage: wgpu::BufferUsages::STORAGE,
+                }),
+            );
+            let mut guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.geom = Some(CachedGeom {
+                sig,
+                bvh_buf: Arc::clone(&bb),
+                tri_buf: Arc::clone(&tb),
+                node_count: cur_node_off,
+                tri_count: cur_tri_off,
+                blas_spans: spans.clone(),
+            });
+            (sig, cur_node_off, cur_tri_off, spans, bb, tb)
+        }
+    } else {
+        let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+        let mut h2 = 0x517c_c1b7_2722_0a95u64;
+        let tri_count_est = if !scene.use_tlas && !scene.triangles.is_empty() {
+            for t in &scene.triangles {
+                hash_tri(&mut h1, &mut h2, t);
+            }
+            for &lid in &scene.tri_light_ids {
+                h1 = (h1 ^ lid as u64).wrapping_mul(0x100_0000_01b3);
+            }
+            scene.triangles.len()
+        } else {
+            for inst in &scene.tlas.instances {
+                hash_f32_vec(&mut h1, &mut h2, inst.world_bounds.min.x);
+                hash_f32_vec(&mut h1, &mut h2, inst.world_bounds.max.z);
+                for v in inst.transform.m {
+                    hash_f32_vec(&mut h1, &mut h2, v);
+                }
+                h1 = (h1 ^ inst.blas_id as u64 ^ ((inst.material_id as u64) << 16))
+                    .wrapping_mul(0x100_0000_01b3);
+                if let Some(b) = scene.blases.get(inst.blas_id as usize) {
+                    h2 = h2.wrapping_add(b.tris.len() as u64).rotate_left(11);
+                    for t in &b.tris {
+                        hash_tri(&mut h1, &mut h2, t);
+                    }
+                }
+            }
+            scene.tlas.instances.len()
+        };
+        let sig = (h1, h2, tri_count_est);
 
-        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("out_pixels"),
-            size: out_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("staging_pixels"),
-            size: out_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let cached_hit = {
+            let guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.geom.as_ref().filter(|g| g.sig == sig).map(|g| {
+                (
+                    g.node_count,
+                    g.tri_count,
+                    Arc::clone(&g.bvh_buf),
+                    Arc::clone(&g.tri_buf),
+                )
+            })
+        };
+        if let Some((nc, tc, bb, tb)) = cached_hit {
+            (sig, nc, tc, Vec::new(), bb, tb)
+        } else {
+            let (tris, tri_light_ids, bvh) = flatten_gpu_geometry(scene);
+            let bvh_nodes = bvh.nodes_view();
+            let bvh_order = bvh.order();
+            let mut nodes_w = ByteWriter::new();
+            for n in &bvh_nodes {
+                nodes_w.push_vec3(n.bounds.min);
+                nodes_w.push_u32(n.left_first);
+                nodes_w.push_vec3(n.bounds.max);
+                nodes_w.push_u32(n.count);
+            }
+            let nodes_bytes = nodes_w.finish_non_empty(32);
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pt_bg"),
-            layout: &state.pt_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: tri_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: scene_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: out_buf.as_entire_binding(),
-                },
-            ],
-        });
+            let mut tris_w = ByteWriter::new();
+            for &orig_idx in bvh_order {
+                let idx = orig_idx as usize;
+                let t = &tris[idx];
+                push_tri_bytes(
+                    &mut tris_w,
+                    t,
+                    tri_light_ids.get(idx).copied().unwrap_or(-1),
+                    orig_idx,
+                );
+            }
+            let tris_bytes = tris_w.finish_non_empty(128);
+            let nc = bvh_nodes.len() as u32;
+            let tc = bvh_order.len() as u32;
+            let bb = Arc::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("bvh_nodes"),
+                    contents: &nodes_bytes,
+                    usage: wgpu::BufferUsages::STORAGE,
+                }),
+            );
+            let tb = Arc::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tris"),
+                    contents: &tris_bytes,
+                    usage: wgpu::BufferUsages::STORAGE,
+                }),
+            );
+            let mut guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.geom = Some(CachedGeom {
+                sig,
+                bvh_buf: Arc::clone(&bb),
+                tri_buf: Arc::clone(&tb),
+                node_count: nc,
+                tri_count: tc,
+                blas_spans: Vec::new(),
+            });
+            (sig, nc, tc, Vec::new(), bb, tb)
+        }
+    };
+    let _ = geom_sig;
 
-        // Dispatch in bounded sample chunks so Windows WDDM quantum/TDR timers never stall
-        // heavy multi-sample compute shaders; accumulate HDR linear radiance across passes.
+    let mut mat_node_vecs: Vec<[f32; 4]> = Vec::new();
+    let mut mat_graph_ranges: Vec<(u32, u32)> = Vec::with_capacity(scene.materials.len());
+    for m in &scene.materials {
+        if let Some(graph) = &m.graph {
+            if !graph.nodes.is_empty() {
+                let start = mat_node_vecs.len() as u32;
+                pack_material_graph(graph, &mut mat_node_vecs);
+                mat_graph_ranges.push((start, graph.nodes.len() as u32));
+                continue;
+            }
+        }
+        mat_graph_ranges.push((0, 0));
+    }
+
+    let mat_offset_v4 = 0u32;
+    let light_offset_v4 = (scene.materials.len() as u32) * 6;
+    let tex_meta_offset_v4 = light_offset_v4 + (scene.lights.len() as u32) * 5;
+    let tex_pix_offset_v4 = tex_meta_offset_v4 + (scene.textures.len() as u32);
+    let tex_pix_total_v4: u32 = scene.textures.iter().map(|t| t.pixels.len() as u32).sum();
+    let mat_node_offset_v4 = tex_pix_offset_v4 + tex_pix_total_v4;
+
+    let mut scene_w = ByteWriter::new();
+    for (mi, m) in scene.materials.iter().enumerate() {
+        scene_w.push_vec3(m.base);
+        scene_w.push_f32(m.opacity);
+        scene_w.push_vec3(m.radiance());
+        scene_w.push_f32(m.ior);
+        scene_w.push_f32(m.roughness);
+        scene_w.push_f32(m.metallic);
+        scene_w.push_f32(m.clearcoat);
+        scene_w.push_f32(m.clearcoat_roughness);
+        scene_w.push_f32(m.transmission);
+        scene_w.push_f32(m.base_texture.map(|i| i as f32).unwrap_or(-1.0));
+        scene_w.push_f32(m.roughness_texture.map(|i| i as f32).unwrap_or(-1.0));
+        scene_w.push_f32(m.metallic_texture.map(|i| i as f32).unwrap_or(-1.0));
+        scene_w.push_f32(m.normal_texture.map(|i| i as f32).unwrap_or(-1.0));
+        scene_w.push_f32(m.emission_texture.map(|i| i as f32).unwrap_or(-1.0));
+        scene_w.push_f32(m.emission_strength);
+        scene_w.push_f32(m.dispersion);
+        let (g_start, g_count) = mat_graph_ranges[mi];
+        scene_w.push_f32(g_start as f32);
+        scene_w.push_f32(g_count as f32);
+        scene_w.push_f32(0.0);
+        scene_w.push_f32(0.0);
+    }
+    for lt in &scene.lights {
+        match lt.kind {
+            LightKind::Area { shape, normal } => match shape {
+                AreaShape::Rect { u, v, area } => {
+                    scene_w.push_f32(0.0);
+                    scene_w.push_vec3(lt.position);
+                    scene_w.push_vec3(normal);
+                    scene_w.push_f32(area);
+                    scene_w.push_vec3(lt.radiance);
+                    scene_w.push_f32(0.0);
+                    scene_w.push_vec3(u);
+                    scene_w.push_f32(0.0);
+                    scene_w.push_vec3(v);
+                    scene_w.push_f32(0.0);
+                }
+                AreaShape::Disk { u, v, area } => {
+                    scene_w.push_f32(1.0);
+                    scene_w.push_vec3(lt.position);
+                    scene_w.push_vec3(normal);
+                    scene_w.push_f32(area);
+                    scene_w.push_vec3(lt.radiance);
+                    scene_w.push_f32(0.0);
+                    scene_w.push_vec3(u);
+                    scene_w.push_f32(0.0);
+                    scene_w.push_vec3(v);
+                    scene_w.push_f32(0.0);
+                }
+                AreaShape::Triangle { v0, e1, e2, area } => {
+                    scene_w.push_f32(2.0);
+                    scene_w.push_vec3(v0);
+                    scene_w.push_vec3(normal);
+                    scene_w.push_f32(area);
+                    scene_w.push_vec3(lt.radiance);
+                    scene_w.push_f32(0.0);
+                    scene_w.push_vec3(e1);
+                    scene_w.push_f32(0.0);
+                    scene_w.push_vec3(e2);
+                    scene_w.push_f32(0.0);
+                }
+            },
+            LightKind::Point { .. } => {
+                scene_w.push_f32(3.0);
+                scene_w.push_vec3(lt.position);
+                scene_w.push_vec3(Vec3::Y);
+                scene_w.push_f32(0.0);
+                scene_w.push_vec3(lt.color * lt.power / (4.0 * std::f32::consts::PI));
+                scene_w.push_f32(0.0);
+                scene_w.push_vec3(lt.radiance);
+                for _ in 0..5 {
+                    scene_w.push_f32(0.0);
+                }
+            }
+            LightKind::Directional { direction, .. } => {
+                scene_w.push_f32(4.0);
+                scene_w.push_vec3(Vec3::ZERO);
+                scene_w.push_vec3(direction);
+                scene_w.push_f32(0.0);
+                scene_w.push_vec3(lt.radiance);
+                for _ in 0..9 {
+                    scene_w.push_f32(0.0);
+                }
+            }
+        }
+    }
+    let mut offset = 0u32;
+    for tex in &scene.textures {
+        scene_w.push_f32(offset as f32);
+        scene_w.push_f32(tex.width as f32);
+        scene_w.push_f32(tex.height as f32);
+        scene_w.push_f32(0.0);
+        offset = offset.saturating_add(tex.pixels.len() as u32);
+    }
+    for tex in &scene.textures {
+        for &[r, g, b, a] in &tex.pixels {
+            scene_w.push_f32(r);
+            scene_w.push_f32(g);
+            scene_w.push_f32(b);
+            scene_w.push_f32(a);
+        }
+    }
+    for [a, b, c, d] in &mat_node_vecs {
+        scene_w.push_f32(*a);
+        scene_w.push_f32(*b);
+        scene_w.push_f32(*c);
+        scene_w.push_f32(*d);
+    }
+
+    let tlas_node_offset_v4 = mat_node_offset_v4 + (mat_node_vecs.len() as u32);
+    let mut tlas_node_count = 0u32;
+    let mut tlas_inst_offset_v4 = tlas_node_offset_v4;
+    if use_tlas_gpu {
+        let valid_insts: Vec<_> = scene
+            .tlas
+            .instances
+            .iter()
+            .filter(|i| !i.singular && (i.blas_id as usize) < blas_spans.len())
+            .collect();
+        let inst_bounds: Vec<Aabb> = valid_insts.iter().map(|i| i.world_bounds).collect();
+        let tl_bvh = Bvh::build_aabbs(&inst_bounds, 2);
+        let tl_nodes = tl_bvh.nodes_view();
+        let tl_order = tl_bvh.order();
+        tlas_node_count = tl_nodes.len() as u32;
+        for tn in &tl_nodes {
+            scene_w.push_vec3(tn.bounds.min);
+            scene_w.push_u32(tn.left_first);
+            scene_w.push_vec3(tn.bounds.max);
+            scene_w.push_u32(tn.count);
+        }
+        tlas_inst_offset_v4 = tlas_node_offset_v4 + tlas_node_count * 2;
+        for &orig_inst_idx in tl_order {
+            let inst = valid_insts[orig_inst_idx as usize];
+            let span = blas_spans[inst.blas_id as usize];
+            let base_light = if inst.emissive {
+                dense_base_light_id(&inst.emissive_tri_light_ids).unwrap_or(-1)
+            } else {
+                -1
+            };
+            push_mat4_rows(&mut scene_w, &inst.inv_transform);
+            push_mat4_rows(&mut scene_w, &inst.transform);
+            push_mat3_rows(&mut scene_w, &inst.normal_matrix);
+            scene_w.push_u32(span.node_off);
+            scene_w.push_u32(span.tri_off);
+            scene_w.push_u32(inst.material_id);
+            scene_w.push_i32(base_light);
+        }
+    }
+
+    let scene_bytes = scene_w.finish_non_empty(16);
+    let scene_h = hash_bytes_128(&scene_bytes);
+    let scene_sig = (scene_h.0, scene_h.1, scene_bytes.len());
+    let scene_buf = {
+        let cached = {
+            let guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .scene_data
+                .as_ref()
+                .filter(|s| s.sig == scene_sig)
+                .map(|s| Arc::clone(&s.buf))
+        };
+        if let Some(sb) = cached {
+            sb
+        } else {
+            let sb = Arc::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("scene_data"),
+                    contents: &scene_bytes,
+                    usage: wgpu::BufferUsages::STORAGE,
+                }),
+            );
+            let mut guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.scene_data = Some(CachedSceneData {
+                sig: scene_sig,
+                buf: Arc::clone(&sb),
+            });
+            sb
+        }
+    };
+
+    let mut params_w = ByteWriter::new();
+    let cam = &scene.camera;
+    params_w.push_vec3(cam.pos);
+    params_w.push_f32((cam.fov_y.to_radians() * 0.5).tan());
+    params_w.push_vec3(cam.forward);
+    params_w.push_f32(cam.orthographic_size.unwrap_or(0.0));
+    params_w.push_vec3(cam.right);
+    params_w.push_f32(cam.aperture);
+    params_w.push_vec3(cam.up);
+    params_w.push_f32(cam.focus_distance);
+    params_w.push_vec3(scene.environment.color);
+    params_w.push_f32(scene.environment.strength);
+    params_w.push_vec3(scene.environment.sun_direction);
+    params_w.push_f32(scene.environment.turbidity);
+    params_w.push_u32(w);
+    params_w.push_u32(h);
+    params_w.push_u32(samples);
+    params_w.push_u32((settings.seed & 0xffff_ffff) as u32);
+    params_w.push_u32(settings.max_bounces);
+    params_w.push_u32(match settings.tonemap {
+        Tonemap::Agx => 0,
+        Tonemap::Aces => 1,
+        Tonemap::None => 2,
+    });
+    params_w.push_u32(scene.lights.len() as u32);
+    params_w.push_u32(node_count);
+    params_w.push_u32(tri_count);
+    params_w.push_i32(scene.environment.hdri.map(|i| i as i32).unwrap_or(-1));
+    params_w.push_u32(u32::from(cam.orthographic_size.is_some()));
+    params_w.push_u32(u32::from(scene.environment.sky));
+    params_w.push_u32(mat_offset_v4);
+    params_w.push_u32(light_offset_v4);
+    params_w.push_u32(tex_meta_offset_v4);
+    params_w.push_u32(tex_pix_offset_v4);
+    params_w.push_u32(mat_node_offset_v4);
+    params_w.push_f32(scene.environment.fog_density);
+    params_w.push_u32(u32::from(do_denoise));
+    params_w.push_u32(u32::from(settings.restir && scene.lights.len() > 1));
+    params_w.push_u32(0); // sample_start at byte 176..180
+    params_w.push_u32(0); // chunk_samples at byte 180..184
+    params_w.push_f32(scene.environment.ground_fade); // 184..188
+    let explicit_light_count = scene
+        .lights
+        .iter()
+        .take_while(|l| {
+            !matches!(
+                l.kind,
+                LightKind::Area {
+                    shape: AreaShape::Triangle { .. },
+                    ..
+                }
+            )
+        })
+        .count() as u32;
+    params_w.push_u32(tlas_node_count); // 188..192
+    params_w.push_u32(tlas_node_offset_v4); // 192..196
+    params_w.push_u32(tlas_inst_offset_v4); // 196..200
+    params_w.push_u32(explicit_light_count); // 200..204
+    params_w.push_u32(0); // 204..208
+    let mut params_bytes = params_w.finish_non_empty(208);
+
+    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("params"),
+        contents: &params_bytes,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+
+    let stride_v4 = if do_denoise { 3u64 } else { 1u64 };
+    let out_size = (w as u64) * (h as u64) * stride_v4 * 16;
+    let (out_cap, out_buf, staging_buf) = {
+        let pooled = {
+            let mut guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .output_pool
+                .iter()
+                .position(|o| o.capacity >= out_size)
+                .map(|idx| guard.output_pool.swap_remove(idx))
+        };
+        if let Some(item) = pooled {
+            (item.capacity, item.out_buf, item.staging_buf)
+        } else {
+            let ob = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("out_pixels"),
+                size: out_size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            let sb = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("staging_pixels"),
+                size: out_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            (out_size, ob, sb)
+        }
+    };
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pt_bg"),
+        layout: &state.pt_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: bvh_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: tri_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: scene_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: out_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    let (accum, non_finite) = {
+        let _exec = state.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         const GPU_SAMPLE_CHUNK: u32 = 16;
         let mut sample_start = 0u32;
         while sample_start < samples {
@@ -653,70 +1085,55 @@ impl RenderBackend for GpuPathTracer {
             sample_start += chunk_samples;
         }
 
-        let (rgb, non_finite_pixels) = readback_hdr_accum_to_rgb(
-            device,
-            &staging_buf,
-            w,
-            h,
-            samples,
-            settings.exposure,
-            settings.tonemap,
-            do_denoise,
-        )?;
-        Ok(Framebuffer {
-            width: w,
-            height: h,
-            rgb,
-            rays: (w as u64) * (h as u64) * (samples as u64),
-            non_finite_pixels,
-        })
+        readback_hdr_accum(device, &staging_buf, out_size, w, h, samples, do_denoise)?
+    };
+    {
+        let mut guard = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.output_pool.len() < 4 {
+            guard.output_pool.push(CachedOutput {
+                capacity: out_cap,
+                out_buf,
+                staging_buf,
+            });
+        }
     }
+    Ok((
+        accum,
+        (w as u64) * (h as u64) * (samples as u64),
+        non_finite,
+    ))
 }
 
-fn bind_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn readback_hdr_accum_to_rgb(
+fn readback_hdr_accum(
     device: &wgpu::Device,
     staging: &wgpu::Buffer,
+    byte_len: u64,
     w: u32,
     h: u32,
     samples: u32,
-    exposure: f32,
-    tonemap: Tonemap,
     do_denoise: bool,
-) -> Result<(Vec<u8>, u64), RenderError> {
-    let slice = staging.slice(..);
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let status_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let r2 = Arc::clone(&ready);
-    let s2 = Arc::clone(&status_ok);
+) -> Result<(Vec<PixelAccum>, u64), RenderError> {
+    let slice = staging.slice(0..byte_len);
+    let result_slot: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
+        Arc::new(Mutex::new(None));
+    let slot_clone = Arc::clone(&result_slot);
     slice.map_async(wgpu::MapMode::Read, move |res| {
-        s2.store(res.is_ok(), std::sync::atomic::Ordering::SeqCst);
-        r2.store(true, std::sync::atomic::Ordering::SeqCst);
+        *slot_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
     });
     device.poll(wgpu::Maintain::Wait);
-    if !ready.load(std::sync::atomic::Ordering::SeqCst)
-        || !status_ok.load(std::sync::atomic::Ordering::SeqCst)
-    {
-        return Err(RenderError("failed to map GPU output buffer".into()));
+    let mapped = result_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match mapped {
+        Some(Ok(())) => {}
+        Some(Err(e)) => return Err(RenderError(format!("failed to map GPU output buffer: {e}"))),
+        None => {
+            return Err(RenderError(
+                "failed to map GPU output buffer: callback not invoked".into(),
+            ));
+        }
     }
     let data = slice.get_mapped_range();
     let count = (w as usize) * (h as usize);
     let inv_samples = 1.0 / (samples.max(1) as f32);
-    let exp_scale = 2.0f32.powf(exposure.clamp(-20.0, 20.0));
-    let mut rgb = Vec::with_capacity(count * 3);
     let mut non_finite = 0u64;
     let read_vec3 = |bytes: &[u8]| {
         Vec3::new(
@@ -725,8 +1142,8 @@ fn readback_hdr_accum_to_rgb(
             f32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
         )
     };
+    let mut accum = Vec::with_capacity(count);
     if do_denoise {
-        let mut accum = Vec::with_capacity(count);
         for chunk in data.as_chunks::<48>().0.iter().take(count) {
             let color = read_vec3(&chunk[0..16]) * inv_samples;
             let albedo = read_vec3(&chunk[16..32]) * inv_samples;
@@ -740,24 +1157,35 @@ fn readback_hdr_accum_to_rgb(
                 normal,
             });
         }
-        drop(data);
-        staging.unmap();
-        let denoised = atrous_denoise(&accum, w as usize, h as usize);
-        for c in denoised {
-            rgb.extend_from_slice(&umbra_render::tonemap_to_srgb_bytes(c * exp_scale, tonemap));
+    } else {
+        for chunk in data.as_chunks::<16>().0.iter().take(count) {
+            let color = read_vec3(chunk) * inv_samples;
+            if !color.is_finite() {
+                non_finite += 1;
+            }
+            accum.push(PixelAccum {
+                color,
+                albedo: Vec3::ZERO,
+                normal: Vec3::Y,
+            });
         }
-        return Ok((rgb, non_finite));
-    }
-    for chunk in data.as_chunks::<16>().0.iter().take(count) {
-        let c = read_vec3(chunk) * inv_samples;
-        if !c.is_finite() {
-            non_finite += 1;
-        }
-        rgb.extend_from_slice(&umbra_render::tonemap_to_srgb_bytes(c * exp_scale, tonemap));
     }
     drop(data);
     staging.unmap();
-    Ok((rgb, non_finite))
+    Ok((accum, non_finite))
+}
+
+fn bind_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
 }
 
 fn slot_to_id(slot: NodeSlot) -> f32 {
@@ -945,6 +1373,7 @@ impl RenderBackend for GpuRasterPreview {
         let color_view = color_tex.create_view(&Default::default());
         let depth_view = depth_tex.create_view(&Default::default());
 
+        let _exec = state.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raster_bg"),
@@ -1160,9 +1589,17 @@ mod tests {
     use umbra_render::CpuPathTracer;
     use umbra_scene::{build_from_document, compile};
 
+    fn gpu_ready_or_skip() -> bool {
+        match get_gpu_state() {
+            Ok(_) => true,
+            Err(e) if e.0.contains("no headless wgpu") => false,
+            Err(e) => panic!("GPU init/shader validation failed despite adapter: {e}"),
+        }
+    }
+
     #[test]
     fn gpu_path_tracer_and_raster_work_when_adapter_present() {
-        if !GpuPathTracer::is_available() {
+        if !gpu_ready_or_skip() {
             let doc = umbra_dsl::parse(include_str!("../../../examples/cornell.umbra")).unwrap();
             let (graph, _) = build_from_document(&doc);
             let scene = compile(&graph).unwrap();
@@ -1279,7 +1716,7 @@ mod tests {
         use umbra_render::CpuPathTracer;
         use umbra_scene::{build_from_document, compile};
 
-        if !GpuPathTracer::is_available() {
+        if !gpu_ready_or_skip() {
             return;
         }
 
@@ -1404,6 +1841,64 @@ mod tests {
         assert!(
             mae_dn < 14.0 && psnr_dn > 20.0,
             "Denoised CPU/GPU mismatch: mae={mae_dn:.2}, psnr={psnr_dn:.2}dB"
+        );
+
+        // 4. M2 stochastic opacity cutouts, ground_fade, subdiv, tube & cyclorama parity
+        let m2_src = r#"
+            camera main { pos [0, 1.8, 5.2]; target [0, 0.7, 0]; fov 45; }
+            material floor_m { base [0.65, 0.65, 0.62]; roughness 0.8; }
+            material ghost_m { base [0.9, 0.25, 0.2]; roughness 0.35; opacity 0.45; }
+            material solid_m { base [0.2, 0.55, 0.9]; roughness 0.3; }
+            part floor { mesh plane 16; material floor_m; }
+            part veil  { mesh box 1.2 1.2 0.25; material ghost_m; pos [0, 0.6, 0.9]; }
+            part back  { mesh box 1.0 1.0 1.0; material solid_m; subdiv 2; pos [0, 0.5, -0.4]; }
+            part vine  { mesh tube 0.08 [[-1.2, 0.2, 0], [-0.4, 1.1, 0.2], [0.8, 0.5, -0.1]]; material solid_m; }
+            light key  { type directional; direction [-0.4, -1.0, -0.5]; power 3.2; }
+            environment { sky true; sun_direction [0.3, 0.6, 0.4]; turbidity 2.5; ground_fade 8.0; }
+        "#;
+        let doc_2 = umbra_dsl::parse(m2_src).unwrap();
+        let (g2, d2) = build_from_document(&doc_2);
+        assert!(d2.is_empty(), "{d2:?}");
+        let s2 = compile(&g2).unwrap();
+        let mut s2_opts = s2.render.clone();
+        s2_opts.width = 64;
+        s2_opts.height = 48;
+        s2_opts.samples = 64;
+        s2_opts.exposure = -1.2;
+        let cpu_2 = CpuPathTracer.render(&s2, &s2_opts).unwrap();
+        let gpu_2 = GpuPathTracer.render(&s2, &s2_opts).unwrap();
+        let (mae_2, psnr_2) = mae_psnr(&cpu_2.rgb, &gpu_2.rgb);
+        assert!(
+            mae_2 < 16.0 && psnr_2 > 19.0,
+            "M2 opacity/ground_fade CPU/GPU mismatch: mae={mae_2:.2}, psnr={psnr_2:.2}dB"
+        );
+
+        // 5. M3 GPU two-level TLAS+BLAS instancing parity (triggered via >1 instances sharing a mesh)
+        let inst_src = r#"
+            camera main { pos [0, 3.0, 7.5]; target [0, 0.8, 0]; fov 45; }
+            material floor_m { base [0.6, 0.6, 0.6]; roughness 0.8; }
+            material pillar_m { base [0.85, 0.45, 0.2]; roughness 0.35; }
+            part floor { mesh plane 16; material floor_m; }
+            part pillar { mesh box 0.7 1.4 0.7; material pillar_m; pos [-1.8, 0.7, 0]; }
+            instance pillar { pos [0.0, 0.7, -0.5]; rot [0, 25, 0]; }
+            instance pillar { pos [1.8, 0.7, 0.2]; rot [0, -25, 0]; }
+            light sun { type directional; direction [-0.4, -1.0, -0.5]; power 3.0; }
+        "#;
+        let doc_i = umbra_dsl::parse(inst_src).unwrap();
+        let (gi, di) = build_from_document(&doc_i);
+        assert!(di.is_empty(), "{di:?}");
+        let si = compile(&gi).unwrap();
+        assert!(si.use_tlas);
+        let mut i_opts = si.render.clone();
+        i_opts.width = 64;
+        i_opts.height = 48;
+        i_opts.samples = 48;
+        let cpu_i = CpuPathTracer.render(&si, &i_opts).unwrap();
+        let gpu_i = GpuPathTracer.render(&si, &i_opts).unwrap();
+        let (mae_i, psnr_i) = mae_psnr(&cpu_i.rgb, &gpu_i.rgb);
+        assert!(
+            mae_i < 12.0 && psnr_i > 21.0,
+            "M3 GPU TLAS instancing CPU/GPU mismatch: mae={mae_i:.2}, psnr={psnr_i:.2}dB"
         );
     }
 }

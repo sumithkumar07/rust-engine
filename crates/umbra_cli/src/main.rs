@@ -74,6 +74,9 @@ struct Cli {
     /// Render an inclusive animation range `START:END` to sequential PNG frames
     #[arg(long, global = true)]
     frames: Option<String>,
+    /// Render a single contact-sheet storyboard PNG with `COUNT` evenly sampled frames (requires `--frames`)
+    #[arg(long, global = true, value_name = "COUNT")]
+    storyboard: Option<u32>,
     /// Apply a built-in post-render plugin pass (repeatable: bloom, vignette)
     #[arg(long = "post-pass", global = true)]
     post_pass: Vec<String>,
@@ -83,6 +86,12 @@ struct Cli {
     /// Exposure offset in stops (EV) applied before tone mapping
     #[arg(long, allow_hyphen_values = true, global = true)]
     exposure: Option<f32>,
+    /// Motion-blur shutter duration in frames (0.0..=1.0; e.g. 0.5 = 180-degree shutter)
+    #[arg(long, global = true)]
+    shutter: Option<f32>,
+    /// Frame rate for `.mp4` sequence video encoding (`render --frames A:B -o out.mp4`)
+    #[arg(long, global = true)]
+    fps: Option<u32>,
 }
 
 #[derive(Subcommand)]
@@ -279,6 +288,36 @@ fn run(cli: &Cli) -> (i32, Value) {
             return (5, report(cmd, &input, "error", 5, &[d], None, None));
         }
     }
+    if let Some(sh) = cli.shutter {
+        if !sh.is_finite() || !(0.0..=1.0).contains(&sh) {
+            let d = Diagnostic::error("SCN005", "shutter must be in 0.0..=1.0", Span::default());
+            return (5, report(cmd, &input, "error", 5, &[d], None, None));
+        }
+    }
+    if let Some(fps) = cli.fps {
+        if !(1..=120).contains(&fps) {
+            let d = Diagnostic::error("SCN005", "fps must be in 1..=120", Span::default());
+            return (5, report(cmd, &input, "error", 5, &[d], None, None));
+        }
+    }
+    if let Some(count) = cli.storyboard {
+        if cli.frames.is_none() {
+            let d = Diagnostic::error(
+                "SCN005",
+                "--storyboard requires --frames START:END",
+                Span::default(),
+            );
+            return (5, report(cmd, &input, "error", 5, &[d], None, None));
+        }
+        if !(1..=64).contains(&count) {
+            let d = Diagnostic::error(
+                "SCN005",
+                format!("--storyboard count {count} must be in 1..=64"),
+                Span::default(),
+            );
+            return (5, report(cmd, &input, "error", 5, &[d], None, None));
+        }
+    }
     let frame_range = match &cli.frames {
         Some(spec) => {
             if !matches!(cli.command, Some(Commands::Render { .. })) {
@@ -364,6 +403,8 @@ fn run(cli: &Cli) -> (i32, Value) {
         backend: backend_opt,
         tonemap: tonemap_opt,
         exposure: cli.exposure,
+        shutter: cli.shutter,
+        fps: cli.fps,
         preview: cli.preview,
         denoise: cli.denoise,
         restir: cli.restir,
@@ -371,6 +412,65 @@ fn run(cli: &Cli) -> (i32, Value) {
     };
 
     if let Some((start_frame, end_frame)) = frame_range {
+        if let Some(tile_count) = cli.storyboard {
+            let out_path = if explicit_output.is_none() && !cli.preview {
+                PathBuf::from("storyboard.png")
+            } else {
+                match resolve_base_output(cli, explicit_output, None) {
+                    Ok(p) => p,
+                    Err(d) => return (1, report(cmd, &input, "error", 1, &[d], None, None)),
+                }
+            };
+            return match umbra::render_storyboard(
+                &source,
+                &opts,
+                &render_opts,
+                start_frame..=end_frame,
+                tile_count,
+                &out_path,
+            ) {
+                Ok(sb) => {
+                    let st = status_of(&sb.diagnostics);
+                    let sc = check_report_scene_json(&sb.first_scene);
+                    let tiles_v: Vec<Value> = sb
+                        .tiles
+                        .iter()
+                        .map(|t| {
+                            json!({
+                                "frame": t.frame,
+                                "rays": t.rays,
+                                "duration_ms": t.duration_ms,
+                            })
+                        })
+                        .collect();
+                    let rj = json!({
+                        "backend": sb.backend,
+                        "width": sb.width,
+                        "height": sb.height,
+                        "tile_width": sb.tile_width,
+                        "tile_height": sb.tile_height,
+                        "columns": sb.columns,
+                        "rows": sb.rows,
+                        "samples": sb.samples,
+                        "seed": sb.seed,
+                        "tonemap": tonemap_name(sb.tonemap),
+                        "exposure": sb.exposure,
+                        "denoise": sb.denoise,
+                        "frame_range": [start_frame, end_frame],
+                        "tiles": tiles_v,
+                        "rays": sb.total_rays,
+                        "duration_ms": sb.total_duration_ms,
+                        "output": sb.output.to_string_lossy(),
+                        "output_sha256": sb.sha256,
+                    });
+                    (
+                        0,
+                        report(cmd, &input, st, 0, &sb.diagnostics, Some(sc), Some(rj)),
+                    )
+                }
+                Err(e) => err_to_report(cmd, &input, &e),
+            };
+        }
         let base_out = match resolve_base_output(cli, explicit_output, None) {
             Ok(p) => p,
             Err(d) => return (1, report(cmd, &input, "error", 1, &[d], None, None)),
@@ -408,7 +508,7 @@ fn run(cli: &Cli) -> (i32, Value) {
                     .first()
                     .map(|f| f.sha256.clone())
                     .unwrap_or_default();
-                let rj = json!({
+                let mut rj = json!({
                     "backend": seq.backend,
                     "width": seq.width,
                     "height": seq.height,
@@ -416,14 +516,22 @@ fn run(cli: &Cli) -> (i32, Value) {
                     "seed": seq.seed,
                     "tonemap": tonemap_name(seq.tonemap),
                     "exposure": seq.exposure,
+                    "shutter": seq.shutter,
+                    "fps": seq.fps,
                     "denoise": seq.denoise,
                     "frame_range": [start_frame, end_frame],
                     "frames": frames_v,
                     "rays": seq.total_rays,
                     "duration_ms": seq.total_duration_ms,
-                    "output": first_out,
-                    "output_sha256": first_sha,
+                    "output": seq.video_output.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or(first_out),
+                    "output_sha256": seq.video_sha256.clone().unwrap_or(first_sha),
                 });
+                if let Some(vp) = &seq.video_output {
+                    rj["video_output"] = json!(vp.to_string_lossy());
+                }
+                if let Some(vs) = &seq.video_sha256 {
+                    rj["video_sha256"] = json!(vs);
+                }
                 (
                     0,
                     report(cmd, &input, st, 0, &seq.diagnostics, Some(sc), Some(rj)),
@@ -687,9 +795,12 @@ fn run_batch(cli: &Cli, files: &[PathBuf], out_dir: &Path) -> (i32, Value) {
             restir: cli.restir,
             frame: cli.frame,
             frames: None,
+            storyboard: None,
             post_pass: cli.post_pass.clone(),
             strict: cli.strict,
             exposure: cli.exposure,
+            shutter: cli.shutter,
+            fps: cli.fps,
         };
         let (code, rep) = run(&sub_cli);
         if code != 0 && worst_code == 0 {

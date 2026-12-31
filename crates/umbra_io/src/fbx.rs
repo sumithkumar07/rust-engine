@@ -156,14 +156,7 @@ pub fn import_fbx(path: &str) -> Result<ImportedAsset, IoError> {
             indices,
             material: 0,
         }],
-        materials: vec![ImportedMaterial {
-            name: "default".into(),
-            base: Vec3::splat(0.8),
-            opacity: 1.0,
-            metallic: 0.0,
-            roughness: 0.5,
-            emission: Vec3::ZERO,
-        }],
+        materials: vec![ImportedMaterial::default()],
     })
 }
 

@@ -102,49 +102,9 @@ fn handle_worker_req(cmd: &str, req: &Value) -> (i32, Value) {
             Err(e) => err_to_report(cmd, &label, &e),
         },
         "render" => {
-            let backend = match req.get("backend").and_then(Value::as_str) {
-                Some(b) => match Backend::from_name(b) {
-                    Some(bk) => Some(bk),
-                    None => {
-                        let d = Diagnostic::error(
-                            "RND001",
-                            format!("unsupported backend '{b}'"),
-                            Span::default(),
-                        );
-                        return (5, report(cmd, &label, "error", 5, &[d], None, None));
-                    }
-                },
-                None => None,
-            };
-            let tonemap = match req.get("tonemap").and_then(Value::as_str) {
-                Some(t) => match Tonemap::from_name(t) {
-                    Some(tm) => Some(tm),
-                    None => {
-                        let d = Diagnostic::error(
-                            "SCN099",
-                            format!("unknown tonemap '{t}'"),
-                            Span::default(),
-                        );
-                        return (5, report(cmd, &label, "error", 5, &[d], None, None));
-                    }
-                },
-                None => None,
-            };
-            let ropts = RenderOptions {
-                width: req.get("width").and_then(Value::as_u64).map(|v| v as u32),
-                height: req.get("height").and_then(Value::as_u64).map(|v| v as u32),
-                samples: req.get("samples").and_then(Value::as_u64).map(|v| v as u32),
-                seed: req.get("seed").and_then(Value::as_u64),
-                backend,
-                tonemap,
-                exposure: req
-                    .get("exposure")
-                    .and_then(Value::as_f64)
-                    .map(|v| v as f32),
-                preview: req.get("preview").and_then(Value::as_bool).unwrap_or(false),
-                denoise: req.get("denoise").and_then(Value::as_bool).unwrap_or(false),
-                restir: req.get("restir").and_then(Value::as_bool).unwrap_or(false),
-                post_passes: Vec::new(),
+            let ropts = match parse_worker_render_opts(cmd, &label, req) {
+                Ok(r) => r,
+                Err(e) => return e,
             };
             let out_path = req
                 .get("out")
@@ -209,6 +169,142 @@ fn handle_worker_req(cmd: &str, req: &Value) -> (i32, Value) {
                 Err(e) => err_to_report(cmd, &label, &e),
             }
         }
+        "render_sequence" => {
+            let ropts = match parse_worker_render_opts(cmd, &label, req) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let (start_frame, end_frame) = match parse_worker_frame_range(cmd, &label, req) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let out_path = req
+                .get("out")
+                .or_else(|| req.get("output"))
+                .and_then(Value::as_str)
+                .unwrap_or("frame.png");
+            match umbra::render_frames(
+                &source,
+                &opts,
+                &ropts,
+                start_frame..=end_frame,
+                Path::new(out_path),
+            ) {
+                Ok(seq) => {
+                    let st = status_of(&seq.diagnostics);
+                    let sc = check_report_scene_json(&seq.first_scene);
+                    let frames_v: Vec<Value> = seq
+                        .frames
+                        .iter()
+                        .map(|f| {
+                            json!({
+                                "frame": f.frame,
+                                "output": f.output.to_string_lossy(),
+                                "output_sha256": f.sha256,
+                                "rays": f.rays,
+                                "duration_ms": f.duration_ms,
+                            })
+                        })
+                        .collect();
+                    let rj = json!({
+                        "backend": seq.backend,
+                        "width": seq.width,
+                        "height": seq.height,
+                        "samples": seq.samples,
+                        "seed": seq.seed,
+                        "tonemap": tonemap_name(seq.tonemap),
+                        "exposure": seq.exposure,
+                        "shutter": seq.shutter,
+                        "fps": seq.fps,
+                        "denoise": seq.denoise,
+                        "frame_range": [start_frame, end_frame],
+                        "frames": frames_v,
+                        "video_output": seq.video_output.as_ref().map(|p| p.to_string_lossy().to_string()),
+                        "video_sha256": seq.video_sha256,
+                        "rays": seq.total_rays,
+                        "duration_ms": seq.total_duration_ms,
+                    });
+                    (
+                        0,
+                        report(
+                            "render",
+                            &label,
+                            st,
+                            0,
+                            &seq.diagnostics,
+                            Some(sc),
+                            Some(rj),
+                        ),
+                    )
+                }
+                Err(e) => err_to_report("render", &label, &e),
+            }
+        }
+        "storyboard" => {
+            let ropts = match parse_worker_render_opts(cmd, &label, req) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let (start_frame, end_frame) = match parse_worker_frame_range(cmd, &label, req) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let count = req
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(6)
+                .min(u32::MAX as u64) as u32;
+            let out_path = req
+                .get("out")
+                .or_else(|| req.get("output"))
+                .and_then(Value::as_str)
+                .unwrap_or("storyboard.png");
+            match umbra::render_storyboard(
+                &source,
+                &opts,
+                &ropts,
+                start_frame..=end_frame,
+                count,
+                Path::new(out_path),
+            ) {
+                Ok(sb) => {
+                    let st = status_of(&sb.diagnostics);
+                    let sc = check_report_scene_json(&sb.first_scene);
+                    let tiles_v: Vec<Value> = sb
+                        .tiles
+                        .iter()
+                        .map(|t| {
+                            json!({
+                                "frame": t.frame,
+                                "rays": t.rays,
+                                "duration_ms": t.duration_ms,
+                            })
+                        })
+                        .collect();
+                    let rj = json!({
+                        "backend": sb.backend,
+                        "width": sb.width,
+                        "height": sb.height,
+                        "tile_width": sb.tile_width,
+                        "tile_height": sb.tile_height,
+                        "columns": sb.columns,
+                        "rows": sb.rows,
+                        "samples": sb.samples,
+                        "frame_range": [start_frame, end_frame],
+                        "tiles": tiles_v,
+                        "rays": sb.total_rays,
+                        "duration_ms": sb.total_duration_ms,
+                        "output": sb.output.to_string_lossy(),
+                        "output_sha256": sb.sha256,
+                    });
+                    (
+                        0,
+                        report("render", &label, st, 0, &sb.diagnostics, Some(sc), Some(rj)),
+                    )
+                }
+                Err(e) => err_to_report("render", &label, &e),
+            }
+        }
         other => {
             let d = Diagnostic::error(
                 "SCN005",
@@ -218,4 +314,89 @@ fn handle_worker_req(cmd: &str, req: &Value) -> (i32, Value) {
             (5, report(cmd, &label, "error", 5, &[d], None, None))
         }
     }
+}
+
+fn parse_worker_render_opts(
+    cmd: &str,
+    label: &str,
+    req: &Value,
+) -> Result<RenderOptions, (i32, Value)> {
+    let backend = match req.get("backend").and_then(Value::as_str) {
+        Some(b) => match Backend::from_name(b) {
+            Some(bk) => Some(bk),
+            None => {
+                let d = Diagnostic::error(
+                    "RND001",
+                    format!("unsupported backend '{b}'"),
+                    Span::default(),
+                );
+                return Err((5, report(cmd, label, "error", 5, &[d], None, None)));
+            }
+        },
+        None => None,
+    };
+    let tonemap = match req.get("tonemap").and_then(Value::as_str) {
+        Some(t) => match Tonemap::from_name(t) {
+            Some(tm) => Some(tm),
+            None => {
+                let d =
+                    Diagnostic::error("SCN099", format!("unknown tonemap '{t}'"), Span::default());
+                return Err((5, report(cmd, label, "error", 5, &[d], None, None)));
+            }
+        },
+        None => None,
+    };
+    Ok(RenderOptions {
+        width: req.get("width").and_then(Value::as_u64).map(|v| v as u32),
+        height: req.get("height").and_then(Value::as_u64).map(|v| v as u32),
+        samples: req.get("samples").and_then(Value::as_u64).map(|v| v as u32),
+        seed: req.get("seed").and_then(Value::as_u64),
+        backend,
+        tonemap,
+        exposure: req
+            .get("exposure")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32),
+        shutter: req.get("shutter").and_then(Value::as_f64).map(|v| v as f32),
+        fps: req.get("fps").and_then(Value::as_u64).map(|v| v as u32),
+        preview: req.get("preview").and_then(Value::as_bool).unwrap_or(false),
+        denoise: req.get("denoise").and_then(Value::as_bool).unwrap_or(false),
+        restir: req.get("restir").and_then(Value::as_bool).unwrap_or(false),
+        post_passes: Vec::new(),
+    })
+}
+
+fn parse_worker_frame_range(
+    cmd: &str,
+    label: &str,
+    req: &Value,
+) -> Result<(u32, u32), (i32, Value)> {
+    let range = if let (Some(s), Some(e)) = (
+        req.get("start_frame").and_then(Value::as_u64),
+        req.get("end_frame").and_then(Value::as_u64),
+    ) {
+        Some((s, e))
+    } else if let Some(spec) = req.get("frames").and_then(Value::as_str) {
+        spec.split_once(':')
+            .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
+    } else {
+        None
+    };
+    let Some((s, e)) = range else {
+        let d = Diagnostic::error(
+            "SCN005",
+            "worker request requires start_frame/end_frame or frames 'START:END'",
+            Span::default(),
+        );
+        return Err((5, report(cmd, label, "error", 5, &[d], None, None)));
+    };
+    if s > e || e - s + 1 > 1000 {
+        let d = Diagnostic::error(
+            "SCN005",
+            format!("invalid frame range {s}:{e} (expected start<=end and <=1000 frames)"),
+            Span::default(),
+        );
+        return Err((5, report(cmd, label, "error", 5, &[d], None, None)));
+    }
+    Ok((s as u32, e as u32))
 }

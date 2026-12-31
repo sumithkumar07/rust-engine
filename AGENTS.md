@@ -66,6 +66,8 @@ scene (modeling + `animate` keyframes + camera) plus an inclusive frame
 range. A cut is simply the next shot's scene.
 
 ```rust
+let opening_scene = std::fs::read_to_string("shot1.umbra")?;
+let closeup_scene = std::fs::read_to_string("shot2.umbra")?;
 let movie = umbra::Movie::new("My Short", 12, vec![
     umbra::Shot::new("opening", opening_scene, 0..=59)
         .with_camera_note("wide, slow dolly"),
@@ -79,8 +81,12 @@ let out = umbra::render_movie(&movie, &opts, &render_opts, std::path::Path::new(
 `render_movie` validates the movie (`MOV*` diagnostics), checks **every**
 shot before rendering anything (fail fast; diagnostics name the shot),
 writes globally numbered `frames/frame_0000.png` … plus `manifest.json`
-(per-frame sha256 + timings). Assemble video externally for now:
-`ffmpeg -framerate 12 -i short-out/frames/frame_%04d.png -c:v libx264 -pix_fmt yuv420p short.mp4`.
+(per-frame sha256 + timings). Assemble video with ffmpeg, or render a
+single scene straight to `.mp4` via `--frames A:B --fps N -o movie.mp4`
+(external ffmpeg on PATH). Movie DSL features: easing curves
+(`linear|step|ease_in|ease_out|smooth|bounce`), animated lights/materials,
+camera/light `track` + auto-focus, `subdiv`/`tube`/`taper`/`bend`/
+`cyclorama`, `--shutter` motion blur, `--storyboard N` contact sheets.
 Working example: `examples/short/` (15 s, 3 shots) via
 `cargo run --release --example short -- short-out cpu`.
 Honest scope: no rigged characters, dialogue, or audio yet — characters are
@@ -96,7 +102,9 @@ cargo run --release --bin umbra -- info   scene.umbra --json
 cargo run --release --bin umbra -- pack   scene.umbra -o scene.upkg --json
 cargo run --release --bin umbra -- batch  a.umbra b.umbra -o out_dir --json
 cargo run --release --bin umbra -- spec   --json
-cargo run --release --bin umbra -- mcp    # stdio MCP server: umbra_spec/check/render/export
+cargo run --release --bin umbra -- render scene.umbra --frames 0:59 --storyboard 6 -o board.png --json
+cargo run --release --bin umbra -- render scene.umbra --frames 0:59 --fps 12 -o movie.mp4 --json # needs ffmpeg on PATH
+cargo run --release --bin umbra -- mcp    # stdio MCP server, 6 tools: umbra_spec/check/render/render_sequence/storyboard/export
 cargo run --release --bin umbra -- worker # persistent worker, keeps GPU state warm
 ```
 

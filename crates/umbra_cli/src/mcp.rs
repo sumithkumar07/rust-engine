@@ -101,6 +101,7 @@ fn tool_defs() -> Value {
                     "script": { "type": "string" },
                     "file": { "type": "string" },
                     "base_dir": { "type": "string" },
+                    "frame": { "type": "number" },
                     "strict": { "type": "boolean" }
                 }
             }
@@ -115,13 +116,63 @@ fn tool_defs() -> Value {
                     "file": { "type": "string" },
                     "out_path": { "type": "string" },
                     "base_dir": { "type": "string" },
+                    "frame": { "type": "number" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
                     "samples": { "type": "integer" },
                     "backend": { "type": "string", "enum": ["cpu", "gpu", "raster", "gpu-raster"] },
                     "exposure": { "type": "number" },
+                    "shutter": { "type": "number" },
                     "denoise": { "type": "boolean" },
                     "strict": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "umbra_render_sequence",
+            "description": "Render an inclusive animation frame range to sequential PNG frames or .mp4 (if ffmpeg installed).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["start_frame", "end_frame", "out_path"],
+                "properties": {
+                    "script": { "type": "string" },
+                    "file": { "type": "string" },
+                    "base_dir": { "type": "string" },
+                    "start_frame": { "type": "integer" },
+                    "end_frame": { "type": "integer" },
+                    "out_path": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "samples": { "type": "integer" },
+                    "backend": { "type": "string", "enum": ["cpu", "gpu", "raster", "gpu-raster"] },
+                    "exposure": { "type": "number" },
+                    "shutter": { "type": "number" },
+                    "fps": { "type": "integer" },
+                    "denoise": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "umbra_storyboard",
+            "description": "Render a compact contact-sheet storyboard PNG with labeled keyframe tiles across start_frame..=end_frame.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["start_frame", "end_frame", "out_path"],
+                "properties": {
+                    "script": { "type": "string" },
+                    "file": { "type": "string" },
+                    "base_dir": { "type": "string" },
+                    "start_frame": { "type": "integer" },
+                    "end_frame": { "type": "integer" },
+                    "count": { "type": "integer" },
+                    "out_path": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "samples": { "type": "integer" },
+                    "backend": { "type": "string", "enum": ["cpu", "gpu", "raster", "gpu-raster"] },
+                    "exposure": { "type": "number" },
+                    "shutter": { "type": "number" },
+                    "denoise": { "type": "boolean" }
                 }
             }
         },
@@ -186,6 +237,7 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
             };
             let opts = SceneOptions {
                 base_dir,
+                frame: args.get("frame").and_then(Value::as_f64).map(|v| v as f32),
                 strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
                 ..Default::default()
             };
@@ -209,37 +261,15 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                 Ok(x) => x,
                 Err(e) => return e,
             };
-            let backend = match args.get("backend").and_then(Value::as_str) {
-                Some(b) => match Backend::from_name(b) {
-                    Some(bk) => Some(bk),
-                    None => {
-                        return (true, json!({ "error": format!("unknown backend '{b}'") }));
-                    }
-                },
-                None => None,
-            };
             let opts = SceneOptions {
                 base_dir,
+                frame: args.get("frame").and_then(Value::as_f64).map(|v| v as f32),
                 strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
                 ..Default::default()
             };
-            let ropts = RenderOptions {
-                width: args.get("width").and_then(Value::as_u64).map(|v| v as u32),
-                height: args.get("height").and_then(Value::as_u64).map(|v| v as u32),
-                samples: args
-                    .get("samples")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32),
-                backend,
-                exposure: args
-                    .get("exposure")
-                    .and_then(Value::as_f64)
-                    .map(|v| v as f32),
-                denoise: args
-                    .get("denoise")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                ..Default::default()
+            let ropts = match parse_render_args(args) {
+                Ok(r) => r,
+                Err(e) => return e,
             };
             let out_path = args.get("out_path").and_then(Value::as_str);
             if let Some(p) = out_path {
@@ -320,6 +350,195 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                 }
             }
         }
+        "umbra_render_sequence" => {
+            let (src, label, base_dir) = match load_source(args) {
+                Ok(x) => x,
+                Err(e) => return e,
+            };
+            let (start_frame, end_frame) = match parse_mcp_frame_range(args) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let ropts = match parse_render_args(args) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let out_path = args
+                .get("out_path")
+                .and_then(Value::as_str)
+                .unwrap_or("frame.png");
+            let opts = SceneOptions {
+                base_dir,
+                ..Default::default()
+            };
+            match umbra::render_frames(
+                &src,
+                &opts,
+                &ropts,
+                start_frame..=end_frame,
+                Path::new(out_path),
+            ) {
+                Ok(seq) => {
+                    let frames_v: Vec<Value> = seq
+                        .frames
+                        .iter()
+                        .map(|f| {
+                            json!({
+                                "frame": f.frame,
+                                "output": f.output.to_string_lossy(),
+                                "output_sha256": f.sha256,
+                                "rays": f.rays,
+                                "duration_ms": f.duration_ms,
+                            })
+                        })
+                        .collect();
+                    (
+                        false,
+                        json!({
+                            "status": "ok",
+                            "backend": seq.backend,
+                            "width": seq.width,
+                            "height": seq.height,
+                            "fps": seq.fps,
+                            "shutter": seq.shutter,
+                            "frame_range": [start_frame, end_frame],
+                            "frames": frames_v,
+                            "video_output": seq.video_output.as_ref().map(|p| p.to_string_lossy().to_string()),
+                            "video_sha256": seq.video_sha256,
+                            "rays": seq.total_rays,
+                            "duration_ms": seq.total_duration_ms,
+                        }),
+                    )
+                }
+                Err(e) => {
+                    let (_, v) = err_to_report("render", &label, &e);
+                    (true, v)
+                }
+            }
+        }
+        "umbra_storyboard" => {
+            let (src, label, base_dir) = match load_source(args) {
+                Ok(x) => x,
+                Err(e) => return e,
+            };
+            let (start_frame, end_frame) = match parse_mcp_frame_range(args) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let count = args
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(6)
+                .min(u32::MAX as u64) as u32;
+            let ropts = match parse_render_args(args) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let out_path = args
+                .get("out_path")
+                .and_then(Value::as_str)
+                .unwrap_or("storyboard.png");
+            let opts = SceneOptions {
+                base_dir,
+                ..Default::default()
+            };
+            match umbra::render_storyboard(
+                &src,
+                &opts,
+                &ropts,
+                start_frame..=end_frame,
+                count,
+                Path::new(out_path),
+            ) {
+                Ok(sb) => {
+                    let tiles_v: Vec<Value> = sb
+                        .tiles
+                        .iter()
+                        .map(|t| {
+                            json!({
+                                "frame": t.frame,
+                                "rays": t.rays,
+                                "duration_ms": t.duration_ms,
+                            })
+                        })
+                        .collect();
+                    (
+                        false,
+                        json!({
+                            "status": "ok",
+                            "backend": sb.backend,
+                            "width": sb.width,
+                            "height": sb.height,
+                            "tile_width": sb.tile_width,
+                            "tile_height": sb.tile_height,
+                            "columns": sb.columns,
+                            "rows": sb.rows,
+                            "frame_range": [start_frame, end_frame],
+                            "tiles": tiles_v,
+                            "rays": sb.total_rays,
+                            "duration_ms": sb.total_duration_ms,
+                            "output": sb.output.to_string_lossy(),
+                            "output_sha256": sb.sha256,
+                        }),
+                    )
+                }
+                Err(e) => {
+                    let (_, v) = err_to_report("render", &label, &e);
+                    (true, v)
+                }
+            }
+        }
         other => (true, json!({ "error": format!("unknown tool '{other}'") })),
     }
+}
+
+fn parse_render_args(args: &Value) -> Result<RenderOptions, (bool, Value)> {
+    let backend = match args.get("backend").and_then(Value::as_str) {
+        Some(b) => match Backend::from_name(b) {
+            Some(bk) => Some(bk),
+            None => {
+                return Err((true, json!({ "error": format!("unknown backend '{b}'") })));
+            }
+        },
+        None => None,
+    };
+    Ok(RenderOptions {
+        width: args.get("width").and_then(Value::as_u64).map(|v| v as u32),
+        height: args.get("height").and_then(Value::as_u64).map(|v| v as u32),
+        samples: args
+            .get("samples")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32),
+        backend,
+        exposure: args
+            .get("exposure")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32),
+        shutter: args
+            .get("shutter")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32),
+        fps: args.get("fps").and_then(Value::as_u64).map(|v| v as u32),
+        denoise: args
+            .get("denoise")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        ..Default::default()
+    })
+}
+
+fn parse_mcp_frame_range(args: &Value) -> Result<(u32, u32), (bool, Value)> {
+    let Some(start) = args.get("start_frame").and_then(Value::as_u64) else {
+        return Err((true, json!({ "error": "missing integer 'start_frame'" })));
+    };
+    let Some(end) = args.get("end_frame").and_then(Value::as_u64) else {
+        return Err((true, json!({ "error": "missing integer 'end_frame'" })));
+    };
+    if start > end || end - start + 1 > 1000 {
+        return Err((
+            true,
+            json!({ "error": format!("invalid frame range {start}:{end} (expected start<=end and <=1000 frames)") }),
+        ));
+    }
+    Ok((start as u32, end as u32))
 }

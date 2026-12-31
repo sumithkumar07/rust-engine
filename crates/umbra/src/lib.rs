@@ -10,7 +10,10 @@ pub use umbra_dsl::{dsl_spec_text, Diagnostic, Severity, Span};
 pub use umbra_geom::Mesh;
 pub use umbra_io::{sha256_hex, verify_and_unpack, write_png_rgb, IoError, PackageReport};
 pub use umbra_plugin::PluginRegistry;
-pub use umbra_render::{CpuPathTracer, Framebuffer, RenderBackend, RenderError, SoftRasterBackend};
+pub use umbra_render::{
+    finalize_framebuffer, CpuPathTracer, Framebuffer, PixelAccum, RenderBackend, RenderError,
+    SoftRasterBackend,
+};
 pub use umbra_scene::{
     audit::{analyze_framebuffer_quality, audit_scene, RenderQualityAudit, SpatialAudit},
     compile, evaluate_at_frame, validate, CompiledScene, Light, LightKind, Material,
@@ -113,6 +116,8 @@ pub struct RenderOptions {
     pub backend: Option<Backend>,
     pub tonemap: Option<Tonemap>,
     pub exposure: Option<f32>,
+    pub shutter: Option<f32>,
+    pub fps: Option<u32>,
     pub preview: bool,
     pub denoise: bool,
     pub restir: bool,
@@ -170,8 +175,42 @@ pub struct FrameSequenceOutput {
     pub seed: u64,
     pub tonemap: Tonemap,
     pub exposure: f32,
+    pub shutter: f32,
+    pub fps: u32,
     pub denoise: bool,
     pub backend: &'static str,
+    pub video_output: Option<PathBuf>,
+    pub video_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoryboardTile {
+    pub frame: u32,
+    pub rays: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoryboardOutput {
+    pub first_scene: CheckReport,
+    pub tiles: Vec<StoryboardTile>,
+    pub columns: u32,
+    pub rows: u32,
+    pub width: u32,
+    pub height: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub samples: u32,
+    pub seed: u64,
+    pub tonemap: Tonemap,
+    pub exposure: f32,
+    pub denoise: bool,
+    pub backend: &'static str,
+    pub total_rays: u64,
+    pub total_duration_ms: u64,
+    pub diagnostics: Vec<Diagnostic>,
+    pub output: PathBuf,
+    pub sha256: String,
 }
 
 #[derive(Clone, Debug)]
@@ -276,105 +315,63 @@ pub fn render(
     opts: &SceneOptions,
     render_opts: &RenderOptions,
 ) -> Result<RenderOutput, UmbraError> {
-    let mut loaded = load_and_compile(source, opts, Some(render_opts))?;
-    let backend_choice = match Backend::from_name(&loaded.compiled.render.backend) {
-        Some(b) => b,
-        None => {
-            loaded.diagnostics.push(Diagnostic::error(
-                "RND001",
-                format!("unsupported backend '{}'", loaded.compiled.render.backend),
-                Span::default(),
-            ));
-            return Err(UmbraError::Usage {
-                diagnostics: loaded.diagnostics.clone(),
-                scene: Some(Box::new(loaded)),
-            });
-        }
-    };
-    let backend_impl = resolve_backend(backend_choice).map_err(|msg| {
-        loaded
-            .diagnostics
-            .push(Diagnostic::error("RND003", msg, Span::default()));
-        UmbraError::Render {
-            diagnostics: loaded.diagnostics.clone(),
-            scene: Some(Box::new(loaded.clone())),
-        }
-    })?;
+    let (mut graph, mut diags) = build_sequence_graph(source, opts, render_opts)?;
+    let frame = opts.frame.unwrap_or(0.0);
+    let cam_name = active_camera_name(&graph);
+    let reg = PluginRegistry::default();
+    let mut first_scene: Option<CheckReport> = None;
+    let (compiled, audit, fb, backend_name, duration_ms) = compile_and_render_step(
+        &mut graph,
+        frame,
+        &mut diags,
+        &mut first_scene,
+        &cam_name,
+        render_opts,
+        &reg,
+    )?;
 
-    let t0 = Instant::now();
-    let mut fb = backend_impl
-        .render(&loaded.compiled, &loaded.compiled.render)
-        .map_err(|e| {
-            let code = if backend_impl.name() == "cpu" || backend_impl.name() == "raster" {
-                "RND002"
-            } else {
-                "RND003"
-            };
-            loaded
-                .diagnostics
-                .push(Diagnostic::error(code, e.to_string(), Span::default()));
-            UmbraError::Render {
-                diagnostics: loaded.diagnostics.clone(),
-                scene: Some(Box::new(loaded.clone())),
-            }
-        })?;
-
-    if !render_opts.post_passes.is_empty() {
-        let reg = PluginRegistry::default();
-        for pass in &render_opts.post_passes {
-            if let Err(msg) = reg.apply_post_pass(pass, &mut fb.rgb, fb.width, fb.height) {
-                loaded
-                    .diagnostics
-                    .push(Diagnostic::error("RND004", msg, Span::default()));
-                return Err(UmbraError::Usage {
-                    diagnostics: loaded.diagnostics.clone(),
-                    scene: Some(Box::new(loaded)),
-                });
-            }
-        }
-    }
-    let duration_ms = t0.elapsed().as_millis() as u64;
-    let quality = analyze_framebuffer_quality(
-        &fb.rgb,
-        fb.width,
-        fb.height,
-        fb.non_finite_pixels,
-        &loaded.audit,
-    );
+    let quality =
+        analyze_framebuffer_quality(&fb.rgb, fb.width, fb.height, fb.non_finite_pixels, &audit);
 
     if opts.strict && !quality.strict_passed {
         for msg in &quality.strict_failures {
-            loaded.diagnostics.push(
+            diags.push(
                 Diagnostic::error("RND005", msg.clone(), Span::default())
                     .with_hint("inspect render.quality and scene.audit fields in JSON report"),
             );
         }
+        let scene_box = CheckReport {
+            compiled: compiled.clone(),
+            camera_name: cam_name.clone(),
+            diagnostics: diags.clone(),
+            audit: audit.clone(),
+        };
         let out = RenderOutput {
             framebuffer: fb,
-            diagnostics: loaded.diagnostics.clone(),
-            compiled: loaded.compiled.clone(),
-            camera_name: loaded.camera_name.clone(),
-            audit: loaded.audit.clone(),
+            diagnostics: diags.clone(),
+            compiled,
+            camera_name: cam_name,
+            audit,
             quality,
             duration_ms,
-            backend: backend_impl.name(),
+            backend: backend_name,
         };
         return Err(UmbraError::Validation {
-            diagnostics: loaded.diagnostics.clone(),
-            scene: Some(Box::new(loaded)),
+            diagnostics: diags,
+            scene: Some(Box::new(scene_box)),
             render: Some(Box::new(out)),
         });
     }
 
     Ok(RenderOutput {
         framebuffer: fb,
-        diagnostics: loaded.diagnostics,
-        compiled: loaded.compiled,
-        camera_name: loaded.camera_name,
-        audit: loaded.audit,
+        diagnostics: diags,
+        compiled,
+        camera_name: cam_name,
+        audit,
         quality,
         duration_ms,
-        backend: backend_impl.name(),
+        backend: backend_name,
     })
 }
 
@@ -411,6 +408,32 @@ pub fn render_to_png(
     Ok((out, sha))
 }
 
+pub fn sample_storyboard_frames(start: u32, end: u32, count: u32) -> Vec<u32> {
+    if start > end || count == 0 {
+        return Vec::new();
+    }
+    let span = end.saturating_sub(start).saturating_add(1);
+    let target = count.max(1).min(span);
+    if target == 1 {
+        return vec![start];
+    }
+    (0..target)
+        .map(|i| {
+            let num = (i as u64) * ((end - start) as u64) + ((target - 1) as u64 / 2);
+            start + (num / (target - 1) as u64) as u32
+        })
+        .collect()
+}
+
+pub fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn render_frames(
     source: &str,
     opts: &SceneOptions,
@@ -418,20 +441,25 @@ pub fn render_frames(
     frames: RangeInclusive<u32>,
     base_out: &Path,
 ) -> Result<FrameSequenceOutput, UmbraError> {
-    let doc = parse_source(source)?;
-    let base_dir = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    let loader = SandboxedAssetLoader { base_dir };
-    let (mut graph, mut diags) = umbra_scene::build_from_document_with_loader(&doc, Some(&loader));
-    apply_render_options(render_opts, &mut graph);
-    diags.extend(validate(&graph));
-    if !opts.force && diags.iter().any(|d| d.severity == Severity::Error) {
-        return Err(UmbraError::Validation {
-            diagnostics: diags,
+    let is_mp4 = base_out
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    if is_mp4 && !ffmpeg_available() {
+        return Err(UmbraError::Io {
+            diagnostics: vec![Diagnostic::error(
+                "IO003",
+                "ffmpeg not found on PATH for .mp4 video encoding",
+                Span::default(),
+            )
+            .with_hint("install ffmpeg on PATH to export .mp4, or use .png output to write an image sequence")],
             scene: None,
-            render: None,
         });
     }
 
+    let (mut graph, mut diags) = build_sequence_graph(source, opts, render_opts)?;
+    let fps = graph.render.fps.clamp(1, 120);
+    let shutter = graph.render.shutter;
     let cam_name = active_camera_name(&graph);
     let reg = PluginRegistry::default();
     let total_t0 = Instant::now();
@@ -447,19 +475,44 @@ pub fn render_frames(
     let mut denoise = false;
     let mut backend_name = "cpu";
 
-    for f in frames {
-        evaluate_at_frame(&mut graph, f as f32);
-        let compiled = compile(&graph).map_err(|errs| {
-            diags.extend(errs);
-            UmbraError::Validation {
-                diagnostics: diags.clone(),
-                scene: first_scene.clone().map(Box::new),
-                render: None,
+    let start_frame = *frames.start();
+    let mp4_tmp_dir = if is_mp4 {
+        let d = std::env::temp_dir().join(format!(
+            "umbra_mp4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|x| x.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).map_err(|e| {
+            let mut errs = diags.clone();
+            errs.push(Diagnostic::error(
+                "IO002",
+                format!("cannot create temporary frame directory: {e}"),
+                Span::default(),
+            ));
+            UmbraError::Io {
+                diagnostics: errs,
+                scene: None,
             }
         })?;
-        let aspect = compiled.render.width as f32 / compiled.render.height.max(1) as f32;
-        let audit = audit_scene(&compiled, aspect);
-        if first_scene.is_none() {
+        Some(d)
+    } else {
+        None
+    };
+
+    for f in frames {
+        let (compiled, audit, fb, bname, frame_ms) = compile_and_render_step(
+            &mut graph,
+            f as f32,
+            &mut diags,
+            &mut first_scene,
+            &cam_name,
+            render_opts,
+            &reg,
+        )?;
+        if entries.is_empty() {
             width = compiled.render.width;
             height = compiled.render.height;
             samples = compiled.render.samples;
@@ -467,50 +520,15 @@ pub fn render_frames(
             tonemap = compiled.render.tonemap;
             exposure = compiled.render.exposure;
             denoise = compiled.render.denoise;
-            first_scene = Some(CheckReport {
-                compiled: compiled.clone(),
-                camera_name: cam_name.clone(),
-                diagnostics: diags.clone(),
-                audit: audit.clone(),
-            });
         }
-        let backend_choice = Backend::from_name(&compiled.render.backend).unwrap_or(Backend::Cpu);
-        let backend_impl = resolve_backend(backend_choice).map_err(|msg| {
-            diags.push(Diagnostic::error("RND003", msg, Span::default()));
-            UmbraError::Render {
-                diagnostics: diags.clone(),
-                scene: first_scene.clone().map(Box::new),
-            }
-        })?;
-        backend_name = backend_impl.name();
-        let ft0 = Instant::now();
-        let mut fb = backend_impl
-            .render(&compiled, &compiled.render)
-            .map_err(|e| {
-                let code = if backend_name == "cpu" || backend_name == "raster" {
-                    "RND002"
-                } else {
-                    "RND003"
-                };
-                diags.push(Diagnostic::error(code, e.to_string(), Span::default()));
-                UmbraError::Render {
-                    diagnostics: diags.clone(),
-                    scene: first_scene.clone().map(Box::new),
-                }
-            })?;
-        for pass in &render_opts.post_passes {
-            if let Err(msg) = reg.apply_post_pass(pass, &mut fb.rgb, fb.width, fb.height) {
-                diags.push(Diagnostic::error("RND004", msg, Span::default()));
-                return Err(UmbraError::Usage {
-                    diagnostics: diags,
-                    scene: first_scene.map(Box::new),
-                });
-            }
-        }
-        let frame_ms = ft0.elapsed().as_millis() as u64;
+        backend_name = bname;
         total_rays = total_rays.saturating_add(fb.rays);
 
-        let out_path = frame_output_path(base_out, f);
+        let out_path = if let Some(tmp_dir) = &mp4_tmp_dir {
+            tmp_dir.join(format!("frame_{f:04}.png"))
+        } else {
+            frame_output_path(base_out, f)
+        };
         let sha = write_png_checked(
             &out_path, fb.width, fb.height, &fb.rgb, &compiled, &cam_name, &audit, &diags,
         )?;
@@ -522,6 +540,84 @@ pub fn render_frames(
             duration_ms: frame_ms,
         });
     }
+
+    let (video_output, video_sha256) = if let Some(tmp_dir) = mp4_tmp_dir {
+        if let Some(parent) = base_out.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    diags.push(Diagnostic::error(
+                        "IO002",
+                        format!("cannot create video output directory: {e}"),
+                        Span::default(),
+                    ));
+                    return Err(UmbraError::Io {
+                        diagnostics: diags,
+                        scene: first_scene.map(Box::new),
+                    });
+                }
+            }
+        }
+        let pattern = tmp_dir.join("frame_%04d.png");
+        let ffmpeg_res = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-framerate",
+                &fps.to_string(),
+                "-start_number",
+                &start_frame.to_string(),
+                "-i",
+                &pattern.to_string_lossy(),
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                &base_out.to_string_lossy(),
+            ])
+            .output();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        match ffmpeg_res {
+            Ok(out) if out.status.success() => {
+                let vsha = std::fs::read(base_out)
+                    .map(|b| sha256_hex(&b))
+                    .unwrap_or_default();
+                (Some(base_out.to_path_buf()), Some(vsha))
+            }
+            Ok(out) => {
+                let err_txt = String::from_utf8_lossy(&out.stderr);
+                diags.push(Diagnostic::error(
+                    "IO003",
+                    format!(
+                        "ffmpeg failed encoding {}: {}",
+                        base_out.display(),
+                        err_txt.trim()
+                    ),
+                    Span::default(),
+                ));
+                return Err(UmbraError::Io {
+                    diagnostics: diags,
+                    scene: first_scene.map(Box::new),
+                });
+            }
+            Err(e) => {
+                diags.push(Diagnostic::error(
+                    "IO003",
+                    format!("failed to invoke ffmpeg: {e}"),
+                    Span::default(),
+                ));
+                return Err(UmbraError::Io {
+                    diagnostics: diags,
+                    scene: first_scene.map(Box::new),
+                });
+            }
+        }
+    } else {
+        (None, None)
+    };
 
     Ok(FrameSequenceOutput {
         first_scene: first_scene.expect("non-empty frame range"),
@@ -535,9 +631,417 @@ pub fn render_frames(
         seed,
         tonemap,
         exposure,
+        shutter,
+        fps,
         denoise,
         backend: backend_name,
+        video_output,
+        video_sha256,
     })
+}
+
+pub fn render_storyboard(
+    source: &str,
+    opts: &SceneOptions,
+    render_opts: &RenderOptions,
+    frames: RangeInclusive<u32>,
+    tile_count: u32,
+    out_path: &Path,
+) -> Result<StoryboardOutput, UmbraError> {
+    if !(1..=64).contains(&tile_count) {
+        return Err(UmbraError::Usage {
+            diagnostics: vec![Diagnostic::error(
+                "SCN005",
+                format!("storyboard count {tile_count} must be in 1..=64"),
+                Span::default(),
+            )],
+            scene: None,
+        });
+    }
+    let sampled = sample_storyboard_frames(*frames.start(), *frames.end(), tile_count);
+    if sampled.is_empty() {
+        return Err(UmbraError::Usage {
+            diagnostics: vec![Diagnostic::error(
+                "SCN005",
+                "storyboard requires a valid non-empty frame range",
+                Span::default(),
+            )],
+            scene: None,
+        });
+    }
+
+    let (mut graph, mut diags) = build_sequence_graph(source, opts, render_opts)?;
+    let cam_name = active_camera_name(&graph);
+    let reg = PluginRegistry::default();
+    let total_t0 = Instant::now();
+
+    let count = sampled.len() as u32;
+    let columns = match count {
+        1 => 1,
+        2 => 2,
+        3 | 4 => 2,
+        5..=9 => 3,
+        10..=16 => 4,
+        n => (n as f32).sqrt().ceil() as u32,
+    };
+    let rows = count.div_ceil(columns);
+
+    let mut first_scene: Option<CheckReport> = None;
+    let mut tiles = Vec::with_capacity(sampled.len());
+    let mut sheet_rgb: Vec<u8> = Vec::new();
+    let mut tile_w = 0u32;
+    let mut tile_h = 0u32;
+    let mut sheet_w = 0u32;
+    let mut sheet_h = 0u32;
+    let mut total_rays = 0u64;
+    let mut samples = 0u32;
+    let mut seed = 0u64;
+    let mut tonemap = Tonemap::Agx;
+    let mut exposure = 0.0f32;
+    let mut denoise = false;
+    let mut backend_name = "cpu";
+
+    for (idx, f) in sampled.iter().copied().enumerate() {
+        let (compiled, _audit, fb, bname, frame_ms) = compile_and_render_step(
+            &mut graph,
+            f as f32,
+            &mut diags,
+            &mut first_scene,
+            &cam_name,
+            render_opts,
+            &reg,
+        )?;
+        if sheet_rgb.is_empty() {
+            tile_w = fb.width.max(1);
+            tile_h = fb.height.max(1);
+            sheet_w = tile_w * columns;
+            sheet_h = tile_h * rows;
+            samples = compiled.render.samples;
+            seed = compiled.render.seed;
+            tonemap = compiled.render.tonemap;
+            exposure = compiled.render.exposure;
+            denoise = compiled.render.denoise;
+            sheet_rgb = vec![16u8; (sheet_w as usize) * (sheet_h as usize) * 3];
+        }
+        backend_name = bname;
+        total_rays = total_rays.saturating_add(fb.rays);
+
+        let col = (idx as u32) % columns;
+        let row = (idx as u32) / columns;
+        let ox = col * tile_w;
+        let oy = row * tile_h;
+        let copy_w = fb.width.min(tile_w);
+        let copy_h = fb.height.min(tile_h);
+        for y in 0..copy_h {
+            let src_off = (y * fb.width * 3) as usize;
+            let dst_off = (((oy + y) * sheet_w + ox) * 3) as usize;
+            let len = (copy_w * 3) as usize;
+            sheet_rgb[dst_off..dst_off + len].copy_from_slice(&fb.rgb[src_off..src_off + len]);
+        }
+        draw_tile_separator_and_badge(&mut sheet_rgb, sheet_w, sheet_h, ox, oy, tile_w, tile_h, f);
+        tiles.push(StoryboardTile {
+            frame: f,
+            rays: fb.rays,
+            duration_ms: frame_ms,
+        });
+    }
+
+    let first = first_scene.expect("non-empty storyboard");
+    let sha = write_png_checked(
+        out_path,
+        sheet_w,
+        sheet_h,
+        &sheet_rgb,
+        &first.compiled,
+        &cam_name,
+        &first.audit,
+        &diags,
+    )?;
+
+    Ok(StoryboardOutput {
+        first_scene: first,
+        tiles,
+        columns,
+        rows,
+        width: sheet_w,
+        height: sheet_h,
+        tile_width: tile_w,
+        tile_height: tile_h,
+        samples,
+        seed,
+        tonemap,
+        exposure,
+        denoise,
+        backend: backend_name,
+        total_rays,
+        total_duration_ms: total_t0.elapsed().as_millis() as u64,
+        diagnostics: diags,
+        output: out_path.to_path_buf(),
+        sha256: sha,
+    })
+}
+
+fn build_sequence_graph(
+    source: &str,
+    opts: &SceneOptions,
+    render_opts: &RenderOptions,
+) -> Result<(SceneGraph, Vec<Diagnostic>), UmbraError> {
+    let doc = parse_source(source)?;
+    let base_dir = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    let loader = SandboxedAssetLoader { base_dir };
+    let (mut graph, mut diags) = umbra_scene::build_from_document_with_loader(&doc, Some(&loader));
+    apply_render_options(render_opts, &mut graph);
+    diags.extend(validate(&graph));
+    if !opts.force && diags.iter().any(|d| d.severity == Severity::Error) {
+        return Err(UmbraError::Validation {
+            diagnostics: diags,
+            scene: None,
+            render: None,
+        });
+    }
+    Ok((graph, diags))
+}
+
+fn temporal_seed(base_seed: u64, frame: f32) -> u64 {
+    if frame == 0.0 {
+        return base_seed;
+    }
+    let mut x = base_seed ^ (frame.to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^ (x >> 27)
+}
+
+fn compile_and_render_step(
+    graph: &mut SceneGraph,
+    frame: f32,
+    diags: &mut Vec<Diagnostic>,
+    first_scene: &mut Option<CheckReport>,
+    cam_name: &str,
+    render_opts: &RenderOptions,
+    reg: &PluginRegistry,
+) -> Result<(CompiledScene, SpatialAudit, Framebuffer, &'static str, u64), UmbraError> {
+    evaluate_at_frame(graph, frame);
+    let compiled = compile(graph).map_err(|errs| {
+        diags.extend(errs);
+        UmbraError::Validation {
+            diagnostics: diags.clone(),
+            scene: first_scene.clone().map(Box::new),
+            render: None,
+        }
+    })?;
+    let aspect = compiled.render.width as f32 / compiled.render.height.max(1) as f32;
+    let audit = audit_scene(&compiled, aspect);
+    if first_scene.is_none() {
+        *first_scene = Some(CheckReport {
+            compiled: compiled.clone(),
+            camera_name: cam_name.to_string(),
+            diagnostics: diags.clone(),
+            audit: audit.clone(),
+        });
+    }
+    let backend_choice = match Backend::from_name(&compiled.render.backend) {
+        Some(b) => b,
+        None => {
+            diags.push(Diagnostic::error(
+                "RND001",
+                format!("unsupported backend '{}'", compiled.render.backend),
+                Span::default(),
+            ));
+            return Err(UmbraError::Usage {
+                diagnostics: diags.clone(),
+                scene: first_scene.clone().map(Box::new),
+            });
+        }
+    };
+    let backend_impl = resolve_backend(backend_choice).map_err(|msg| {
+        diags.push(Diagnostic::error("RND003", msg, Span::default()));
+        UmbraError::Render {
+            diagnostics: diags.clone(),
+            scene: first_scene.clone().map(Box::new),
+        }
+    })?;
+    let backend_name = backend_impl.name();
+    let ft0 = Instant::now();
+    let map_render_err = |e: RenderError, d: &mut Vec<Diagnostic>| {
+        let code = if backend_name == "cpu" || backend_name == "raster" {
+            "RND002"
+        } else {
+            "RND003"
+        };
+        d.push(Diagnostic::error(code, e.to_string(), Span::default()));
+    };
+
+    let shutter = compiled.render.shutter.clamp(0.0, 1.0);
+    let has_motion = !graph.animations.is_empty() || graph.nodes.iter().any(|n| n.track.is_some());
+
+    let mut fb = if shutter > 1e-5 && has_motion {
+        let steps = compiled.render.samples.clamp(2, 6);
+        let spp_per_step = (compiled.render.samples / steps).max(1);
+        let mut blended: Vec<PixelAccum> = Vec::new();
+        let mut total_rays = 0u64;
+        for step in 0..steps {
+            let sub_f = frame + shutter * ((step as f32 + 0.5) / steps as f32);
+            evaluate_at_frame(graph, sub_f);
+            let sub_compiled = compile(graph).map_err(|errs| {
+                diags.extend(errs);
+                UmbraError::Validation {
+                    diagnostics: diags.clone(),
+                    scene: first_scene.clone().map(Box::new),
+                    render: None,
+                }
+            })?;
+            let mut sub_settings = sub_compiled.render.clone();
+            sub_settings.samples = spp_per_step;
+            sub_settings.denoise = false;
+            sub_settings.seed = temporal_seed(sub_compiled.render.seed, frame)
+                .wrapping_add((step as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+            let (sub_accum, rays) = backend_impl
+                .render_linear(&sub_compiled, &sub_settings)
+                .map_err(|e| {
+                    map_render_err(e, diags);
+                    UmbraError::Render {
+                        diagnostics: diags.clone(),
+                        scene: first_scene.clone().map(Box::new),
+                    }
+                })?;
+            total_rays = total_rays.saturating_add(rays);
+            if blended.is_empty() {
+                blended = sub_accum;
+            } else {
+                for (dst, src) in blended.iter_mut().zip(&sub_accum) {
+                    dst.color += src.color;
+                    dst.albedo += src.albedo;
+                    dst.normal += src.normal;
+                }
+            }
+        }
+        // Restore graph to main evaluated frame.
+        evaluate_at_frame(graph, frame);
+        let inv = 1.0 / (steps as f32);
+        for px in &mut blended {
+            px.color *= inv;
+            px.albedo *= inv;
+            px.normal = px.normal.normalize_or(umbra_math::Vec3::Y);
+        }
+        finalize_framebuffer(
+            &blended,
+            compiled.render.width,
+            compiled.render.height,
+            &compiled.render,
+            total_rays,
+            0,
+        )
+    } else {
+        let mut settings = compiled.render.clone();
+        settings.seed = temporal_seed(settings.seed, frame);
+        backend_impl.render(&compiled, &settings).map_err(|e| {
+            map_render_err(e, diags);
+            UmbraError::Render {
+                diagnostics: diags.clone(),
+                scene: first_scene.clone().map(Box::new),
+            }
+        })?
+    };
+
+    for pass in &render_opts.post_passes {
+        if let Err(msg) = reg.apply_post_pass(pass, &mut fb.rgb, fb.width, fb.height) {
+            diags.push(Diagnostic::error("RND004", msg, Span::default()));
+            return Err(UmbraError::Usage {
+                diagnostics: diags.clone(),
+                scene: first_scene.clone().map(Box::new),
+            });
+        }
+    }
+    let frame_ms = ft0.elapsed().as_millis() as u64;
+    Ok((compiled, audit, fb, backend_name, frame_ms))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tile_separator_and_badge(
+    sheet: &mut [u8],
+    sheet_w: u32,
+    sheet_h: u32,
+    ox: u32,
+    oy: u32,
+    tile_w: u32,
+    tile_h: u32,
+    frame: u32,
+) {
+    // 1px border on bottom and right edge of each tile so adjacent tiles read cleanly.
+    if tile_w >= 2 && tile_h >= 2 {
+        let bx = (ox + tile_w - 1).min(sheet_w - 1);
+        for y in oy..(oy + tile_h).min(sheet_h) {
+            let idx = ((y * sheet_w + bx) * 3) as usize;
+            sheet[idx] = 44;
+            sheet[idx + 1] = 44;
+            sheet[idx + 2] = 48;
+        }
+        let by = (oy + tile_h - 1).min(sheet_h - 1);
+        for x in ox..(ox + tile_w).min(sheet_w) {
+            let idx = ((by * sheet_w + x) * 3) as usize;
+            sheet[idx] = 44;
+            sheet[idx + 1] = 44;
+            sheet[idx + 2] = 48;
+        }
+    }
+
+    let label = format!("F:{frame}");
+    let chars: Vec<char> = label.chars().collect();
+    let pad = 3u32;
+    let glyph_w = 5u32;
+    let glyph_h = 7u32;
+    let step = 6u32;
+    let badge_w = chars.len() as u32 * step - 1 + pad * 2;
+    let badge_h = glyph_h + pad * 2;
+    if tile_w < badge_w + 4 || tile_h < badge_h + 4 {
+        return;
+    }
+
+    let bx0 = ox + 3;
+    let by0 = oy + 3;
+    for y in by0..by0 + badge_h {
+        for x in bx0..bx0 + badge_w {
+            let idx = ((y * sheet_w + x) * 3) as usize;
+            sheet[idx] = (sheet[idx] as u16 / 4) as u8;
+            sheet[idx + 1] = (sheet[idx + 1] as u16 / 4) as u8;
+            sheet[idx + 2] = (sheet[idx + 2] as u16 / 4) as u8;
+        }
+    }
+    for (ci, ch) in chars.iter().enumerate() {
+        let rows = glyph_5x7(*ch);
+        let gx0 = bx0 + pad + ci as u32 * step;
+        let gy0 = by0 + pad;
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..glyph_w {
+                if (bits >> (glyph_w - 1 - rx)) & 1 != 0 {
+                    let x = gx0 + rx;
+                    let y = gy0 + ry as u32;
+                    let idx = ((y * sheet_w + x) * 3) as usize;
+                    sheet[idx] = 245;
+                    sheet[idx + 1] = 245;
+                    sheet[idx + 2] = 248;
+                }
+            }
+        }
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        _ => [0; 7],
+    }
 }
 
 pub fn export(
@@ -666,7 +1170,10 @@ pub fn load_and_compile(
         });
     }
 
-    if opts.frame.is_some() || !graph.animations.is_empty() {
+    if opts.frame.is_some()
+        || !graph.animations.is_empty()
+        || graph.nodes.iter().any(|n| n.track.is_some())
+    {
         evaluate_at_frame(&mut graph, opts.frame.unwrap_or(0.0));
     }
 
@@ -804,10 +1311,7 @@ impl umbra_scene::AssetLoader for SandboxedAssetLoader {
                 umbra_io::ImportedMaterial {
                     name: "default".into(),
                     base: umbra_math::Vec3::ONE,
-                    opacity: 1.0,
-                    metallic: 0.0,
-                    roughness: 0.5,
-                    emission: umbra_math::Vec3::ZERO,
+                    ..Default::default()
                 }
             });
             let uvs = if m.uvs.len() == m.positions.len() {
@@ -831,7 +1335,10 @@ impl umbra_scene::AssetLoader for SandboxedAssetLoader {
                     emission: mat.emission,
                     emission_strength: 1.0,
                     opacity: mat.opacity,
-                    ior: 1.5,
+                    ior: mat.ior,
+                    transmission: mat.transmission,
+                    clearcoat: mat.clearcoat,
+                    clearcoat_roughness: mat.clearcoat_roughness,
                     ..Material::default()
                 },
             });
@@ -959,6 +1466,12 @@ fn apply_render_options(opts: &RenderOptions, graph: &mut SceneGraph) {
     }
     if let Some(ev) = opts.exposure {
         graph.render.exposure = ev.clamp(-20.0, 20.0);
+    }
+    if let Some(sh) = opts.shutter {
+        graph.render.shutter = sh.clamp(0.0, 1.0);
+    }
+    if let Some(fps) = opts.fps {
+        graph.render.fps = fps.clamp(1, 120);
     }
 }
 
@@ -1156,6 +1669,104 @@ mod tests {
         let err = check(broken, &strict_opts).unwrap_err();
         assert_eq!(err.exit_code(), 1);
         assert!(err.message().contains("SCN007"));
+
+        assert_eq!(sample_storyboard_frames(0, 20, 5), vec![0, 5, 10, 15, 20]);
+        assert_eq!(sample_storyboard_frames(0, 2, 8), vec![0, 1, 2]);
+        assert_eq!(sample_storyboard_frames(4, 4, 4), vec![4]);
+
+        let story_png = dir.join("storyboard.png");
+        let story = render_storyboard(
+            r#"
+            scene "m1_story" {
+                render { width 48; height 32; samples 2; }
+                camera main { pos [0, 1.5, 4.0]; track "hero"; }
+                material floor_mat { base [0.5, 0.5, 0.5]; roughness 0.8; }
+                material cube_mat { base [0.2, 0.6, 0.85]; emission [0.1, 0.1, 0.2]; emission_strength 1.0; }
+                part floor { mesh plane 8 8; material floor_mat; }
+                part hero { mesh box 1 1 1; material cube_mat; ground true; }
+                light key { type point; pos [0, 3, 2]; power 40; }
+                animate hero { interpolation smooth; pos 0 [-1, 0.5, 0]; pos 12 [1, 0.5, 0]; }
+                animate cube_mat { interpolation bounce; emission_strength 0 0.2; emission_strength 12 3.0; }
+                animate key { power 0 20; power 12 80; }
+            }
+            "#,
+            &SceneOptions::default(),
+            &RenderOptions {
+                width: Some(48),
+                height: Some(32),
+                samples: Some(2),
+                ..Default::default()
+            },
+            0..=12,
+            4,
+            &story_png,
+        )
+        .unwrap();
+        assert_eq!(story.tiles.len(), 4);
+        assert_eq!(story.columns, 2);
+        assert_eq!(story.rows, 2);
+        assert_eq!(story.width, 96);
+        assert_eq!(story.height, 64);
+        assert!(story_png.exists());
+
+        // M3 shutter motion blur blurs a rapidly moving cube across [frame, frame + shutter].
+        let m3_script = r#"
+            scene "shutter" {
+                render { width 48; height 32; samples 8; }
+                camera main { pos [0, 1.0, 4.0]; target [0, 0.5, 0]; fov 45; }
+                material m { base [0.95, 0.3, 0.2]; roughness 0.4; }
+                part runner { mesh box 0.6 0.6 0.6; material m; pos [-1.5, 0.5, 0]; }
+                light sun { type directional; direction [-0.2, -1.0, -0.3]; power 3.0; }
+                animate runner { pos 0 [-1.5, 0.5, 0]; pos 1 [1.5, 0.5, 0]; }
+            }
+        "#;
+        let still = render(
+            m3_script,
+            &SceneOptions {
+                frame: Some(0.0),
+                ..Default::default()
+            },
+            &RenderOptions {
+                shutter: Some(0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let blurred = render(
+            m3_script,
+            &SceneOptions {
+                frame: Some(0.0),
+                ..Default::default()
+            },
+            &RenderOptions {
+                shutter: Some(0.8),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(still.framebuffer.rgb, blurred.framebuffer.rgb);
+
+        let mp4_path = dir.join("movie.mp4");
+        let mp4_res = render_frames(
+            m3_script,
+            &SceneOptions::default(),
+            &RenderOptions {
+                fps: Some(24),
+                shutter: Some(0.5),
+                ..Default::default()
+            },
+            0..=2,
+            &mp4_path,
+        );
+        if ffmpeg_available() {
+            let seq = mp4_res.unwrap();
+            assert!(mp4_path.exists());
+            assert_eq!(seq.fps, 24);
+        } else {
+            let err = mp4_res.unwrap_err();
+            assert_eq!(err.exit_code(), 3);
+            assert!(err.message().contains("IO003"));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -36,6 +36,69 @@ pub trait RenderBackend: Send + Sync {
         scene: &CompiledScene,
         settings: &RenderSettings,
     ) -> Result<Framebuffer, RenderError>;
+
+    /// Renders raw scene-referred linear radiance + albedo/normal guides (before denoising/tonemapping).
+    fn render_linear(
+        &self,
+        scene: &CompiledScene,
+        settings: &RenderSettings,
+    ) -> Result<(Vec<PixelAccum>, u64), RenderError> {
+        let fb = self.render(scene, settings)?;
+        let inv_exp = 2.0f32.powf(-settings.exposure.clamp(-20.0, 20.0));
+        let mut accum = Vec::with_capacity((fb.width as usize) * (fb.height as usize));
+        for px in fb.rgb.as_chunks::<3>().0 {
+            let r = ((px[0] as f32 / 255.0).powf(2.2)) * inv_exp;
+            let g = ((px[1] as f32 / 255.0).powf(2.2)) * inv_exp;
+            let b = ((px[2] as f32 / 255.0).powf(2.2)) * inv_exp;
+            accum.push(PixelAccum {
+                color: Vec3::new(r, g, b),
+                albedo: Vec3::new(r, g, b).min(Vec3::ONE),
+                normal: Vec3::Y,
+            });
+        }
+        Ok((accum, fb.rays))
+    }
+}
+
+/// Applies optional À-Trous denoising, exposure EV scaling, and tone mapping to linear `PixelAccum` data.
+pub fn finalize_framebuffer(
+    accum: &[PixelAccum],
+    width: u32,
+    height: u32,
+    settings: &RenderSettings,
+    rays: u64,
+    extra_non_finite: u64,
+) -> Framebuffer {
+    let w = width as usize;
+    let h = height as usize;
+    let final_colors: Vec<Vec3> = if settings.denoise && w >= 3 && h >= 3 {
+        atrous_denoise(accum, w, h)
+    } else {
+        accum.iter().map(|p| p.color).collect()
+    };
+    let non_finite_pixels =
+        extra_non_finite + final_colors.iter().filter(|c| !c.is_finite()).count() as u64;
+    let exp_scale = 2.0f32.powf(settings.exposure.clamp(-20.0, 20.0));
+
+    let mut rgb = vec![0u8; w * h * 3];
+    rgb.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+        let src = &final_colors[y * w..(y + 1) * w];
+        for (x, &color) in src.iter().enumerate() {
+            let mapped = tonemap(color * exp_scale, settings.tonemap);
+            let base = x * 3;
+            row[base] = to_byte(mapped.x);
+            row[base + 1] = to_byte(mapped.y);
+            row[base + 2] = to_byte(mapped.z);
+        }
+    });
+
+    Framebuffer {
+        width,
+        height,
+        rgb,
+        rays,
+        non_finite_pixels,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -51,6 +114,7 @@ pub struct PixelAccum {
 struct TraceCtx<'a> {
     env_cdf: Option<&'a EnvCdf>,
     has_transmissive: bool,
+    has_alpha: bool,
 }
 
 struct TraceResult {
@@ -172,6 +236,22 @@ impl RenderBackend for CpuPathTracer {
         scene: &CompiledScene,
         settings: &RenderSettings,
     ) -> Result<Framebuffer, RenderError> {
+        let (accum, rays) = self.render_linear(scene, settings)?;
+        Ok(finalize_framebuffer(
+            &accum,
+            settings.width,
+            settings.height,
+            settings,
+            rays,
+            0,
+        ))
+    }
+
+    fn render_linear(
+        &self,
+        scene: &CompiledScene,
+        settings: &RenderSettings,
+    ) -> Result<(Vec<PixelAccum>, u64), RenderError> {
         let w = settings.width as usize;
         let h = settings.height as usize;
         if w == 0 || h == 0 || w > 8192 || h > 8192 {
@@ -184,13 +264,20 @@ impl RenderBackend for CpuPathTracer {
             .hdri
             .and_then(|id| scene.textures.get(id))
             .and_then(EnvCdf::build);
+        let has_alpha = scene
+            .materials
+            .iter()
+            .any(|m| m.opacity < 0.9999 || m.base_texture.is_some())
+            || scene.environment.ground_fade > 1e-4;
         let has_transmissive = scene
             .materials
             .iter()
-            .any(|m| m.transmission > 0.5 && m.metallic < 0.1);
+            .any(|m| m.transmission > 0.5 && m.metallic < 0.1)
+            || has_alpha;
         let ctx = TraceCtx {
             env_cdf: env_cdf.as_ref(),
             has_transmissive,
+            has_alpha,
         };
         let mut accum = vec![PixelAccum::default(); w * h];
 
@@ -230,34 +317,8 @@ impl RenderBackend for CpuPathTracer {
             }
         });
 
-        let final_colors: Vec<Vec3> = if settings.denoise && w >= 3 && h >= 3 {
-            atrous_denoise(&accum, w, h)
-        } else {
-            accum.into_iter().map(|p| p.color).collect()
-        };
-
-        let non_finite_pixels = final_colors.iter().filter(|c| !c.is_finite()).count() as u64;
-        let exp_scale = 2.0f32.powf(settings.exposure.clamp(-20.0, 20.0));
-
-        let mut rgb = vec![0u8; w * h * 3];
-        rgb.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
-            let src = &final_colors[y * w..(y + 1) * w];
-            for (x, &color) in src.iter().enumerate() {
-                let mapped = tonemap(color * exp_scale, settings.tonemap);
-                let base = x * 3;
-                row[base] = to_byte(mapped.x);
-                row[base + 1] = to_byte(mapped.y);
-                row[base + 2] = to_byte(mapped.z);
-            }
-        });
-
-        Ok(Framebuffer {
-            width: settings.width,
-            height: settings.height,
-            rgb,
-            rays: (w as u64) * (h as u64) * (samples as u64),
-            non_finite_pixels,
-        })
+        let rays = (w as u64) * (h as u64) * (samples as u64);
+        Ok((accum, rays))
     }
 }
 
@@ -333,7 +394,7 @@ pub fn atrous_denoise(buf: &[PixelAccum], w: usize, h: usize) -> Vec<Vec3> {
     curr
 }
 
-fn eval_physical_sky(dir: Vec3, sun_dir: Vec3, turbidity: f32) -> Vec3 {
+fn eval_physical_sky(dir: Vec3, sun_dir: Vec3, turbidity: f32, ground_fade: f32) -> Vec3 {
     let d = dir.normalize_or(Vec3::Y);
     let s = sun_dir.normalize_or(Vec3::Y);
     let elev = d.y.max(0.0);
@@ -351,7 +412,13 @@ fn eval_physical_sky(dir: Vec3, sun_dir: Vec3, turbidity: f32) -> Vec3 {
         Vec3::ZERO
     };
     let ground = if d.y < 0.0 {
-        Vec3::new(0.08, 0.075, 0.07) * (1.0 + d.y * 0.5).max(0.2)
+        if ground_fade > 1e-4 {
+            let k = (-d.y * 8.0).clamp(0.0, 1.0);
+            let deep = Vec3::new(0.14, 0.15, 0.17);
+            haze * 0.85 * (1.0 - k) + deep * k
+        } else {
+            Vec3::new(0.08, 0.075, 0.07) * (1.0 + d.y * 0.5).max(0.2)
+        }
     } else {
         rayleigh + sun_glow + sun_disk
     };
@@ -364,6 +431,7 @@ fn env_radiance(scene: &CompiledScene, dir: Vec3) -> Vec3 {
             dir,
             scene.environment.sun_direction,
             scene.environment.turbidity,
+            scene.environment.ground_fade,
         ) * scene.environment.color
             * scene.environment.strength;
     }
@@ -396,7 +464,37 @@ fn trace(
     let mut first_normal = Vec3::Y;
 
     for bounce in 0..=settings.max_bounces {
-        let hit_opt = intersect_scene(scene, ray, f32::MAX);
+        let mut hit_opt = None;
+        for _alpha_skip in 0..8 {
+            let Some(cand) = intersect_scene(scene, ray, f32::MAX) else {
+                break;
+            };
+            if ctx.has_alpha {
+                let mat_h = &scene.materials[cand.tri.material_id as usize];
+                if mat_h.opacity < 0.9999
+                    || mat_h.base_texture.is_some()
+                    || scene.environment.ground_fade > 1e-4
+                {
+                    let hp = ray.at(cand.t);
+                    let h_gn = cand.tri.geometric_normal().normalize();
+                    let h_uv = Vec2::new(
+                        cand.tri.uv0.x * (1.0 - cand.u - cand.v)
+                            + cand.tri.uv1.x * cand.u
+                            + cand.tri.uv2.x * cand.v,
+                        cand.tri.uv0.y * (1.0 - cand.u - cand.v)
+                            + cand.tri.uv1.y * cand.u
+                            + cand.tri.uv2.y * cand.v,
+                    );
+                    let alpha = surface_opacity(scene, mat_h, h_uv, hp, h_gn);
+                    if alpha < 0.9999 && rng.next_f32() > alpha {
+                        ray = Ray::new(hp + ray.dir * 2e-4, ray.dir);
+                        continue;
+                    }
+                }
+            }
+            hit_opt = Some(cand);
+            break;
+        }
         if scene.environment.fog_density > 1e-6 {
             let sig = scene.environment.fog_density;
             let hit_dist = hit_opt.as_ref().map(|h| h.t).unwrap_or(50.0);
@@ -430,6 +528,7 @@ fn trace(
                             Vec3::Y,
                             scene.environment.sun_direction,
                             scene.environment.turbidity,
+                            scene.environment.ground_fade,
                         )
                         * (phase * scene.environment.strength);
                 }
@@ -693,6 +792,22 @@ fn sample_tex(scene: &CompiledScene, id: Option<usize>, uv: Vec2) -> Option<[f32
     scene.textures.get(idx).map(|t| t.sample(uv))
 }
 
+fn surface_opacity(scene: &CompiledScene, mat: &Material, uv: Vec2, p: Vec3, gn_raw: Vec3) -> f32 {
+    let mut alpha = (mat.opacity * sample_tex(scene, mat.base_texture, uv).map_or(1.0, |c| c[3]))
+        .clamp(0.0, 1.0);
+    if scene.environment.ground_fade > 1e-4 && p.y.abs() < 0.05 && gn_raw.y.abs() > 0.92 {
+        let fade_r = scene.environment.ground_fade;
+        let r = (p.x * p.x + p.z * p.z).sqrt();
+        let r0 = fade_r * 0.55;
+        if r > r0 {
+            let t = ((r - r0) / (fade_r - r0).max(1e-4)).clamp(0.0, 1.0);
+            let s = t * t * (3.0 - 2.0 * t);
+            alpha *= 1.0 - s;
+        }
+    }
+    alpha
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sample_surface(
     scene: &CompiledScene,
@@ -925,13 +1040,25 @@ fn trace_shadow_transmittance(
         };
     }
     let mut transmittance = Vec3::ONE;
-    for _ in 0..4 {
+    for _ in 0..8 {
         let Some(hit) = intersect_scene(scene, Ray::new(origin, wi), max_dist) else {
             return transmittance;
         };
         let mat = &scene.materials[hit.tri.material_id as usize];
-        if mat.transmission > 0.5 && mat.metallic < 0.1 {
-            transmittance *= mat.base * mat.transmission;
+        let uv = Vec2::new(
+            hit.tri.uv0.x * (1.0 - hit.u - hit.v) + hit.tri.uv1.x * hit.u + hit.tri.uv2.x * hit.v,
+            hit.tri.uv0.y * (1.0 - hit.u - hit.v) + hit.tri.uv1.y * hit.u + hit.tri.uv2.y * hit.v,
+        );
+        let hp = origin + wi * hit.t;
+        let h_gn = hit.tri.geometric_normal().normalize();
+        let alpha = surface_opacity(scene, mat, uv, hp, h_gn);
+        let is_glass = mat.transmission > 0.5 && mat.metallic < 0.1;
+        if alpha < 0.9999 || is_glass {
+            let mut step_trans = Vec3::splat((1.0 - alpha).max(0.0));
+            if is_glass {
+                step_trans += mat.base * (mat.transmission * alpha);
+            }
+            transmittance *= step_trans;
             if transmittance.max_elem() < 1e-4 {
                 return Vec3::ZERO;
             }
@@ -966,24 +1093,68 @@ fn sample_light_ris(
     bsdf: &Bsdf,
     rng: &mut Rng,
 ) -> Vec3 {
-    let m = scene.lights.len().min(6);
+    let n_lights = scene.lights.len();
+    let m = n_lights.min(8);
+    let explicit_n = scene
+        .lights
+        .iter()
+        .take_while(|l| {
+            !matches!(
+                l.kind,
+                LightKind::Area {
+                    shape: umbra_scene::AreaShape::Triangle { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    let has_split = explicit_n > 0 && explicit_n < n_lights;
     let mut w_sum = 0.0f32;
     let mut sel_idx = 0usize;
     let mut sel_target = 0.0f32;
     for _ in 0..m {
-        let idx = rng.next_u32() as usize % scene.lights.len();
+        let (idx, inv_q) = if has_split {
+            if rng.next_f32() < 0.5 {
+                (
+                    (rng.next_u32() as usize) % explicit_n,
+                    2.0 * (explicit_n as f32),
+                )
+            } else {
+                let tri_n = n_lights - explicit_n;
+                (
+                    explicit_n + ((rng.next_u32() as usize) % tri_n),
+                    2.0 * (tri_n as f32),
+                )
+            }
+        } else {
+            ((rng.next_u32() as usize) % n_lights, n_lights as f32)
+        };
         let lt = &scene.lights[idx];
-        let to_l = match lt.kind {
-            LightKind::Directional { direction, .. } => (-direction).normalize_or(Vec3::Y),
-            _ => (lt.position - p).normalize_or(Vec3::Y),
+        let (to_l, dist2, power_vec) = match lt.kind {
+            LightKind::Directional { direction, .. } => {
+                ((-direction).normalize_or(Vec3::Y), 1.0, lt.radiance)
+            }
+            LightKind::Point { .. } => (
+                (lt.position - p).normalize_or(Vec3::Y),
+                (lt.position - p).length_squared().max(0.05),
+                lt.color * lt.power / (4.0 * std::f32::consts::PI),
+            ),
+            LightKind::Area { shape, .. } => {
+                let a = match shape {
+                    umbra_scene::AreaShape::Rect { area, .. }
+                    | umbra_scene::AreaShape::Disk { area, .. }
+                    | umbra_scene::AreaShape::Triangle { area, .. } => area.max(1e-6),
+                };
+                (
+                    (lt.position - p).normalize_or(Vec3::Y),
+                    (lt.position - p).length_squared().max(0.05),
+                    lt.radiance * a,
+                )
+            }
         };
         let cos_i = n.dot(to_l).max(0.0);
-        let dist2 = match lt.kind {
-            LightKind::Directional { .. } => 1.0,
-            _ => (lt.position - p).length_squared().max(0.05),
-        };
-        let p_hat = ((lt.radiance.x + lt.radiance.y + lt.radiance.z) * cos_i / dist2).max(1e-6);
-        let w = p_hat * (scene.lights.len() as f32);
+        let p_hat = ((power_vec.x + power_vec.y + power_vec.z) * cos_i / dist2).max(1e-6);
+        let w = p_hat * inv_q;
         w_sum += w;
         if rng.next_f32() * w_sum < w {
             sel_idx = idx;
@@ -1577,6 +1748,34 @@ mod tests {
         assert!(
             p_den > p_noisy + 2.0,
             "expected À-Trous denoiser to raise PSNR: noisy={p_noisy:.2}dB, denoised={p_den:.2}dB"
+        );
+    }
+
+    #[test]
+    fn opacity_stochastic_cutout_reveals_background_and_softens_shadow() {
+        let make = |opacity: f32| {
+            let src = format!(
+                r#"
+                render {{ width 32; height 24; samples 16; seed 9; }}
+                camera main {{ pos [0, 0.5, 3.0]; target [0, 0.5, 0]; fov 45; }}
+                material veil {{ base [0.05, 0.05, 0.05]; opacity {opacity}; }}
+                material bright {{ base [0.95, 0.95, 0.95]; emission [0.9, 0.9, 0.9]; emission_strength 2.0; }}
+                part screen {{ mesh box 4 4 0.1; material veil; pos [0, 0.5, 1.0]; }}
+                part back {{ mesh box 4 4 0.1; material bright; pos [0, 0.5, -1.0]; }}
+                environment {{ color [0.4, 0.4, 0.4]; strength 1.0; }}
+                "#
+            );
+            let doc = umbra_dsl::parse(&src).unwrap();
+            let (graph, _) = build_from_document(&doc);
+            let scene = compile(&graph).unwrap();
+            let fb = CpuPathTracer.render(&scene, &scene.render).unwrap();
+            fb.rgb.iter().map(|&v| v as f64).sum::<f64>() / fb.rgb.len() as f64
+        };
+        let opaque_mean = make(1.0);
+        let semi_mean = make(0.25);
+        assert!(
+            semi_mean > opaque_mean + 60.0,
+            "expected partial opacity to reveal emissive backdrop: opaque={opaque_mean:.1}, semi={semi_mean:.1}"
         );
     }
 }

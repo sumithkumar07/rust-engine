@@ -16,7 +16,8 @@ use umbra_geom::{
     csg::{csg_op, CsgOp},
     make_primitive,
     modeling::{
-        array_linear, array_radial, bevel_mesh, extrude_polygon, mirror_mesh, revolve_profile,
+        array_linear, array_radial, bend_mesh, bevel_mesh, extrude_polygon, mirror_mesh,
+        revolve_profile, subdiv_mesh, sweep_spline_tube, taper_mesh,
     },
     repair::{repair_mesh, validate_mesh_extended, weld_vertices},
     validate_mesh, Blas, Bvh, Mesh, Primitive, Tlas, TlasInstance,
@@ -180,6 +181,7 @@ pub struct Camera {
     pub orthographic_size: Option<f32>,
     pub aperture: f32,
     pub focus_distance: f32,
+    pub auto_focus: bool,
     pub exposure: f32,
 }
 
@@ -219,6 +221,7 @@ impl Camera {
             orthographic_size,
             aperture: 0.0,
             focus_distance,
+            auto_focus: true,
             exposure: 0.0,
         })
     }
@@ -296,6 +299,8 @@ pub struct RenderSettings {
     pub denoise: bool,
     pub restir: bool,
     pub exposure: f32,
+    pub shutter: f32,
+    pub fps: u32,
 }
 
 impl Default for RenderSettings {
@@ -312,6 +317,8 @@ impl Default for RenderSettings {
             denoise: false,
             restir: false,
             exposure: 0.0,
+            shutter: 0.0,
+            fps: 24,
         }
     }
 }
@@ -325,6 +332,7 @@ pub struct Environment {
     pub sun_direction: Vec3,
     pub turbidity: f32,
     pub fog_density: f32,
+    pub ground_fade: f32,
 }
 
 impl Default for Environment {
@@ -337,6 +345,7 @@ impl Default for Environment {
             sun_direction: Vec3::new(0.4, 0.6, 0.3).normalize(),
             turbidity: 2.5,
             fog_density: 0.0,
+            ground_fade: 0.0,
         }
     }
 }
@@ -375,6 +384,48 @@ pub enum Interpolation {
     #[default]
     Linear,
     Step,
+    EaseIn,
+    EaseOut,
+    Smooth,
+    Bounce,
+}
+
+impl Interpolation {
+    pub fn apply(self, t: f32) -> f32 {
+        let u = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => u,
+            Self::Step => 0.0,
+            Self::EaseIn => u * u * u,
+            Self::EaseOut => {
+                let k = 1.0 - u;
+                1.0 - k * k * k
+            }
+            Self::Smooth => {
+                if u < 0.5 {
+                    4.0 * u * u * u
+                } else {
+                    1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
+                }
+            }
+            Self::Bounce => {
+                let n1 = 7.5625f32;
+                let d1 = 2.75f32;
+                if u < 1.0 / d1 {
+                    n1 * u * u
+                } else if u < 2.0 / d1 {
+                    let s = u - 1.5 / d1;
+                    n1 * s * s + 0.75
+                } else if u < 2.5 / d1 {
+                    let s = u - 2.25 / d1;
+                    n1 * s * s + 0.9375
+                } else {
+                    let s = u - 2.625 / d1;
+                    n1 * s * s + 0.984375
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -386,6 +437,14 @@ pub struct NodeAnimation {
     pub scale: Vec<(f32, Vec3)>,
     pub cam_target: Vec<(f32, Vec3)>,
     pub fov: Vec<(f32, f32)>,
+    pub power: Vec<(f32, f32)>,
+    pub color: Vec<(f32, Vec3)>,
+    pub base: Vec<(f32, Vec3)>,
+    pub emission: Vec<(f32, Vec3)>,
+    pub emission_strength: Vec<(f32, f32)>,
+    pub roughness: Vec<(f32, f32)>,
+    pub metallic: Vec<(f32, f32)>,
+    pub opacity: Vec<(f32, f32)>,
     pub morphs: HashMap<String, Vec<(f32, f32)>>,
     pub span: Span,
 }
@@ -406,11 +465,13 @@ pub struct Node {
     pub local_trs: Trs,
     pub transform: Mat4,
     pub base_camera: Option<Camera>,
+    pub base_light: Option<Light>,
     pub base_mesh: Option<Mesh>,
     pub skin: Option<SkinWeights>,
     pub morphs: Vec<MorphTarget>,
     pub kind: NodeKind,
     pub material_ref: Option<(String, Span)>,
+    pub track: Option<String>,
     pub span: Span,
 }
 
@@ -420,6 +481,7 @@ pub struct SceneGraph {
     pub meshes: Vec<Mesh>,
     pub nodes: Vec<Node>,
     pub materials: Vec<Material>,
+    pub base_materials: Vec<Material>,
     pub textures: Vec<Texture>,
     pub skeletons: Vec<Skeleton>,
     pub animations: Vec<NodeAnimation>,
@@ -647,6 +709,15 @@ pub fn build_from_document_with_loader(
                                 bad_value(e, "non-negative number", &mut errors);
                             }
                         }
+                        "ground_fade" => {
+                            if let Some(b) = e.value.as_bool() {
+                                graph.environment.ground_fade = if b { 12.0 } else { 0.0 };
+                            } else if let Some(n) = e.value.as_number() {
+                                graph.environment.ground_fade = n.max(0.0);
+                            } else {
+                                bad_value(e, "true, false, or fade radius > 0", &mut errors);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -667,7 +738,8 @@ pub fn build_from_document_with_loader(
             }
             StatementKind::Camera => {
                 let name = stmt.name.clone().unwrap_or_default();
-                if let Some(cam) = read_camera(stmt, &mut errors) {
+                let track = key_opt_str(stmt, "track");
+                if let Some(cam) = read_camera(stmt, track.is_some(), &mut errors) {
                     let id = graph.nodes.len();
                     graph.nodes.push(Node {
                         name: name.clone(),
@@ -676,11 +748,13 @@ pub fn build_from_document_with_loader(
                         local_trs: Trs::default(),
                         transform: Mat4::IDENTITY,
                         base_camera: Some(cam),
+                        base_light: None,
                         base_mesh: None,
                         skin: None,
                         morphs: Vec::new(),
                         kind: NodeKind::Camera(cam),
                         material_ref: None,
+                        track,
                         span: stmt.span,
                     });
                     if graph.active_camera.is_none() {
@@ -692,7 +766,9 @@ pub fn build_from_document_with_loader(
                 let name = stmt.name.clone().unwrap_or_default();
                 let local_trs = read_trs(stmt, &mut errors);
                 let transform = local_trs.to_mat4();
-                if let Some(light) = read_light(stmt, transform, &mut errors) {
+                let track = key_opt_str(stmt, "track");
+                if let Some(local_light) = read_light(stmt, Mat4::IDENTITY, &mut errors) {
+                    let world_light = transform_light(&local_light, transform);
                     graph.nodes.push(Node {
                         name,
                         parent: None,
@@ -700,11 +776,13 @@ pub fn build_from_document_with_loader(
                         local_trs,
                         transform: Mat4::IDENTITY,
                         base_camera: None,
+                        base_light: Some(local_light),
                         base_mesh: None,
                         skin: None,
                         morphs: Vec::new(),
-                        kind: NodeKind::Light(light),
+                        kind: NodeKind::Light(world_light),
                         material_ref: None,
+                        track,
                         span: stmt.span,
                     });
                 }
@@ -732,6 +810,8 @@ pub fn build_from_document_with_loader(
         }
     }
 
+    graph.base_materials = graph.materials.clone();
+
     for anim in &graph.animations {
         let is_bone = anim.target.split_once('.').is_some_and(|(s, b)| {
             graph
@@ -739,7 +819,9 @@ pub fn build_from_document_with_loader(
                 .iter()
                 .any(|sk| sk.name == s && sk.bones.iter().any(|bn| bn.name == b))
         });
-        if !is_bone && !graph.nodes.iter().any(|n| n.name == anim.target) {
+        let is_node = graph.nodes.iter().any(|n| n.name == anim.target);
+        let is_mat = graph.materials.iter().any(|m| m.name == anim.target);
+        if !is_bone && !is_node && !is_mat {
             errors.push(
                 Diagnostic::error(
                     "SCN001",
@@ -747,9 +829,20 @@ pub fn build_from_document_with_loader(
                     anim.span,
                 )
                 .with_hint(
-                    "animate must name an existing part, group, instance, camera, or skeleton.bone",
+                    "animate must name an existing part, group, instance, camera, light, material, or skeleton.bone",
                 ),
             );
+        }
+    }
+
+    for node in &graph.nodes {
+        if let Some(t) = &node.track {
+            if !graph.nodes.iter().any(|n| &n.name == t) {
+                errors.push(
+                    Diagnostic::error("SCN001", format!("undefined track target '{t}'"), node.span)
+                        .with_hint("track must name an existing part, group, or instance"),
+                );
+            }
         }
     }
 
@@ -813,11 +906,13 @@ fn build_node(
                 local_trs,
                 transform,
                 base_camera: None,
+                base_light: None,
                 base_mesh: None,
                 skin: None,
                 morphs: Vec::new(),
                 kind: NodeKind::Group,
                 material_ref: None,
+                track: None,
                 span: stmt.span,
             });
             for child in &stmt.children {
@@ -872,11 +967,13 @@ fn build_node(
                             local_trs,
                             transform,
                             base_camera: None,
+                            base_light: None,
                             base_mesh: None,
                             skin: None,
                             morphs: Vec::new(),
                             kind: NodeKind::Mesh(mesh_id, default_mat_id),
                             material_ref: explicit_mat,
+                            track: None,
                             span: stmt.span,
                         });
                     } else {
@@ -888,11 +985,13 @@ fn build_node(
                             local_trs,
                             transform,
                             base_camera: None,
+                            base_light: None,
                             base_mesh: None,
                             skin: None,
                             morphs: Vec::new(),
                             kind: NodeKind::Group,
                             material_ref: None,
+                            track: None,
                             span: stmt.span,
                         });
                         for (idx, (mesh_id, default_mat_id)) in
@@ -905,75 +1004,24 @@ fn build_node(
                                 local_trs: Trs::default(),
                                 transform,
                                 base_camera: None,
+                                base_light: None,
                                 base_mesh: None,
                                 skin: None,
                                 morphs: Vec::new(),
                                 kind: NodeKind::Mesh(mesh_id, default_mat_id),
                                 material_ref: explicit_mat.clone(),
+                                track: None,
                                 span: stmt.span,
                             });
                         }
                     }
                     if let Some(imp_lights) = assets.imported_lights.get(&name) {
-                        let norm_m = transform.normal_matrix();
                         for lt in imp_lights {
                             // Emissive imported meshes regenerate `:emitter` lights at compile time.
                             if lt.name.contains("_emitter") {
                                 continue;
                             }
-                            let mut cloned = lt.clone();
-                            cloned.position = transform.transform_point(lt.position);
-                            cloned.kind = match &lt.kind {
-                                LightKind::Directional { direction, angle } => {
-                                    LightKind::Directional {
-                                        direction: norm_m
-                                            .transform_vec(*direction)
-                                            .normalize_or(-Vec3::Y),
-                                        angle: *angle,
-                                    }
-                                }
-                                LightKind::Point { radius } => LightKind::Point { radius: *radius },
-                                LightKind::Area { shape, normal } => {
-                                    let n = norm_m.transform_vec(*normal).normalize_or(-Vec3::Z);
-                                    let sh = match shape {
-                                        AreaShape::Rect { u, v, .. } => {
-                                            let nu = transform.transform_vec(*u);
-                                            let nv = transform.transform_vec(*v);
-                                            AreaShape::Rect {
-                                                area: nu.cross(nv).length().max(1e-6),
-                                                u: nu,
-                                                v: nv,
-                                            }
-                                        }
-                                        AreaShape::Disk { u, v, .. } => {
-                                            let nu = transform.transform_vec(*u);
-                                            let nv = transform.transform_vec(*v);
-                                            AreaShape::Disk {
-                                                area: std::f32::consts::PI
-                                                    * nu.length()
-                                                    * nv.length(),
-                                                u: nu,
-                                                v: nv,
-                                            }
-                                        }
-                                        AreaShape::Triangle { v0, e1, e2, .. } => {
-                                            let nv0 = transform.transform_point(*v0);
-                                            let ne1 = transform.transform_vec(*e1);
-                                            let ne2 = transform.transform_vec(*e2);
-                                            AreaShape::Triangle {
-                                                v0: nv0,
-                                                e1: ne1,
-                                                e2: ne2,
-                                                area: ne1.cross(ne2).length() * 0.5,
-                                            }
-                                        }
-                                    };
-                                    LightKind::Area {
-                                        shape: sh,
-                                        normal: n,
-                                    }
-                                }
-                            };
+                            let cloned = transform_light(lt, transform);
                             graph.nodes.push(Node {
                                 name: cloned.name.clone(),
                                 parent: parent_idx,
@@ -981,11 +1029,13 @@ fn build_node(
                                 local_trs,
                                 transform,
                                 base_camera: None,
+                                base_light: Some(lt.clone()),
                                 base_mesh: None,
                                 skin: None,
                                 morphs: Vec::new(),
                                 kind: NodeKind::Light(cloned),
                                 material_ref: None,
+                                track: None,
                                 span: stmt.span,
                             });
                         }
@@ -1137,16 +1187,20 @@ fn build_node(
                 local_trs,
                 transform,
                 base_camera: None,
+                base_light: None,
                 base_mesh: node_base_mesh,
                 skin: node_skin,
                 morphs: node_morphs,
                 kind: NodeKind::Mesh(mesh_id, 0),
                 material_ref,
+                track: None,
                 span: stmt.span,
             });
         }
         StatementKind::Light => {
-            if let Some(light) = read_light(stmt, transform, errors) {
+            let track = key_opt_str(stmt, "track");
+            if let Some(local_light) = read_light(stmt, Mat4::IDENTITY, errors) {
+                let world_light = transform_light(&local_light, transform);
                 graph.nodes.push(Node {
                     name,
                     parent: parent_idx,
@@ -1154,17 +1208,20 @@ fn build_node(
                     local_trs,
                     transform: Mat4::IDENTITY,
                     base_camera: None,
+                    base_light: Some(local_light),
                     base_mesh: None,
                     skin: None,
                     morphs: Vec::new(),
-                    kind: NodeKind::Light(light),
+                    kind: NodeKind::Light(world_light),
                     material_ref: None,
+                    track,
                     span: stmt.span,
                 });
             }
         }
         StatementKind::Camera => {
-            if let Some(mut cam) = read_camera(stmt, errors) {
+            let track = key_opt_str(stmt, "track");
+            if let Some(mut cam) = read_camera(stmt, track.is_some(), errors) {
                 let base_cam = cam;
                 cam.pos = transform.transform_point(cam.pos);
                 cam.forward = transform.transform_vec(cam.forward).normalize();
@@ -1177,11 +1234,13 @@ fn build_node(
                     local_trs,
                     transform: Mat4::IDENTITY,
                     base_camera: Some(base_cam),
+                    base_light: None,
                     base_mesh: None,
                     skin: None,
                     morphs: Vec::new(),
                     kind: NodeKind::Camera(cam),
                     material_ref: None,
+                    track,
                     span: stmt.span,
                 });
             }
@@ -1209,10 +1268,13 @@ fn build_mesh_entry(e: &Entry, errors: &mut Vec<Diagnostic>) -> Mesh {
     if name == "lathe" || name == "revolve" {
         return build_lathe_mesh(items, e.span, errors);
     }
+    if name == "tube" {
+        return build_tube_mesh(items, e.span, errors);
+    }
     let Some(prim) = Primitive::from_name(name) else {
         errors.push(
             Diagnostic::error("DSL004", format!("unknown primitive '{name}'"), e.span).with_hint(
-                "valid primitives: plane, box, sphere, cylinder, cone, torus, disk, extrude, lathe",
+                "valid primitives: plane, box, sphere, cylinder, cone, torus, disk, cyclorama, extrude, lathe, tube",
             ),
         );
         return Mesh::default();
@@ -1314,6 +1376,85 @@ fn build_lathe_mesh(items: &[Value], span: Span, errors: &mut Vec<Diagnostic>) -
     revolve_profile(&pts, (segs_f.round() as i32).max(3) as u32, angle)
 }
 
+fn parse_points_3d(items: &[Value], start_idx: usize) -> Option<Vec<Vec3>> {
+    if items.len() == start_idx + 1 {
+        let list = items[start_idx].as_list()?;
+        if list.first().is_some_and(|v| v.as_vec3().is_some()) {
+            let mut pts = Vec::with_capacity(list.len());
+            for item in list {
+                let v = item.as_vec3()?;
+                pts.push(Vec3::new(v[0], v[1], v[2]));
+            }
+            return (pts.len() >= 2).then_some(pts);
+        }
+    }
+    let coords: Vec<f32> = if items.len() == start_idx + 1 {
+        items[start_idx]
+            .as_list()?
+            .iter()
+            .filter_map(|v| v.as_number())
+            .collect()
+    } else {
+        items[start_idx..]
+            .iter()
+            .filter_map(|v| v.as_number())
+            .collect()
+    };
+    if coords.len() < 6 || coords.len() % 3 != 0 {
+        return None;
+    }
+    Some(
+        coords
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|c| Vec3::new(c[0], c[1], c[2]))
+            .collect(),
+    )
+}
+
+fn build_tube_mesh(items: &[Value], span: Span, errors: &mut Vec<Diagnostic>) -> Mesh {
+    let Some(radius) = items.get(1).and_then(|v| v.as_number()) else {
+        errors.push(Diagnostic::error(
+            "DSL004",
+            "tube expects '<radius> [radial_segs] [x0, y0, z0, x1, y1, z1, ...]'",
+            span,
+        ));
+        return Mesh::default();
+    };
+    if radius <= 1e-6 {
+        errors.push(Diagnostic::error("DSL004", "tube radius must be > 0", span));
+        return Mesh::default();
+    }
+    let (radial_segs, pts_idx) =
+        if items.len() >= 4 && items[2].as_number().is_some() && items[3].as_list().is_some() {
+            (
+                items[2].as_number().unwrap_or(16.0).round().max(6.0) as u32,
+                3usize,
+            )
+        } else {
+            (16u32, 2usize)
+        };
+    let Some(pts) = parse_points_3d(items, pts_idx) else {
+        errors.push(Diagnostic::error(
+            "DSL004",
+            "tube requires >= 2 3D control points [[x0,y0,z0], [x1,y1,z1], ...] or flat [x0,y0,z0,...]",
+            span,
+        ));
+        return Mesh::default();
+    };
+    let path_steps = ((pts.len() - 1) * 8).clamp(8, 96) as u32;
+    let m = sweep_spline_tube(radius, &pts, path_steps, radial_segs);
+    if m.indices.is_empty() {
+        errors.push(Diagnostic::error(
+            "DSL004",
+            "tube control points collapsed (need distinct endpoints)",
+            span,
+        ));
+    }
+    m
+}
+
 fn apply_part_modifiers(
     stmt: &Statement,
     self_world: Mat4,
@@ -1325,6 +1466,17 @@ fn apply_part_modifiers(
     let inv_self = self_world.inverse().unwrap_or(Mat4::IDENTITY);
     for e in &stmt.entries {
         match e.key.as_str() {
+            "subdiv" => {
+                if let Some(n) = e.value.as_number() {
+                    if n >= 1.0 {
+                        *mesh = subdiv_mesh(mesh, (n.round() as u32).clamp(1, 3));
+                    } else {
+                        bad_value(e, "subdiv level in 1..=3", errors);
+                    }
+                } else {
+                    bad_value(e, "subdiv level integer in 1..=3", errors);
+                }
+            }
             "bevel" => {
                 if let Some(amt) = e.value.as_number() {
                     if amt > 0.0 {
@@ -1332,6 +1484,24 @@ fn apply_part_modifiers(
                     }
                 } else {
                     bad_value(e, "bevel amount > 0", errors);
+                }
+            }
+            "taper" => {
+                if let Some(f) = e.value.as_number() {
+                    if f > 0.0 {
+                        *mesh = taper_mesh(mesh, f);
+                    } else {
+                        bad_value(e, "taper scale > 0", errors);
+                    }
+                } else {
+                    bad_value(e, "taper factor > 0", errors);
+                }
+            }
+            "bend" => {
+                if let Some(deg) = e.value.as_number() {
+                    *mesh = bend_mesh(mesh, deg);
+                } else {
+                    bad_value(e, "bend angle in degrees", errors);
                 }
             }
             "array" => {
@@ -1352,18 +1522,43 @@ fn apply_part_modifiers(
                         let count = items[0].as_number().unwrap_or(1.0).round().max(1.0) as u32;
                         let angle = items[1].as_number().unwrap_or(360.0);
                         if let Some(v) = items[2].as_vec3() {
-                            *mesh = array_radial(mesh, count, Vec3::new(v[0], v[1], v[2]), angle);
+                            let axis = Vec3::new(v[0], v[1], v[2]);
+                            if let Some(off) = items.get(3).and_then(|x| x.as_vec3()) {
+                                mesh.apply_transform(
+                                    umbra_math::Mat4::from_translation(Vec3::new(
+                                        off[0], off[1], off[2],
+                                    )),
+                                    umbra_math::Mat3::IDENTITY,
+                                );
+                            }
+                            *mesh = array_radial(mesh, count, axis, angle);
                             continue;
                         }
                     }
                 }
-                bad_value(e, "<count> <angle_deg> [ax, ay, az]", errors);
+                bad_value(
+                    e,
+                    "<count> <angle_deg> [ax, ay, az] (optional [ox, oy, oz])",
+                    errors,
+                );
             }
             "mirror" => {
                 if let Some(v) = e.value.as_vec3() {
                     *mesh = mirror_mesh(mesh, Vec3::new(v[0], v[1], v[2]));
+                } else if let Some(s) = e.value.as_str() {
+                    let n = match s {
+                        "x" | "X" => Some(Vec3::X),
+                        "y" | "Y" => Some(Vec3::Y),
+                        "z" | "Z" => Some(Vec3::Z),
+                        _ => None,
+                    };
+                    if let Some(axis) = n {
+                        *mesh = mirror_mesh(mesh, axis);
+                    } else {
+                        bad_value(e, "plane normal [nx, ny, nz] or \"x\"|\"y\"|\"z\"", errors);
+                    }
                 } else {
-                    bad_value(e, "plane normal [nx, ny, nz]", errors);
+                    bad_value(e, "plane normal [nx, ny, nz] or \"x\"|\"y\"|\"z\"", errors);
                 }
             }
             "weld" => {
@@ -1549,6 +1744,14 @@ fn read_animation(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Option<Node
         scale: Vec::new(),
         cam_target: Vec::new(),
         fov: Vec::new(),
+        power: Vec::new(),
+        color: Vec::new(),
+        base: Vec::new(),
+        emission: Vec::new(),
+        emission_strength: Vec::new(),
+        roughness: Vec::new(),
+        metallic: Vec::new(),
+        opacity: Vec::new(),
         morphs: HashMap::new(),
         span: stmt.span,
     };
@@ -1557,9 +1760,19 @@ fn read_animation(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Option<Node
             "interpolation" => match e.value.as_str() {
                 Some("linear") => anim.interpolation = Interpolation::Linear,
                 Some("step") => anim.interpolation = Interpolation::Step,
-                _ => bad_value(e, "linear or step", errors),
+                Some("ease_in") => anim.interpolation = Interpolation::EaseIn,
+                Some("ease_out") => anim.interpolation = Interpolation::EaseOut,
+                Some("smooth" | "ease_in_out" | "cubic") => {
+                    anim.interpolation = Interpolation::Smooth;
+                }
+                Some("bounce") => anim.interpolation = Interpolation::Bounce,
+                _ => bad_value(
+                    e,
+                    "linear, step, ease_in, ease_out, smooth, or bounce",
+                    errors,
+                ),
             },
-            "pos" | "rot" | "scale" | "target" => {
+            "pos" | "rot" | "scale" | "target" | "color" | "base" | "emission" => {
                 let Some(items) = e.value.as_list() else {
                     bad_value(e, "<frame> [x, y, z]", errors);
                     continue;
@@ -1577,23 +1790,33 @@ fn read_animation(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Option<Node
                     "pos" => anim.pos.push((frame, vec)),
                     "rot" => anim.rot.push((frame, vec)),
                     "scale" => anim.scale.push((frame, vec)),
-                    _ => anim.cam_target.push((frame, vec)),
+                    "target" => anim.cam_target.push((frame, vec)),
+                    "color" => anim.color.push((frame, vec)),
+                    "base" => anim.base.push((frame, vec)),
+                    _ => anim.emission.push((frame, vec)),
                 }
             }
-            "fov" => {
+            "fov" | "power" | "emission_strength" | "roughness" | "metallic" | "opacity" => {
                 let Some(items) = e.value.as_list() else {
-                    bad_value(e, "<frame> <fov_deg>", errors);
+                    bad_value(e, "<frame> <number>", errors);
                     continue;
                 };
                 if items.len() != 2 {
-                    bad_value(e, "<frame> <fov_deg>", errors);
+                    bad_value(e, "<frame> <number>", errors);
                     continue;
                 }
-                let (Some(frame), Some(deg)) = (items[0].as_number(), items[1].as_number()) else {
-                    bad_value(e, "<frame> <fov_deg>", errors);
+                let (Some(frame), Some(val)) = (items[0].as_number(), items[1].as_number()) else {
+                    bad_value(e, "<frame> <number>", errors);
                     continue;
                 };
-                anim.fov.push((frame, deg.clamp(1.0, 170.0)));
+                match e.key.as_str() {
+                    "fov" => anim.fov.push((frame, val.clamp(1.0, 170.0))),
+                    "power" => anim.power.push((frame, val.max(0.0))),
+                    "emission_strength" => anim.emission_strength.push((frame, val.max(0.0))),
+                    "roughness" => anim.roughness.push((frame, val.clamp(0.04, 1.0))),
+                    "metallic" => anim.metallic.push((frame, val.clamp(0.0, 1.0))),
+                    _ => anim.opacity.push((frame, val.clamp(0.0, 1.0))),
+                }
             }
             "morph" => {
                 let Some(items) = e.value.as_list() else {
@@ -1620,11 +1843,27 @@ fn read_animation(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Option<Node
             _ => {}
         }
     }
-    anim.pos.sort_by(|a, b| a.0.total_cmp(&b.0));
-    anim.rot.sort_by(|a, b| a.0.total_cmp(&b.0));
-    anim.scale.sort_by(|a, b| a.0.total_cmp(&b.0));
-    anim.cam_target.sort_by(|a, b| a.0.total_cmp(&b.0));
-    anim.fov.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for track in [
+        &mut anim.pos,
+        &mut anim.rot,
+        &mut anim.scale,
+        &mut anim.cam_target,
+        &mut anim.color,
+        &mut anim.base,
+        &mut anim.emission,
+    ] {
+        track.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    for track in [
+        &mut anim.fov,
+        &mut anim.power,
+        &mut anim.emission_strength,
+        &mut anim.roughness,
+        &mut anim.metallic,
+        &mut anim.opacity,
+    ] {
+        track.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
     for keys in anim.morphs.values_mut() {
         keys.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
@@ -1632,6 +1871,11 @@ fn read_animation(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Option<Node
 }
 
 pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
+    if graph.base_materials.len() != graph.materials.len() {
+        graph.base_materials = graph.materials.clone();
+    } else {
+        graph.materials = graph.base_materials.clone();
+    }
     for skel in &mut graph.skeletons {
         skel.reset_to_rest();
     }
@@ -1643,6 +1887,11 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
         if let Some(base_cam) = node.base_camera {
             if let NodeKind::Camera(cam) = &mut node.kind {
                 *cam = base_cam;
+            }
+        }
+        if let Some(base_lt) = &node.base_light {
+            if let NodeKind::Light(lt) = &mut node.kind {
+                *lt = base_lt.clone();
             }
         }
     }
@@ -1667,6 +1916,32 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
             }
             continue;
         }
+        for mat in &mut graph.materials {
+            if mat.name != anim.target {
+                continue;
+            }
+            mat.base = sample_vec3_track(&anim.base, frame, anim.interpolation, mat.base);
+            if !anim.color.is_empty() {
+                mat.base = sample_vec3_track(&anim.color, frame, anim.interpolation, mat.base);
+            }
+            mat.emission =
+                sample_vec3_track(&anim.emission, frame, anim.interpolation, mat.emission);
+            mat.emission_strength = sample_f32_track(
+                &anim.emission_strength,
+                frame,
+                anim.interpolation,
+                mat.emission_strength,
+            )
+            .max(0.0);
+            mat.roughness =
+                sample_f32_track(&anim.roughness, frame, anim.interpolation, mat.roughness)
+                    .clamp(0.04, 1.0);
+            mat.metallic =
+                sample_f32_track(&anim.metallic, frame, anim.interpolation, mat.metallic)
+                    .clamp(0.0, 1.0);
+            mat.opacity = sample_f32_track(&anim.opacity, frame, anim.interpolation, mat.opacity)
+                .clamp(0.0, 1.0);
+        }
         for node in &mut graph.nodes {
             if node.name != anim.target {
                 continue;
@@ -1690,7 +1965,11 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
                     cam.orthographic_size,
                 ) {
                     updated.aperture = cam.aperture;
-                    updated.focus_distance = cam.focus_distance;
+                    updated.auto_focus = cam.auto_focus;
+                    if !cam.auto_focus {
+                        updated.focus_distance = cam.focus_distance;
+                    }
+                    updated.exposure = cam.exposure;
                     *cam = updated;
                 }
             } else {
@@ -1707,6 +1986,13 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
                 }
                 node.local_trs.scale =
                     sample_vec3_track(&anim.scale, frame, anim.interpolation, node.local_trs.scale);
+                if let NodeKind::Light(lt) = &mut node.kind {
+                    lt.power =
+                        sample_f32_track(&anim.power, frame, anim.interpolation, lt.power).max(0.0);
+                    lt.color = sample_vec3_track(&anim.color, frame, anim.interpolation, lt.color)
+                        .max(Vec3::ZERO);
+                    lt.radiance = compute_light_radiance(lt);
+                }
             }
         }
     }
@@ -1740,7 +2026,86 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
                 cam.up = world.transform_vec(local_cam.up).normalize();
             }
         }
+        let has_base_light = graph.nodes[i].base_light.is_some();
+        if let NodeKind::Light(lt) = &mut graph.nodes[i].kind {
+            if has_base_light {
+                *lt = transform_light(lt, world);
+            }
+        }
     }
+
+    // Orient any camera or light that uses `track "<node>"` toward the tracked target's world center.
+    let mut track_targets: Vec<(usize, Vec3)> = Vec::new();
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        let Some(target_name) = &node.track else {
+            continue;
+        };
+        if let Some(target_pos) = find_node_world_center(graph, target_name) {
+            track_targets.push((idx, target_pos));
+        }
+    }
+    for (idx, target_pos) in track_targets {
+        match &mut graph.nodes[idx].kind {
+            NodeKind::Camera(cam) => {
+                if let Some(mut aimed) = Camera::look_at(
+                    cam.pos,
+                    target_pos,
+                    cam.hint_up,
+                    cam.fov_y,
+                    cam.orthographic_size,
+                ) {
+                    aimed.aperture = cam.aperture;
+                    aimed.auto_focus = cam.auto_focus;
+                    if !cam.auto_focus {
+                        aimed.focus_distance = cam.focus_distance;
+                    }
+                    aimed.exposure = cam.exposure;
+                    *cam = aimed;
+                }
+            }
+            NodeKind::Light(lt) => {
+                let aim = (target_pos - lt.position).normalize_or(-Vec3::Y);
+                let onb = umbra_math::Onb::from_normal(-aim);
+                match &mut lt.kind {
+                    LightKind::Directional { direction, .. } => *direction = aim,
+                    LightKind::Area { shape, normal } => {
+                        *normal = aim;
+                        match shape {
+                            AreaShape::Rect { u, v, area } => {
+                                let wu = u.length().max(1e-4);
+                                let wv = v.length().max(1e-4);
+                                *u = onb.tangent * wu;
+                                *v = onb.bitangent * wv;
+                                *area = wu * wv;
+                            }
+                            AreaShape::Disk { u, v, .. } => {
+                                let ru = u.length().max(1e-4);
+                                let rv = v.length().max(1e-4);
+                                *u = onb.tangent * ru;
+                                *v = onb.bitangent * rv;
+                            }
+                            AreaShape::Triangle { .. } => {}
+                        }
+                    }
+                    LightKind::Point { .. } => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn find_node_world_center(graph: &SceneGraph, name: &str) -> Option<Vec3> {
+    let node = graph.nodes.iter().find(|n| n.name == name)?;
+    if let NodeKind::Mesh(mid, _) = node.kind {
+        if let Some(m) = graph.meshes.get(mid) {
+            let b = m.bounds();
+            if b.min.x <= b.max.x {
+                return Some(node.transform.transform_point(b.center()));
+            }
+        }
+    }
+    Some(node.transform.transform_point(Vec3::ZERO))
 }
 
 fn sample_vec3_track(
@@ -1766,7 +2131,8 @@ fn sample_vec3_track(
             if interp == Interpolation::Step || (f1 - f0).abs() < 1e-6 {
                 return v0;
             }
-            let t = ((frame - f0) / (f1 - f0)).clamp(0.0, 1.0);
+            let raw_t = ((frame - f0) / (f1 - f0)).clamp(0.0, 1.0);
+            let t = interp.apply(raw_t);
             return v0 + (v1 - v0) * t;
         }
     }
@@ -1791,7 +2157,8 @@ fn sample_f32_track(keys: &[(f32, f32)], frame: f32, interp: Interpolation, defa
             if interp == Interpolation::Step || (f1 - f0).abs() < 1e-6 {
                 return v0;
             }
-            let t = ((frame - f0) / (f1 - f0)).clamp(0.0, 1.0);
+            let raw_t = ((frame - f0) / (f1 - f0)).clamp(0.0, 1.0);
+            let t = interp.apply(raw_t);
             return v0 + (v1 - v0) * t;
         }
     }
@@ -1813,7 +2180,8 @@ fn sample_rot_track(keys: &[(f32, Vec3)], frame: f32, interp: Interpolation) -> 
             if interp == Interpolation::Step || (f1 - f0).abs() < 1e-6 {
                 return (v0, Quat::from_euler_xyz_deg(v0));
             }
-            let t = ((frame - f0) / (f1 - f0)).clamp(0.0, 1.0);
+            let raw_t = ((frame - f0) / (f1 - f0)).clamp(0.0, 1.0);
+            let t = interp.apply(raw_t);
             let q = Quat::from_euler_xyz_deg(v0).slerp(Quat::from_euler_xyz_deg(v1), t);
             return (v0 + (v1 - v0) * t, q);
         }
@@ -1935,6 +2303,36 @@ fn read_render(stmt: &Statement, settings: &mut RenderSettings, errors: &mut Vec
                     }
                 } else {
                     bad_value(e, "EV number", errors);
+                }
+            }
+            "shutter" => {
+                if let Some(v) = e.value.as_number() {
+                    if v.is_finite() && (0.0..=1.0).contains(&v) {
+                        settings.shutter = v;
+                    } else {
+                        errors.push(Diagnostic::error(
+                            "SCN005",
+                            "'shutter' must be in 0.0..=1.0",
+                            e.span,
+                        ));
+                    }
+                } else {
+                    bad_value(e, "shutter duration in 0.0..=1.0", errors);
+                }
+            }
+            "fps" => {
+                if let Some(v) = e.value.as_number() {
+                    if v.fract() != 0.0 || !(1.0..=120.0).contains(&v) {
+                        errors.push(Diagnostic::error(
+                            "SCN005",
+                            "'fps' must be an integer in 1..=120",
+                            e.span,
+                        ));
+                    } else {
+                        settings.fps = v as u32;
+                    }
+                } else {
+                    bad_value(e, "integer fps in 1..=120", errors);
                 }
             }
             _ => {}
@@ -2240,9 +2638,76 @@ fn load_material_texture(
     }
 }
 
-fn read_camera(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Option<Camera> {
+fn key_opt_str(stmt: &Statement, key: &str) -> Option<String> {
+    stmt.entries
+        .iter()
+        .find(|e| e.key == key)
+        .and_then(|e| e.value.as_str().map(|s| s.to_string()))
+}
+
+fn compute_light_radiance(lt: &Light) -> Vec3 {
+    match lt.kind {
+        LightKind::Directional { .. } => lt.color * lt.power,
+        _ => lt.color * lt.power / (lt.source_area() * std::f32::consts::PI).max(1e-5),
+    }
+}
+
+fn transform_light(lt: &Light, world: Mat4) -> Light {
+    let norm_m = world.normal_matrix();
+    let mut out = lt.clone();
+    out.position = world.transform_point(lt.position);
+    out.kind = match &lt.kind {
+        LightKind::Directional { direction, angle } => LightKind::Directional {
+            direction: norm_m.transform_vec(*direction).normalize_or(-Vec3::Y),
+            angle: *angle,
+        },
+        LightKind::Point { radius } => LightKind::Point { radius: *radius },
+        LightKind::Area { shape, normal } => {
+            let n = norm_m.transform_vec(*normal).normalize_or(-Vec3::Z);
+            let sh = match shape {
+                AreaShape::Rect { u, v, .. } => {
+                    let nu = world.transform_vec(*u);
+                    let nv = world.transform_vec(*v);
+                    AreaShape::Rect {
+                        area: nu.cross(nv).length().max(1e-6),
+                        u: nu,
+                        v: nv,
+                    }
+                }
+                AreaShape::Disk { u, v, .. } => {
+                    let nu = world.transform_vec(*u);
+                    let nv = world.transform_vec(*v);
+                    AreaShape::Disk {
+                        area: std::f32::consts::PI * nu.length() * nv.length(),
+                        u: nu,
+                        v: nv,
+                    }
+                }
+                AreaShape::Triangle { v0, e1, e2, .. } => {
+                    let nv0 = world.transform_point(*v0);
+                    let ne1 = world.transform_vec(*e1);
+                    let ne2 = world.transform_vec(*e2);
+                    AreaShape::Triangle {
+                        v0: nv0,
+                        e1: ne1,
+                        e2: ne2,
+                        area: ne1.cross(ne2).length() * 0.5,
+                    }
+                }
+            };
+            LightKind::Area {
+                shape: sh,
+                normal: n,
+            }
+        }
+    };
+    out
+}
+
+fn read_camera(stmt: &Statement, has_track: bool, errors: &mut Vec<Diagnostic>) -> Option<Camera> {
     let pos = key_vec3(stmt, "pos", Vec3::ZERO, errors);
-    let target = key_vec3(stmt, "target", Vec3::ZERO, errors);
+    let default_target = if has_track { pos - Vec3::Z } else { Vec3::ZERO };
+    let target = key_vec3(stmt, "target", default_target, errors);
     let up = key_vec3(stmt, "up", Vec3::Y, errors);
     let fov = key_number(stmt, "fov", 45.0, errors).clamp(1.0, 170.0);
     let size = stmt
@@ -2264,11 +2729,13 @@ fn read_camera(stmt: &Statement, errors: &mut Vec<Diagnostic>) -> Option<Camera>
     let aperture = key_number(stmt, "aperture", 0.0, errors).max(0.0);
     let exposure = key_number(stmt, "exposure", 0.0, errors).clamp(-20.0, 20.0);
     let default_focus = (target - pos).length().max(0.01);
+    let has_explicit_focus = stmt.entries.iter().any(|e| e.key == "focus_distance");
     let focus_distance = key_number(stmt, "focus_distance", default_focus, errors).max(0.01);
     match Camera::look_at(pos, target, up, fov, orthographic_size) {
         Some(mut c) => {
             c.aperture = aperture;
             c.focus_distance = focus_distance;
+            c.auto_focus = !has_explicit_focus;
             c.exposure = exposure;
             Some(c)
         }
@@ -2527,6 +2994,14 @@ pub fn compile(graph: &SceneGraph) -> Result<CompiledScene, Vec<Diagnostic>> {
     let mut instances = Vec::new();
     let mut node_map: Vec<Option<usize>> = vec![None; graph.nodes.len()];
 
+    // Emit explicit scene lights first so importance sampling can stratify them cleanly
+    // ahead of high-count emissive mesh triangles.
+    for node in &graph.nodes {
+        if let NodeKind::Light(light) = &node.kind {
+            lights.push(light.clone());
+        }
+    }
+
     for (node_idx, node) in graph.nodes.iter().enumerate() {
         match &node.kind {
             NodeKind::Group => {
@@ -2672,8 +3147,7 @@ pub fn compile(graph: &SceneGraph) -> Result<CompiledScene, Vec<Diagnostic>> {
                 }
                 tlas_instances.push(tlas_inst);
             }
-            NodeKind::Light(light) => lights.push(light.clone()),
-            _ => {}
+            NodeKind::Light(_) | NodeKind::Camera(_) => {}
         }
     }
 
@@ -3268,5 +3742,59 @@ mod tests {
             b_side.bbox_min,
             b_base.bbox_max
         );
+    }
+
+    #[test]
+    fn easing_light_material_animation_and_tracking_work() {
+        let src = r#"
+            camera main { pos [0, 2, 6]; track "hero"; }
+            material glow { base [0.2, 0.4, 0.8]; emission [1.0, 0.5, 0.1]; emission_strength 1.0; roughness 0.8; }
+            part hero { mesh box 1 1 1; material glow; pos [0, 0.5, 0]; }
+            light spot_key { type area; shape rect [1, 1]; pos [0, 4, 2]; track "hero"; power 20; color [1, 1, 1]; }
+            animate hero {
+                interpolation ease_in;
+                pos 0 [0, 0.5, 0];
+                pos 10 [4, 0.5, 0];
+            }
+            animate glow {
+                interpolation smooth;
+                emission_strength 0 1.0;
+                emission_strength 10 5.0;
+                roughness 0 0.8;
+                roughness 10 0.2;
+            }
+            animate spot_key {
+                interpolation ease_out;
+                power 0 20.0;
+                power 10 100.0;
+                color 0 [1, 1, 1];
+                color 10 [1, 0.4, 0.2];
+            }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (mut graph, diags) = build_from_document(&doc);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        evaluate_at_frame(&mut graph, 5.0);
+        let c5 = compile(&graph).unwrap();
+        // EaseIn at t=0.5 gives u^3 = 0.125 -> hero.x = 0.5; tracked camera forward points right (+x).
+        assert!(
+            c5.camera.forward.x > 0.05,
+            "camera should track moving hero: {:?}",
+            c5.camera.forward
+        );
+        // Material animated at t=0.5 (smooth => 0.5): emission_strength = 3.0, roughness = 0.5.
+        let g5 = c5.materials.iter().find(|m| m.name == "glow").unwrap();
+        assert!((g5.emission_strength - 3.0).abs() < 1e-4);
+        assert!((g5.roughness - 0.5).abs() < 1e-4);
+        // Area light tracked & EaseOut power (1 - 0.5^3 = 0.875) -> power = 90.0.
+        let lt = c5.lights.iter().find(|l| l.name == "spot_key").unwrap();
+        assert!((lt.power - 90.0).abs() < 1e-3, "power={}", lt.power);
+
+        evaluate_at_frame(&mut graph, 10.0);
+        let c10 = compile(&graph).unwrap();
+        let g10 = c10.materials.iter().find(|m| m.name == "glow").unwrap();
+        assert!(c10.camera.forward.x > c5.camera.forward.x);
+        assert!((g10.emission_strength - 5.0).abs() < 1e-4);
     }
 }

@@ -179,14 +179,7 @@ pub fn import_obj(path: &str) -> Result<ImportedAsset, IoError> {
     let mut all_uvs: Vec<Vec2> = Vec::new();
     let mut all_norms: Vec<Vec3> = Vec::new();
 
-    let mut materials = vec![ImportedMaterial {
-        name: "default".into(),
-        base: Vec3::splat(0.8),
-        opacity: 1.0,
-        metallic: 0.0,
-        roughness: 0.5,
-        emission: Vec3::ZERO,
-    }];
+    let mut materials = vec![ImportedMaterial::default()];
     let mut mat_map: HashMap<String, usize> = HashMap::new();
     mat_map.insert("default".into(), 0);
 
@@ -405,11 +398,7 @@ fn load_mtl_sandboxed(
             let idx = materials.len();
             materials.push(ImportedMaterial {
                 name: name.clone(),
-                base: Vec3::splat(0.8),
-                opacity: 1.0,
-                metallic: 0.0,
-                roughness: 0.5,
-                emission: Vec3::ZERO,
+                ..Default::default()
             });
             mat_map.insert(name, idx);
             cur = Some(idx);

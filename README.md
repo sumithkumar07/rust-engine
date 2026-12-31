@@ -4,12 +4,12 @@ Pure-headless, deterministic Rust 3D engine designed for AI agents (`write -> ch
 
 ## What Umbra v1 Does
 
-- **Procedural & CSG Scene Engine:** `.umbra` DSL with `let` variables, arithmetic expressions (`+ - * /`), spatial alignment (`on "<part>.<face>"`, `ground`), span-tracked diagnostics (`DSL*`/`SCN*`/`MAT*`/`GEO*`), spatial/visibility audit (`umbra check --json`), parametric primitives, `extrude`, `lathe`/`revolve`, manifold `bevel`, `array`, `mirror`, deterministic BSP + T-junction CSG (`union`/`subtract`/`intersect`), mesh repair, printability checks, procedural `MaterialGraph`, keyframe animation (`--frame`, `--frames`), and 4-bone auto-skinning + morph targets.
+- **Procedural, Movie & CSG Scene Engine:** `.umbra` DSL with `let` variables, arithmetic expressions (`+ - * /`), spatial alignment (`on "<part>.<face>"`, `ground`), span-tracked diagnostics (`DSL*`/`SCN*`/`MAT*`/`GEO*`), spatial/visibility audit (`umbra check --json`), parametric primitives, `cyclorama` studio cove, 3D Catmull-Rom spline `tube`, `extrude`, `lathe`/`revolve`, Catmull-Clark `subdiv 1..3`, `bevel`, `taper`, `bend`, `array`/`radial_array`, `mirror`, deterministic BSP + T-junction CSG (`union`/`subtract`/`intersect`), mesh repair, printability checks, procedural `MaterialGraph`, keyframe animation (`--frame`, `--frames`, `--storyboard`, `--shutter`, `--fps`) with easing (`linear|step|ease_in|ease_out|smooth|bounce`), `track` cameras/lights with auto-focus, animated lights & materials, and 4-bone auto-skinning + morph targets.
 - **Deterministic Rendering:**
-  - `CpuPathTracer` (`--backend cpu`): zero-GPU SAH BVH with `intersect_any` fast shadow occlusion + two-level `Blas`/`Tlas` (`Bvh8`), NEE + MIS, RIS/ReSTIR (`--restir`), GGX/Lambert, clearcoat, dielectric transmission + dispersion, HDRI CDF sampling, physical Rayleigh+Mie sky, volumetric fog, EV `--exposure`, pure-Rust À-Trous denoiser (`--denoise`), AgX/ACES/None.
+  - `CpuPathTracer` (`--backend cpu`): zero-GPU SAH BVH with `intersect_any` fast shadow occlusion + two-level `Blas`/`Tlas` (`Bvh8`), NEE + MIS, 2-stratum explicit/emitter RIS/ReSTIR (`--restir`), GGX/Lambert, clearcoat, stochastic `opacity` cutouts/transparency, dielectric transmission + dispersion, HDRI CDF sampling, physical Rayleigh+Mie sky, volumetric fog, `ground_fade`, EV `--exposure`, shutter motion blur (`--shutter`), pure-Rust À-Trous denoiser (`--denoise`), AgX/ACES/None.
   - `SoftRasterBackend` (`--backend raster`): scanline-binned shadow-mapped CPU PBR rasterizer.
-  - `GpuPathTracer` (`--backend gpu`) & `GpuRasterPreview` (`--backend gpu-raster`): optional headless `wgpu` backend with cached device/pipelines, procedural `MaterialGraph`, physical sky, volumetric fog, dispersion, RIS, EV exposure, and `--denoise`.
-- **Headless Agent Library, CLI, MCP & Worker:** Unified `crates/umbra` Rust facade (`gpu` feature-gated), CLI `umbra spec|check|info|render|export|pack|batch --json` (`umbra/report/v1` with `--strict` render quality telemetry), stdio `umbra mcp` server (4 tools), persistent `umbra worker` mode keeping GPU hot, in-process `umbra_plugin` post passes (`--post-pass bloom|vignette`), and `crates/umbra_py` Python bindings.
+  - `GpuPathTracer` (`--backend gpu`) & `GpuRasterPreview` (`--backend gpu-raster`): optional headless `wgpu` backend with cached device/pipelines, persistent BLAS/geometry & pooled output buffers, two-level GPU TLAS+BLAS instancing, procedural `MaterialGraph`, physical sky, volumetric fog, `ground_fade`, stochastic `opacity`, dispersion, RIS, EV exposure, shutter motion blur, and `--denoise`.
+- **Headless Agent Library, CLI, MCP & Worker:** Unified `crates/umbra` Rust facade (`gpu` feature-gated), CLI `umbra spec|check|info|render|export|pack|batch --json` (`umbra/report/v1` with `--strict` render quality telemetry, `--storyboard N` contact sheets, and optional `.mp4` output via `ffmpeg` on PATH), stdio `umbra mcp` server (6 tools: `umbra_spec`, `umbra_check`, `umbra_render`, `umbra_render_sequence`, `umbra_storyboard`, `umbra_export`), persistent `umbra worker` mode keeping GPU hot, in-process `umbra_plugin` post passes (`--post-pass bloom|vignette`), and `crates/umbra_py` Python bindings.
 
 ## Movie Engine (Phase A)
 
@@ -25,8 +25,11 @@ ffmpeg -framerate 12 -i short-out/frames/frame_%04d.png -c:v libx264 -pix_fmt yu
 ```
 
 Honest scope: characters are still keyframed primitives; rigged characters
-(Phase B) and asset library / movie DSL / video+audio export (Phase C) are
-roadmap, see [docs/PLAN.md](docs/PLAN.md).
+(Phase B) and asset library / movie DSL / audio export (Phase C) are
+roadmap, see [docs/PLAN.md](docs/PLAN.md). M1-M3 movie upgrade (easing,
+track/auto-focus, storyboard, subdiv/tube/cyclorama, shutter, .mp4 via
+external ffmpeg) is merged; GPU parity/speed claims are not yet
+independently verified on real GPU hardware.
 
 ## Supported Formats (v1)
 
