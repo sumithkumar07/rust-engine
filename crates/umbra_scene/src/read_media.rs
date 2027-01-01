@@ -72,6 +72,28 @@ pub(crate) fn read_render(
                     bad_value(e, "true or false", errors);
                 }
             }
+            "neural" => {
+                if let Some(b) = e.value.as_bool() {
+                    settings.neural = b;
+                } else {
+                    bad_value(e, "true or false", errors);
+                }
+            }
+            "upscale" => {
+                if let Some(v) = e.value.as_number() {
+                    if v.fract() != 0.0 || (v as i32 != 1 && v as i32 != 2) {
+                        errors.push(Diagnostic::error(
+                            "SCN005",
+                            "'upscale' must be 1 or 2",
+                            e.span,
+                        ));
+                    } else {
+                        settings.upscale = v as u32;
+                    }
+                } else {
+                    bad_value(e, "integer 1 or 2", errors);
+                }
+            }
             "exposure" => {
                 if let Some(v) = e.value.as_number() {
                     if v.is_finite() {

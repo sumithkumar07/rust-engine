@@ -190,6 +190,24 @@ preset includes arm/leg IK chains). CPU-side features verified in the
 merge; GPU temporal/parity/speed claims remain unverified until run on
 real GPU hardware.
 
+## AI-Director Step 4 — neural rendering (merged 2027-01-01)
+
+Embedded neural denoiser (UmbraMicroNet 1x) + 2x super-resolution
+(UmbraSuperNet2x): ~1.39 MB FP16 weights (`UMBRWTS2`) trained on own
+procedural captures via `umbra_capture`, pure-WGSL inference with
+G-buffer guides (albedo/roughness/normal/metallic/world-pos/hit) and
+temporal history on GPU; pure-Rust CPU inference with the same weights
+(`umbra_render::neural_cpu`) for `--backend cpu` or no GPU adapter
+(deterministic, stateless per frame, much slower). Wired through DSL
+`render { neural/upscale }`, CLI `--neural`/`--upscale 1|2`, MCP and
+worker args + telemetry, facade `RenderOptions::neural/upscale`.
+Off by default; raster/tiny frames fall back to À-Trous; upscale is
+capped to 1|2 with output dims under the existing pixel cap. Status:
+experimental — author RTX 3050 PSNR/latency numbers attributed and
+unverified; CPU path verified (determinism, PSNR vs reference/À-Trous)
+on a no-GPU VM. Trained on few procedural families; unseen-scene
+quality (character close-ups) needs visual checks.
+
 ## Phase D trust & loop closure (2026-12-31)
 
 External-review fixes, verified in workspace: one strict-validation

@@ -17,3 +17,8 @@ umbra_render = { path = "../umbra_render" }
 umbra_io = { path = "../umbra_io" }
 umbra_plugin = { path = "../umbra_plugin" }
 umbra_gpu = { path = "../umbra_gpu", optional = true }
+
+[[bin]]
+name = "umbra_capture"
+path = "src/bin/umbra_capture.rs"
+required-features = ["gpu"]

@@ -112,6 +112,18 @@ normalized mixer, `-o mix.wav`), `overlay` title/subtitle/fade/bars,
 `animate "<char>.arm_r" { pos F [x,y,z]; }`), squash morphs.
 Honest scope: no facial/lip-sync, cloth, or TTS yet; GPU temporal
 denoise/parity unverified on real GPU hardware.
+Step 4 neural rendering (experimental): `--neural` / `--upscale 1|2`
+(CLI, MCP/worker args, DSL `render { neural true; upscale 2; }`,
+facade `RenderOptions { neural, upscale }`) runs an embedded
+~1.39 MB neural denoiser / 2x super-resolution. GPU backend + adapter
+= WGSL inference with temporal history (author RTX 3050 numbers
+unverified); CPU backend or no adapter = pure-Rust CPU inference with
+the same weights (deterministic, stateless per frame, much slower —
+budget seconds per preview frame); raster backends and <8px frames
+fall back to À-Trous. `--upscale 2` implies neural and traces at half
+resolution (quarter rays); other upscale values are a usage error.
+Off by default; telemetry reports `neural`/`upscale` and the actual
+`backend` used. Weights provenance: crates/umbra_gpu/weights/README.md.
 Materials: procedural nodes inside a material block —
 `node base marble 3 [0.92,0.88,0.82] [0.25,0.42,0.58];`
 `node base checker|noise|voronoi <scale> [r,g,b] [r,g,b];`

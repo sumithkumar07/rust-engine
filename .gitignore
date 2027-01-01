@@ -29,3 +29,6 @@ Desktop.ini
 # Local project notes (not published)
 MEMORY.md
 RULES.md
+
+# Raw neural weight binaries (stored base64-encoded as *.uwts.b64)
+*.uwts

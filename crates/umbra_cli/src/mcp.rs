@@ -177,6 +177,8 @@ fn tool_defs() -> Value {
                     "exposure": { "type": "number" },
                     "shutter": { "type": "number" },
                     "denoise": { "type": "boolean" },
+                    "neural": { "type": "boolean" },
+                    "upscale": { "type": "integer", "enum": [1, 2] },
                     "quality": { "type": "string", "enum": ["preview", "draft", "final"] },
                     "seed_mode": { "type": "string", "enum": ["temporal", "stable"] },
                     "strict": { "type": "boolean" }
@@ -204,6 +206,8 @@ fn tool_defs() -> Value {
                     "shutter": { "type": "number" },
                     "fps": { "type": "integer" },
                     "denoise": { "type": "boolean" },
+                    "neural": { "type": "boolean" },
+                    "upscale": { "type": "integer", "enum": [1, 2] },
                     "quality": { "type": "string", "enum": ["preview", "draft", "final"] },
                     "seed_mode": { "type": "string", "enum": ["temporal", "stable"] }
                 }
@@ -230,6 +234,8 @@ fn tool_defs() -> Value {
                     "exposure": { "type": "number" },
                     "shutter": { "type": "number" },
                     "denoise": { "type": "boolean" },
+                    "neural": { "type": "boolean" },
+                    "upscale": { "type": "integer", "enum": [1, 2] },
                     "quality": { "type": "string", "enum": ["preview", "draft", "final"] },
                     "seed_mode": { "type": "string", "enum": ["temporal", "stable"] },
                     "strict": { "type": "boolean" }
@@ -249,6 +255,8 @@ fn tool_defs() -> Value {
                     "height": { "type": "integer" },
                     "samples": { "type": "integer" },
                     "backend": { "type": "string", "enum": ["cpu", "gpu", "raster", "gpu-raster"] },
+                    "neural": { "type": "boolean" },
+                    "upscale": { "type": "integer", "enum": [1, 2] },
                     "quality": { "type": "string", "enum": ["preview", "draft", "final"] },
                     "seed_mode": { "type": "string", "enum": ["temporal", "stable"] },
                     "strict": { "type": "boolean" }
@@ -370,6 +378,11 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                             "backend": out.backend,
                             "width": out.framebuffer.width,
                             "height": out.framebuffer.height,
+                            "samples": out.compiled.render.samples,
+                            "denoise": out.compiled.render.denoise,
+                            "neural": out.compiled.render.neural,
+                            "upscale": out.compiled.render.upscale,
+                            "rays": out.framebuffer.rays,
                             "duration_ms": out.duration_ms,
                             "output": p,
                             "output_sha256": sha,
@@ -390,6 +403,11 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                             "backend": out.backend,
                             "width": out.framebuffer.width,
                             "height": out.framebuffer.height,
+                            "samples": out.compiled.render.samples,
+                            "denoise": out.compiled.render.denoise,
+                            "neural": out.compiled.render.neural,
+                            "upscale": out.compiled.render.upscale,
+                            "rays": out.framebuffer.rays,
                             "duration_ms": out.duration_ms,
                             "output_sha256": umbra::sha256_hex(&out.framebuffer.rgb),
                             "quality": quality_json(&out.quality),
@@ -491,6 +509,8 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                             "height": seq.height,
                             "fps": seq.fps,
                             "shutter": seq.shutter,
+                            "neural": seq.neural,
+                            "upscale": seq.upscale,
                             "frame_range": [start_frame, end_frame],
                             "frames": frames_v,
                             "video_output": seq.video_output.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -568,6 +588,10 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                             "tile_height": sb.tile_height,
                             "columns": sb.columns,
                             "rows": sb.rows,
+                            "samples": sb.samples,
+                            "denoise": sb.denoise,
+                            "neural": sb.neural,
+                            "upscale": sb.upscale,
                             "frame_range": [start_frame, end_frame],
                             "tiles": tiles_v,
                             "rays": sb.total_rays,
@@ -683,6 +707,19 @@ fn parse_render_args(args: &Value) -> Result<RenderOptions, (bool, Value)> {
             .get("denoise")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        neural: args.get("neural").and_then(Value::as_bool).unwrap_or(false)
+            || args.get("upscale").and_then(Value::as_u64) == Some(2),
+        upscale: match args.get("upscale").and_then(Value::as_u64) {
+            None => None,
+            Some(1) => Some(1),
+            Some(2) => Some(2),
+            Some(other) => {
+                return Err((
+                    true,
+                    json!({ "error": format!("upscale {other} must be 1 or 2") }),
+                ));
+            }
+        },
         ..Default::default()
     })
 }

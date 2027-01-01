@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod neural_cpu;
 pub mod raster;
+pub use neural_cpu::run_neural_cpu;
 pub use raster::SoftRasterBackend;
 
 use std::fmt;
@@ -54,6 +56,7 @@ pub trait RenderBackend: Send + Sync {
                 color: Vec3::new(r, g, b),
                 albedo: Vec3::new(r, g, b).min(Vec3::ONE),
                 normal: Vec3::Y,
+                ..Default::default()
             });
         }
         Ok((accum, fb.rays))
@@ -71,7 +74,10 @@ pub fn finalize_framebuffer(
 ) -> Framebuffer {
     let w = width as usize;
     let h = height as usize;
-    let final_colors: Vec<Vec3> = if settings.denoise && w >= 3 && h >= 3 {
+    // Neural is resolved before finalize on CPU/GPU path-tracer paths;
+    // reaching finalize with `neural` set (e.g. raster backend, tiny
+    // frames) falls back to the À-Trous denoiser.
+    let final_colors: Vec<Vec3> = if (settings.denoise || settings.neural) && w >= 3 && h >= 3 {
         atrous_denoise(accum, w, h)
     } else {
         accum.iter().map(|p| p.color).collect()
@@ -104,11 +110,32 @@ pub fn finalize_framebuffer(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CpuPathTracer;
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Per-pixel linear radiance plus first-hit G-buffer guides (averaged
+/// over samples), mirroring the GPU path tracer's guide channels:
+/// `roughness`/`metallic`/`world_pos`/`hit` feed the neural denoiser.
+#[derive(Clone, Copy, Debug)]
 pub struct PixelAccum {
     pub color: Vec3,
     pub albedo: Vec3,
     pub normal: Vec3,
+    pub roughness: f32,
+    pub metallic: f32,
+    pub world_pos: Vec3,
+    pub hit: f32,
+}
+
+impl Default for PixelAccum {
+    fn default() -> Self {
+        Self {
+            color: Vec3::ZERO,
+            albedo: Vec3::ZERO,
+            normal: Vec3::Y,
+            roughness: 1.0,
+            metallic: 0.0,
+            world_pos: Vec3::ZERO,
+            hit: 0.0,
+        }
+    }
 }
 
 struct TraceCtx<'a> {
@@ -122,6 +149,10 @@ struct TraceResult {
     radiance: Vec3,
     albedo: Vec3,
     normal: Vec3,
+    roughness: f32,
+    metallic: f32,
+    world_pos: Vec3,
+    hit: f32,
 }
 
 struct EnvCdf {
@@ -293,6 +324,10 @@ impl RenderBackend for CpuPathTracer {
                 let mut acc_c = Vec3::ZERO;
                 let mut acc_a = Vec3::ZERO;
                 let mut acc_n = Vec3::ZERO;
+                let mut acc_r = 0.0f32;
+                let mut acc_m = 0.0f32;
+                let mut acc_p = Vec3::ZERO;
+                let mut acc_hit = 0.0f32;
                 for s in 0..samples {
                     let mut rng = Rng::for_pixel(settings.seed, x as u32, y as u32, s);
                     let px = x as f32 + rng.next_f32();
@@ -314,12 +349,20 @@ impl RenderBackend for CpuPathTracer {
                     acc_c += res.radiance.min(Vec3::splat(16.0));
                     acc_a += res.albedo;
                     acc_n += res.normal;
+                    acc_r += res.roughness;
+                    acc_m += res.metallic;
+                    acc_p += res.world_pos;
+                    acc_hit += res.hit;
                 }
                 let inv = 1.0 / samples as f32;
                 *cell = PixelAccum {
                     color: acc_c * inv,
                     albedo: acc_a * inv,
                     normal: acc_n.normalize_or(Vec3::Y),
+                    roughness: acc_r * inv,
+                    metallic: acc_m * inv,
+                    world_pos: acc_p * inv,
+                    hit: acc_hit * inv,
                 };
             }
         });
@@ -469,6 +512,10 @@ fn trace(
     let mut prev_was_delta = false;
     let mut first_albedo = Vec3::ZERO;
     let mut first_normal = Vec3::Y;
+    let mut first_roughness = 1.0f32;
+    let mut first_metallic = 0.0f32;
+    let mut first_pos = Vec3::ZERO;
+    let mut first_hit = 0.0f32;
 
     for bounce in 0..=settings.max_bounces {
         let mut hit_opt = None;
@@ -512,6 +559,10 @@ fn trace(
                 if bounce == 0 {
                     first_albedo = Vec3::splat(0.5);
                     first_normal = -ray.dir;
+                    first_roughness = 1.0;
+                    first_metallic = 0.0;
+                    first_pos = scatter_p;
+                    first_hit = 0.0;
                 }
                 throughput *= Vec3::splat(0.85);
                 if !scene.lights.is_empty() {
@@ -615,6 +666,10 @@ fn trace(
             if bounce == 0 {
                 first_albedo = bg.min(Vec3::ONE);
                 first_normal = -ray.dir;
+                first_roughness = 1.0;
+                first_metallic = 0.0;
+                first_pos = ray.at(100.0);
+                first_hit = 0.0;
             }
             break;
         };
@@ -636,6 +691,10 @@ fn trace(
         if bounce == 0 {
             first_albedo = base_color;
             first_normal = sn;
+            first_roughness = mat.roughness;
+            first_metallic = mat.metallic;
+            first_pos = p;
+            first_hit = 1.0;
         }
 
         if emission.max_elem() > 1e-4 && entering {
@@ -790,6 +849,10 @@ fn trace(
         radiance,
         albedo: first_albedo,
         normal: first_normal,
+        roughness: first_roughness,
+        metallic: first_metallic,
+        world_pos: first_pos,
+        hit: first_hit,
     }
 }
 

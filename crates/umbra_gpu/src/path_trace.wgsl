@@ -851,6 +851,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var acc = vec3<f32>(0.0);
     var acc_a = vec3<f32>(0.0);
     var acc_n = vec3<f32>(0.0);
+    var acc_r = 0.0;
+    var acc_m = 0.0;
     var acc_p = vec3<f32>(0.0);
     var acc_hit = 0.0;
 
@@ -889,6 +891,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var prev_delta = false;
         var first_a = vec3<f32>(0.0);
         var first_n = vec3<f32>(0.0, 1.0, 0.0);
+        var first_r = 1.0;
+        var first_m = 0.0;
         var first_p = vec3<f32>(0.0);
         var first_hit = 0.0;
 
@@ -925,6 +929,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if bounce == 0u {
                         first_a = vec3<f32>(0.5);
                         first_n = -dir;
+                        first_r = 1.0;
+                        first_m = 0.0;
                         first_p = scatter_p;
                         first_hit = 0.0;
                     }
@@ -999,6 +1005,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if bounce == 0u {
                     first_a = min(bg, vec3<f32>(1.0));
                     first_n = -dir;
+                    first_r = 1.0;
+                    first_m = 0.0;
                     first_p = orig + dir * 100.0;
                     first_hit = 0.0;
                 }
@@ -1067,6 +1075,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if bounce == 0u {
                 first_a = base;
                 first_n = sn;
+                first_r = rough;
+                first_m = metal;
                 first_p = p;
                 first_hit = 1.0;
             }
@@ -1224,6 +1234,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         acc += min(rad, vec3<f32>(16.0));
         acc_a += first_a;
         acc_n += first_n;
+        acc_r += first_r;
+        acc_m += first_m;
         acc_p += first_p;
         acc_hit += first_hit;
     }
@@ -1234,13 +1246,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let base = idx * 4u;
         if !additive {
             accum_pixels[base] = vec4<f32>(acc, 1.0);
-            accum_pixels[base + 1u] = vec4<f32>(acc_a, 0.0);
-            accum_pixels[base + 2u] = vec4<f32>(acc_n, 0.0);
+            accum_pixels[base + 1u] = vec4<f32>(acc_a, acc_r);
+            accum_pixels[base + 2u] = vec4<f32>(acc_n, acc_m);
             accum_pixels[base + 3u] = vec4<f32>(acc_p, acc_hit);
         } else {
             accum_pixels[base] = vec4<f32>(accum_pixels[base].xyz + acc, 1.0);
-            accum_pixels[base + 1u] = vec4<f32>(accum_pixels[base + 1u].xyz + acc_a, 0.0);
-            accum_pixels[base + 2u] = vec4<f32>(accum_pixels[base + 2u].xyz + acc_n, 0.0);
+            accum_pixels[base + 1u] = accum_pixels[base + 1u] + vec4<f32>(acc_a, acc_r);
+            accum_pixels[base + 2u] = accum_pixels[base + 2u] + vec4<f32>(acc_n, acc_m);
             accum_pixels[base + 3u] = accum_pixels[base + 3u] + vec4<f32>(acc_p, acc_hit);
         }
     } else if !additive {

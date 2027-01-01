@@ -1944,3 +1944,140 @@ fn step3_ik_track_squash_and_gpu_temporal_denoise_work() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn step4_neural_cli_flags_work() {
+    // Adapted from the Step 4 source test. Difference vs source: CPU
+    // `--neural` now runs real CPU inference with the embedded weights
+    // (not an À-Trous fallback), and `--backend gpu` without an adapter
+    // falls back to that same CPU path instead of failing.
+    let dir = std::env::temp_dir().join("umbra_step4_neural_cli");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cornell =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/cornell.umbra");
+    let cornell = cornell.to_str().unwrap();
+
+    // Invalid upscale: typed usage error, exit 5.
+    let (bad_code, bad_v) = run_cli(&["render", cornell, "--upscale", "3", "--json"]);
+    assert_eq!(
+        bad_code, 5,
+        "expected usage exit 5 for --upscale 3: {bad_v}"
+    );
+    assert_eq!(bad_v["diagnostics"][0]["code"], "SCN005");
+
+    // CPU neural 1x: real inference, deterministic across runs.
+    let cpu_out = dir.join("cpu_neural.png");
+    let cpu_args = [
+        "render",
+        cornell,
+        "--backend",
+        "cpu",
+        "--neural",
+        "--width",
+        "64",
+        "--height",
+        "48",
+        "--samples",
+        "2",
+        "-o",
+        cpu_out.to_str().unwrap(),
+        "--json",
+    ];
+    let (cc, rc) = run_cli(&cpu_args);
+    assert_eq!(cc, 0, "cpu neural failed: {rc}");
+    assert_eq!(rc["render"]["neural"], true);
+    assert_eq!(rc["render"]["upscale"], 1);
+    assert_eq!(rc["render"]["backend"], "cpu");
+    assert_eq!(rc["render"]["rays"], 64 * 48 * 2);
+    assert!(cpu_out.exists());
+    let (cc2, rc2) = run_cli(&cpu_args);
+    assert_eq!(cc2, 0, "cpu neural rerun failed: {rc2}");
+    assert_eq!(
+        rc["render"]["output_sha256"], rc2["render"]["output_sha256"],
+        "cpu neural must be deterministic"
+    );
+
+    // --upscale 2 without --neural implies neural; quarter rays.
+    let up_out = dir.join("cpu_upscale2.png");
+    let (cu, ru) = run_cli(&[
+        "render",
+        cornell,
+        "--backend",
+        "cpu",
+        "--upscale",
+        "2",
+        "--width",
+        "64",
+        "--height",
+        "48",
+        "--samples",
+        "2",
+        "-o",
+        up_out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cu, 0, "cpu upscale 2 failed: {ru}");
+    assert_eq!(ru["render"]["neural"], true);
+    assert_eq!(ru["render"]["upscale"], 2);
+    assert_eq!(ru["render"]["rays"], 32 * 24 * 2);
+    assert_eq!(ru["render"]["width"], 64);
+    assert!(up_out.exists());
+
+    // --upscale 1 alone does not enable neural.
+    let one_out = dir.join("cpu_upscale1.png");
+    let (c1, r1) = run_cli(&[
+        "render",
+        cornell,
+        "--backend",
+        "cpu",
+        "--upscale",
+        "1",
+        "--width",
+        "64",
+        "--height",
+        "48",
+        "--samples",
+        "2",
+        "-o",
+        one_out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(c1, 0, "cpu upscale 1 failed: {r1}");
+    assert_eq!(r1["render"]["neural"], false);
+    assert_eq!(r1["render"]["upscale"], 1);
+
+    // --backend gpu --neural: GPU inference when an adapter exists,
+    // CPU inference fallback otherwise; never a panic, always exit 0.
+    let gpu_out = dir.join("gpu_neural.png");
+    let (cg, rg) = run_cli(&[
+        "render",
+        cornell,
+        "--backend",
+        "gpu",
+        "--neural",
+        "--width",
+        "64",
+        "--height",
+        "48",
+        "--samples",
+        "2",
+        "-o",
+        gpu_out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(cg, 0, "gpu-requested neural failed: {rg}");
+    assert_eq!(rg["render"]["neural"], true);
+    let backend = rg["render"]["backend"].as_str().unwrap_or("");
+    assert!(
+        backend == "gpu" || backend == "cpu",
+        "unexpected backend {backend}: {rg}"
+    );
+    if !umbra::GpuPathTracer::is_available() {
+        assert_eq!(backend, "cpu", "no adapter must fall back to CPU: {rg}");
+    }
+    assert!(gpu_out.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

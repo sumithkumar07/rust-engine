@@ -72,6 +72,12 @@ struct Cli {
     /// Enable À-Trous edge-preserving denoiser on CPU renders
     #[arg(long, global = true)]
     denoise: bool,
+    /// Enable embedded neural denoiser (UmbraMicroNet 1x, <1.5 MB weights; GPU when available, CPU inference otherwise — slower)
+    #[arg(long, global = true)]
+    neural: bool,
+    /// Neural super-resolution factor: 1 = native, 2 = half-res trace + 2x upscale (implies --neural)
+    #[arg(long, global = true, value_name = "1|2")]
+    upscale: Option<u32>,
     /// Enable weighted reservoir importance sampling (RIS) on CPU path tracer
     #[arg(long, global = true)]
     restir: bool,
@@ -331,6 +337,12 @@ fn run(cli: &Cli) -> (i32, Value) {
             return (5, report(cmd, &input, "error", 5, &[d], None, None));
         }
     }
+    if let Some(u) = cli.upscale {
+        if u != 1 && u != 2 {
+            let d = Diagnostic::error("SCN005", "upscale must be 1 or 2", Span::default());
+            return (5, report(cmd, &input, "error", 5, &[d], None, None));
+        }
+    }
     if let Some(count) = cli.storyboard {
         if cli.frames.is_none() {
             let d = Diagnostic::error(
@@ -468,6 +480,8 @@ fn run(cli: &Cli) -> (i32, Value) {
         fps: cli.fps,
         preview: cli.preview,
         denoise: cli.denoise,
+        neural: cli.neural || cli.upscale == Some(2),
+        upscale: cli.upscale,
         restir: cli.restir,
         post_passes: cli.post_pass.clone(),
         quality: quality_opt,
@@ -519,6 +533,8 @@ fn run(cli: &Cli) -> (i32, Value) {
                         "tonemap": tonemap_name(sb.tonemap),
                         "exposure": sb.exposure,
                         "denoise": sb.denoise,
+                        "neural": sb.neural,
+                        "upscale": sb.upscale,
                         "frame_range": [start_frame, end_frame],
                         "tiles": tiles_v,
                         "rays": sb.total_rays,
@@ -582,6 +598,8 @@ fn run(cli: &Cli) -> (i32, Value) {
                     "shutter": seq.shutter,
                     "fps": seq.fps,
                     "denoise": seq.denoise,
+                    "neural": seq.neural,
+                    "upscale": seq.upscale,
                     "frame_range": [start_frame, end_frame],
                     "frames": frames_v,
                     "rays": seq.total_rays,
@@ -730,6 +748,8 @@ fn run(cli: &Cli) -> (i32, Value) {
         "tonemap": tonemap_name(rendered.compiled.render.tonemap),
         "exposure": rendered.compiled.render.exposure,
         "denoise": rendered.compiled.render.denoise,
+        "neural": rendered.compiled.render.neural,
+        "upscale": rendered.compiled.render.upscale,
         "frame": cli.frame.unwrap_or(0.0),
         "rays": rendered.framebuffer.rays,
         "duration_ms": rendered.duration_ms,
@@ -881,6 +901,8 @@ fn run_batch(cli: &Cli, files: &[PathBuf], out_dir: &Path) -> (i32, Value) {
             backend: cli.backend.clone(),
             tonemap: cli.tonemap.clone(),
             denoise: cli.denoise,
+            neural: cli.neural,
+            upscale: cli.upscale,
             restir: cli.restir,
             frame: cli.frame,
             frames: None,
@@ -931,6 +953,8 @@ fn run_movie(cli: &Cli, file: &Path, explicit_output: Option<&PathBuf>) -> (i32,
         seed: cli.seed,
         backend: cli.backend.as_deref().and_then(Backend::from_name),
         denoise: true,
+        neural: cli.neural || cli.upscale == Some(2),
+        upscale: cli.upscale,
         quality: cli.quality.as_deref().and_then(QualityPreset::from_name),
         seed_mode: cli
             .seed_mode

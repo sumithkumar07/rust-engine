@@ -359,6 +359,10 @@ pub struct RenderSettings {
     pub output: Option<String>,
     pub backend: String,
     pub denoise: bool,
+    /// Embedded neural denoiser (GPU); CPU/raster fall back to À-Trous.
+    pub neural: bool,
+    /// Neural super-resolution factor: 1 or 2 (2 implies neural).
+    pub upscale: u32,
     pub restir: bool,
     pub exposure: f32,
     pub shutter: f32,
@@ -378,6 +382,8 @@ impl Default for RenderSettings {
             output: None,
             backend: "cpu".into(),
             denoise: false,
+            neural: false,
+            upscale: 1,
             restir: false,
             exposure: 0.0,
             shutter: 0.0,

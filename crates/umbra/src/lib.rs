@@ -22,8 +22,8 @@ pub use umbra_io::{
 };
 pub use umbra_plugin::PluginRegistry;
 pub use umbra_render::{
-    finalize_framebuffer, CpuPathTracer, Framebuffer, PixelAccum, RenderBackend, RenderError,
-    SoftRasterBackend,
+    finalize_framebuffer, run_neural_cpu, CpuPathTracer, Framebuffer, PixelAccum, RenderBackend,
+    RenderError, SoftRasterBackend,
 };
 pub use umbra_scene::{
     audit::{analyze_framebuffer_quality, audit_scene, RenderQualityAudit, SpatialAudit},
@@ -32,7 +32,7 @@ pub use umbra_scene::{
 };
 
 #[cfg(feature = "gpu")]
-pub use umbra_gpu::{GpuPathTracer, GpuRasterPreview, GpuTemporalSession};
+pub use umbra_gpu::{GpuPathTracer, GpuRasterPreview, GpuTemporalSession, NeuralCaptureFrame};
 
 #[cfg(feature = "gpu")]
 type GpuSessionArg<'a> = Option<&'a mut GpuTemporalSession>;
@@ -212,6 +212,10 @@ pub struct RenderOptions {
     pub fps: Option<u32>,
     pub preview: bool,
     pub denoise: bool,
+    /// Embedded neural denoiser (GPU when available, else CPU inference).
+    pub neural: bool,
+    /// Neural upscale factor 1 or 2 (2 implies neural); other values are a usage error.
+    pub upscale: Option<u32>,
     pub restir: bool,
     pub post_passes: Vec<String>,
     /// Quality preset bundle; explicit fields above override it.
@@ -281,6 +285,8 @@ pub struct FrameSequenceOutput {
     pub shutter: f32,
     pub fps: u32,
     pub denoise: bool,
+    pub neural: bool,
+    pub upscale: u32,
     pub backend: &'static str,
     pub video_output: Option<PathBuf>,
     pub video_sha256: Option<String>,
@@ -312,6 +318,8 @@ pub struct StoryboardOutput {
     pub tonemap: Tonemap,
     pub exposure: f32,
     pub denoise: bool,
+    pub neural: bool,
+    pub upscale: u32,
     pub backend: &'static str,
     pub total_rays: u64,
     pub total_duration_ms: u64,
@@ -658,6 +666,8 @@ pub fn render_frames(
     let mut tonemap = graph.render.tonemap;
     let mut exposure = graph.render.exposure;
     let mut denoise = graph.render.denoise;
+    let mut neural = graph.render.neural;
+    let mut upscale = graph.render.upscale;
     let mut backend_name = "cpu";
 
     let start_frame = *frames.start();
@@ -717,6 +727,8 @@ pub fn render_frames(
             shutter,
             fps,
             denoise,
+            neural,
+            upscale,
             backend: backend_name,
             video_output: None,
             video_sha256: None,
@@ -779,6 +791,8 @@ pub fn render_frames(
             tonemap = compiled.render.tonemap;
             exposure = compiled.render.exposure;
             denoise = compiled.render.denoise;
+            neural = compiled.render.neural;
+            upscale = compiled.render.upscale;
         }
         backend_name = bname;
         total_rays = total_rays.saturating_add(fb.rays);
@@ -991,6 +1005,8 @@ pub fn render_frames(
         shutter,
         fps,
         denoise,
+        neural,
+        upscale,
         backend: backend_name,
         video_output,
         video_sha256,
@@ -1165,6 +1181,8 @@ pub fn render_storyboard(
     let mut tonemap = Tonemap::Agx;
     let mut exposure = 0.0f32;
     let mut denoise = false;
+    let mut neural = false;
+    let mut upscale = 1u32;
     let mut backend_name = "cpu";
 
     for (idx, f) in sampled.iter().copied().enumerate() {
@@ -1205,6 +1223,8 @@ pub fn render_storyboard(
             tonemap = compiled.render.tonemap;
             exposure = compiled.render.exposure;
             denoise = compiled.render.denoise;
+            neural = compiled.render.neural;
+            upscale = compiled.render.upscale;
             sheet_rgb = vec![16u8; (sheet_w as usize) * (sheet_h as usize) * 3];
         }
         backend_name = bname;
@@ -1265,6 +1285,8 @@ pub fn render_storyboard(
         tonemap,
         exposure,
         denoise,
+        neural,
+        upscale,
         backend: backend_name,
         total_rays,
         total_duration_ms: total_t0.elapsed().as_millis() as u64,
@@ -1441,6 +1463,20 @@ fn render_compiled_step(
             scene: first_scene.clone().map(Box::new),
         });
     }
+    // Neural upscale cap: only 1|2. Output dimensions are already
+    // bounded by the pixel cap above (2x traces at quarter pixels, so
+    // the cap applies to the delivered image, not the trace).
+    if compiled.render.upscale != 1 && compiled.render.upscale != 2 {
+        diags.push(Diagnostic::error(
+            "SCN005",
+            format!("upscale must be 1 or 2 (got {})", compiled.render.upscale),
+            Span::default(),
+        ));
+        return Err(UmbraError::Usage {
+            diagnostics: diags.clone(),
+            scene: first_scene.clone().map(Box::new),
+        });
+    }
     let backend_choice = match Backend::from_name(&compiled.render.backend) {
         Some(b) => b,
         None => {
@@ -1455,13 +1491,51 @@ fn render_compiled_step(
             });
         }
     };
-    let backend_impl = resolve_backend(backend_choice).map_err(|msg| {
-        diags.push(Diagnostic::error("RND003", msg, Span::default()));
-        UmbraError::Render {
-            diagnostics: diags.clone(),
-            scene: first_scene.clone().map(Box::new),
+    // Neural routing (Step 4): GPU inference when the gpu backend is
+    // requested and an adapter exists; otherwise CPU inference with the
+    // same embedded weights (documented slower) for the cpu backend or
+    // a gpu request with no adapter / no `gpu` feature. Raster
+    // backends keep the À-Trous fallback in finalize_framebuffer.
+    // Tiny frames (<8px) also fall back to À-Trous, mirroring the GPU
+    // path's minimum size. 2x needs even output dims >=16, else 1x.
+    let (out_w, out_h) = (compiled.render.width, compiled.render.height);
+    let do_neural = compiled.render.neural && out_w >= 8 && out_h >= 8;
+    let use_2x = do_neural
+        && compiled.render.upscale == 2
+        && out_w >= 16
+        && out_h >= 16
+        && out_w % 2 == 0
+        && out_h % 2 == 0;
+    let (in_w, in_h) = if use_2x {
+        (out_w / 2, out_h / 2)
+    } else {
+        (out_w, out_h)
+    };
+    let gpu_available = if do_neural && backend_choice == Backend::Gpu {
+        #[cfg(feature = "gpu")]
+        {
+            GpuPathTracer::is_available()
         }
-    })?;
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    } else {
+        false
+    };
+    let cpu_neural = do_neural
+        && (backend_choice == Backend::Cpu || (backend_choice == Backend::Gpu && !gpu_available));
+    let backend_impl: &dyn RenderBackend = if cpu_neural {
+        &CpuPathTracer
+    } else {
+        resolve_backend(backend_choice).map_err(|msg| {
+            diags.push(Diagnostic::error("RND003", msg, Span::default()));
+            UmbraError::Render {
+                diagnostics: diags.clone(),
+                scene: first_scene.clone().map(Box::new),
+            }
+        })?
+    };
     let backend_name = backend_impl.name();
     let ft0 = Instant::now();
     let map_render_err = |e: RenderError, d: &mut Vec<Diagnostic>| {
@@ -1483,7 +1557,106 @@ fn render_compiled_step(
     #[cfg(not(feature = "gpu"))]
     let _ = gpu_session;
 
-    let mut fb = if backend_choice == Backend::Gpu {
+    let mut fb = if cpu_neural {
+        // CPU neural inference: trace guides at input resolution
+        // (half-res for 2x), run the embedded net, finalize at output
+        // resolution. Stateless per frame (no temporal history).
+        let trace_settings = |base: &RenderSettings, samples: u32, seed: u64| {
+            let mut st = base.clone();
+            st.width = in_w;
+            st.height = in_h;
+            st.samples = samples;
+            st.denoise = false;
+            st.neural = false;
+            st.seed = seed;
+            st
+        };
+        let (accum, total_rays) = if shutter > 1e-5 && has_motion {
+            let steps = compiled.render.samples.clamp(2, 6);
+            let spp_per_step = (compiled.render.samples / steps).max(1);
+            let mut blended: Vec<PixelAccum> = Vec::new();
+            let mut rays = 0u64;
+            for step in 0..steps {
+                let sub_f = frame + shutter * ((step as f32 + 0.5) / steps as f32);
+                evaluate_at_frame(graph, sub_f);
+                let sub_compiled = compile(graph).map_err(|errs| {
+                    diags.extend(errs);
+                    UmbraError::Validation {
+                        diagnostics: diags.clone(),
+                        scene: first_scene.clone().map(Box::new),
+                        render: None,
+                    }
+                })?;
+                let seed = frame_seed(sub_compiled.render.seed, frame, render_opts.seed_mode)
+                    .wrapping_add((step as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+                let st = trace_settings(&sub_compiled.render, spp_per_step, seed);
+                let (sub_accum, sub_rays) = CpuPathTracer
+                    .render_linear(&sub_compiled, &st)
+                    .map_err(|e| {
+                        map_render_err(e, diags);
+                        UmbraError::Render {
+                            diagnostics: diags.clone(),
+                            scene: first_scene.clone().map(Box::new),
+                        }
+                    })?;
+                rays = rays.saturating_add(sub_rays);
+                if blended.is_empty() {
+                    blended = sub_accum;
+                } else {
+                    for (dst, src) in blended.iter_mut().zip(&sub_accum) {
+                        dst.color += src.color;
+                        dst.albedo += src.albedo;
+                        dst.normal += src.normal;
+                        dst.roughness += src.roughness;
+                        dst.metallic += src.metallic;
+                        dst.world_pos += src.world_pos;
+                        dst.hit += src.hit;
+                    }
+                }
+            }
+            evaluate_at_frame(graph, frame);
+            let inv = 1.0 / (steps as f32);
+            for px in &mut blended {
+                px.color *= inv;
+                px.albedo *= inv;
+                px.normal = px.normal.normalize_or(umbra_math::Vec3::Y);
+                px.roughness *= inv;
+                px.metallic *= inv;
+                px.world_pos *= inv;
+                px.hit *= inv;
+            }
+            (blended, rays)
+        } else {
+            let seed = frame_seed(compiled.render.seed, frame, render_opts.seed_mode);
+            let st = trace_settings(&compiled.render, compiled.render.samples, seed);
+            CpuPathTracer.render_linear(&compiled, &st).map_err(|e| {
+                map_render_err(e, diags);
+                UmbraError::Render {
+                    diagnostics: diags.clone(),
+                    scene: first_scene.clone().map(Box::new),
+                }
+            })?
+        };
+        let colors = run_neural_cpu(&accum, in_w, in_h, out_w, out_h, use_2x, &compiled.camera)
+            .map_err(|e| {
+                map_render_err(e, diags);
+                UmbraError::Render {
+                    diagnostics: diags.clone(),
+                    scene: first_scene.clone().map(Box::new),
+                }
+            })?;
+        let out_accum: Vec<PixelAccum> = colors
+            .into_iter()
+            .map(|color| PixelAccum {
+                color,
+                ..Default::default()
+            })
+            .collect();
+        let mut post = compiled.render.clone();
+        post.denoise = false;
+        post.neural = false;
+        finalize_framebuffer(&out_accum, out_w, out_h, &post, total_rays, 0)
+    } else if backend_choice == Backend::Gpu {
         #[cfg(feature = "gpu")]
         {
             let mut sub_pairs: Vec<(CompiledScene, RenderSettings)> = Vec::new();
@@ -2130,6 +2303,13 @@ fn apply_render_options(opts: &RenderOptions, graph: &mut SceneGraph) {
     }
     if opts.denoise {
         graph.render.denoise = true;
+    }
+    if opts.neural || opts.upscale == Some(2) {
+        graph.render.neural = true;
+    }
+    if let Some(up) = opts.upscale {
+        // Stored raw; the render safety gate rejects values other than 1|2.
+        graph.render.upscale = up;
     }
     if opts.restir {
         graph.render.restir = true;

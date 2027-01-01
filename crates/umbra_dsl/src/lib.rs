@@ -493,6 +493,8 @@ impl StatementKind {
                 "backend",
                 "denoise",
                 "restir",
+                "neural",
+                "upscale",
                 "shutter",
                 "fps",
                 "bpm",
@@ -1287,7 +1289,7 @@ pub fn dsl_spec_text() -> String {
          Play: play \"robot\" { clip idle|walk|wave|point|lift|look_at; from F; to F; speed amplitude crossfade move [dx,dy,dz] yaw pitch };\n\
          Assets: use robot|alien|star|tree|cottage|lamp|rock|signpost|set_day|set_night as <name> { pos [x,y,z]; rot yaw; scale s; color [r,g,b]; } (characters: play \"<name>\" clips);\n\
          Movie file (.movie): movie \"T\" { fps 12; quality preview|draft|final; seed_mode temporal|stable; width 480; height 270; samples 8; shot \"s\" { scene \"s.umbra\"; frames 0..59; camera \"wide\"; dialogue \"Hero\" at 1.0 for 2.5 \"Hi!\"; } } -> umbra movie file.movie -o out.mp4;\n\
-         CLI/MCP: umbra spec | check|render|export|pack|batch FILE [--json --quality preview|draft|final --seed-mode temporal|stable --preview --strict --exposure EV --shutter 0..1 --fps N --frames A:B --storyboard N --backend cpu|gpu|raster|gpu-raster --denoise] [-o out.png|out.mp4|mix.wav] | mcp | worker | movie FILE -o out.mp4\n",
+         CLI/MCP: umbra spec | check|render|export|pack|batch FILE [--json --quality preview|draft|final --seed-mode temporal|stable --preview --strict --exposure EV --shutter 0..1 --fps N --frames A:B --storyboard N --backend cpu|gpu|raster|gpu-raster --denoise --neural --upscale 1|2] [-o out.png|out.mp4|mix.wav] | mcp | worker | movie FILE -o out.mp4\n",
     );
     out
 }

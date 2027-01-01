@@ -124,6 +124,8 @@ fn handle_worker_req(cmd: &str, req: &Value) -> (i32, Value) {
                         "tonemap": tonemap_name(out.compiled.render.tonemap),
                         "exposure": out.compiled.render.exposure,
                         "denoise": out.compiled.render.denoise,
+                        "neural": out.compiled.render.neural,
+                        "upscale": out.compiled.render.upscale,
                         "rays": out.framebuffer.rays,
                         "duration_ms": out.duration_ms,
                         "output": out_path,
@@ -217,6 +219,8 @@ fn handle_worker_req(cmd: &str, req: &Value) -> (i32, Value) {
                         "shutter": seq.shutter,
                         "fps": seq.fps,
                         "denoise": seq.denoise,
+                        "neural": seq.neural,
+                        "upscale": seq.upscale,
                         "frame_range": [start_frame, end_frame],
                         "frames": frames_v,
                         "video_output": seq.video_output.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -335,6 +339,19 @@ fn parse_worker_render_opts(
         },
         None => None,
     };
+    let upscale = match req.get("upscale").and_then(Value::as_u64) {
+        None => None,
+        Some(1) => Some(1),
+        Some(2) => Some(2),
+        Some(other) => {
+            let d = Diagnostic::error(
+                "SCN005",
+                format!("upscale {other} must be 1 or 2"),
+                Span::default(),
+            );
+            return Err((5, report(cmd, label, "error", 5, &[d], None, None)));
+        }
+    };
     let tonemap = match req.get("tonemap").and_then(Value::as_str) {
         Some(t) => match Tonemap::from_name(t) {
             Some(tm) => Some(tm),
@@ -361,6 +378,9 @@ fn parse_worker_render_opts(
         fps: req.get("fps").and_then(Value::as_u64).map(|v| v as u32),
         preview: req.get("preview").and_then(Value::as_bool).unwrap_or(false),
         denoise: req.get("denoise").and_then(Value::as_bool).unwrap_or(false),
+        neural: req.get("neural").and_then(Value::as_bool).unwrap_or(false)
+            || req.get("upscale").and_then(Value::as_u64) == Some(2),
+        upscale,
         restir: req.get("restir").and_then(Value::as_bool).unwrap_or(false),
         post_passes: Vec::new(),
         quality: req

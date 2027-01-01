@@ -64,3 +64,16 @@ Cornell 480x270 PSNR vs 512 spp denoised reference: 8 spp 37.0 dB,
 at preview settings is mostly resolution upscale + aggressive
 denoise at low spp + temporal boiling; presets + stable seeds are
 the mitigation, final preset is the cure.
+
+## Neural rendering (Step 4, experimental)
+
+CPU inference measured on a 4-core no-GPU VM (release, Cornell,
+2 spp, total render incl. trace): 240x136 neural 1x ~1.0 s,
+480x270 neural 1x ~3.9 s, 480x270 output via 2x (240x135 trace)
+~1.0 s, 960x540 output via 2x (480x270 trace) ~4.3 s. Deterministic
+(byte-identical reruns). Quality at 240x136/2spp vs 512 spp CPU
+reference: raw 15.0 dB, À-Trous 26.7 dB, neural 1x 27.9 dB,
+neural 2x 25.1 dB PSNR. GPU inference is expected to be far faster
+(author-measured on RTX 3050: 720p 2x in 139–175 ms, 2-spp Cornell
+PSNR 18.4 dB À-Trous → 26.0 dB neural 1x) — **unverified** on other
+hardware. CPU neural is for correctness/no-GPU use, not speed.

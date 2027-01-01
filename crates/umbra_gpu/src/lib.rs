@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod denoise;
+mod neural;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -114,6 +115,7 @@ struct GpuSceneCache {
     geom: Option<CachedGeom>,
     scene_data: Option<CachedSceneData>,
     output_pool: Vec<CachedOutput>,
+    neural_arenas: Option<neural::CachedNeuralArenas>,
 }
 
 pub(crate) struct GpuState {
@@ -124,6 +126,7 @@ pub(crate) struct GpuState {
     raster_layout: wgpu::BindGroupLayout,
     raster_pipeline: wgpu::RenderPipeline,
     pub(crate) denoise: denoise::DenoisePipelines,
+    pub(crate) neural: neural::NeuralPipelines,
     cache: Mutex<GpuSceneCache>,
     exec_lock: Mutex<()>,
 }
@@ -287,6 +290,7 @@ fn init_gpu_state() -> Result<GpuState, RenderError> {
         cache: None,
     });
     let denoise = denoise::init_denoise_pipelines(&device, min_ubo_align);
+    let neural = neural::init_neural_pipelines(&device, min_ubo_align)?;
     if let Some(err) = block_on(device.pop_error_scope()) {
         return Err(RenderError(format!("wgpu pipeline init error: {err}")));
     }
@@ -299,6 +303,7 @@ fn init_gpu_state() -> Result<GpuState, RenderError> {
         raster_layout,
         raster_pipeline,
         denoise,
+        neural,
         cache: Mutex::new(GpuSceneCache::default()),
         exec_lock: Mutex::new(()),
     })
@@ -538,6 +543,70 @@ fn flatten_gpu_geometry(scene: &CompiledScene) -> (Vec<Triangle>, Vec<i32>, Bvh)
     (tris, tri_light_ids, bvh)
 }
 
+/// Raw 16-channel-per-pixel GPU neural training capture frame (`hdr`, `albedo`, `roughness`,
+/// `normal`, `metallic`, `world_pos`, `has_hit`) paired with camera basis metadata.
+#[derive(Clone, Debug)]
+pub struct NeuralCaptureFrame {
+    pub width: u32,
+    pub height: u32,
+    pub samples: u32,
+    pub cam_pos: [f32; 3],
+    pub cam_forward: [f32; 3],
+    pub cam_right: [f32; 3],
+    pub cam_up: [f32; 3],
+    pub fov_tan: f32,
+    pub ortho_size: f32,
+    pub has_ortho: bool,
+    pub data: Vec<f32>,
+}
+
+impl NeuralCaptureFrame {
+    /// Serializes as a compact 128-byte-header `.ucap` (`UMBRCAP1`) float32 stream.
+    pub fn write_ucap(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write as _;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut hdr = Vec::with_capacity(128);
+        hdr.extend_from_slice(b"UMBRCAP1");
+        hdr.extend_from_slice(&self.width.to_le_bytes());
+        hdr.extend_from_slice(&self.height.to_le_bytes());
+        hdr.extend_from_slice(&self.samples.to_le_bytes());
+        hdr.extend_from_slice(&16u32.to_le_bytes());
+        for v in self.cam_pos {
+            hdr.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.cam_forward {
+            hdr.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.cam_right {
+            hdr.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.cam_up {
+            hdr.extend_from_slice(&v.to_le_bytes());
+        }
+        hdr.extend_from_slice(&self.fov_tan.to_le_bytes());
+        hdr.extend_from_slice(&self.ortho_size.to_le_bytes());
+        hdr.extend_from_slice(&u32::from(self.has_ortho).to_le_bytes());
+        hdr.resize(128, 0);
+
+        let f = std::fs::File::create(path)?;
+        let mut bw = std::io::BufWriter::with_capacity(1 << 20, f);
+        bw.write_all(&hdr)?;
+        let mut buf = Vec::with_capacity(self.data.len().min(65536) * 4);
+        for chunk in self.data.chunks(65536) {
+            buf.clear();
+            for &v in chunk {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            bw.write_all(&buf)?;
+        }
+        bw.flush()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuPathTracer;
 
@@ -545,6 +614,110 @@ impl GpuPathTracer {
     pub fn is_available() -> bool {
         get_gpu_state().is_ok()
     }
+
+    /// Traces `settings.samples` on GPU with full G-buffer guides (`hdr`, `albedo`, `rough`,
+    /// `normal`, `metal`, `world_pos`, `has_hit`) without running denoising or tonemapping.
+    pub fn capture_guides(
+        &self,
+        scene: &CompiledScene,
+        settings: &RenderSettings,
+    ) -> Result<NeuralCaptureFrame, RenderError> {
+        let w = settings.width;
+        let h = settings.height;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            return Err(RenderError("invalid capture resolution".into()));
+        }
+        let samples = settings.samples.max(1);
+        let state = get_gpu_state()?;
+        let out_size = (w as u64) * (h as u64) * 4 * 16;
+        let hdr_size = (w as u64) * (h as u64) * 16;
+        let out_slot = acquire_output_buffers(state, out_size, hdr_size);
+        let data = {
+            let _exec = state.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+            dispatch_pt_into_output_locked(state, scene, settings, true, 0, true, &out_slot)?;
+            readback_capture_channels(
+                &state.device,
+                &out_slot.staging_buf,
+                out_size,
+                w,
+                h,
+                samples,
+            )?
+        };
+        release_output_buffers(state, out_slot);
+
+        let c = &scene.camera;
+        Ok(NeuralCaptureFrame {
+            width: w,
+            height: h,
+            samples,
+            cam_pos: [c.pos.x, c.pos.y, c.pos.z],
+            cam_forward: [c.forward.x, c.forward.y, c.forward.z],
+            cam_right: [c.right.x, c.right.y, c.right.z],
+            cam_up: [c.up.x, c.up.y, c.up.z],
+            fov_tan: (c.fov_y.to_radians() * 0.5).tan(),
+            ortho_size: c.orthographic_size.unwrap_or(0.0),
+            has_ortho: c.orthographic_size.is_some(),
+            data,
+        })
+    }
+}
+
+fn readback_capture_channels(
+    device: &wgpu::Device,
+    staging: &wgpu::Buffer,
+    byte_len: u64,
+    w: u32,
+    h: u32,
+    samples: u32,
+) -> Result<Vec<f32>, RenderError> {
+    let slice = staging.slice(0..byte_len);
+    let result_slot: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
+        Arc::new(Mutex::new(None));
+    let slot_clone = Arc::clone(&result_slot);
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        *slot_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    match result_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(Ok(())) => {}
+        Some(Err(e)) => return Err(RenderError(format!("failed to map capture buffer: {e}"))),
+        None => return Err(RenderError("capture map_async callback missing".into())),
+    }
+    let mapped = slice.get_mapped_range();
+    let count = (w as usize) * (h as usize);
+    let inv = 1.0 / (samples.max(1) as f32);
+    let rf32 = |b: &[u8]| {
+        let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if v.is_finite() {
+            v
+        } else {
+            0.0
+        }
+    };
+    let mut out = Vec::with_capacity(count * 16);
+    for px in mapped.as_chunks::<64>().0.iter().take(count) {
+        let hr = (rf32(&px[0..4]) * inv).clamp(0.0, 64.0);
+        let hg = (rf32(&px[4..8]) * inv).clamp(0.0, 64.0);
+        let hb = (rf32(&px[8..12]) * inv).clamp(0.0, 64.0);
+        let ar = (rf32(&px[16..20]) * inv).clamp(0.0, 1.0);
+        let ag = (rf32(&px[20..24]) * inv).clamp(0.0, 1.0);
+        let ab = (rf32(&px[24..28]) * inv).clamp(0.0, 1.0);
+        let rough = (rf32(&px[28..32]) * inv).clamp(0.04, 1.0);
+        let n = Vec3::new(rf32(&px[32..36]), rf32(&px[36..40]), rf32(&px[40..44]))
+            .normalize_or(Vec3::Y);
+        let metal = (rf32(&px[44..48]) * inv).clamp(0.0, 1.0);
+        let wx = rf32(&px[48..52]) * inv;
+        let wy = rf32(&px[52..56]) * inv;
+        let wz = rf32(&px[56..60]) * inv;
+        let hit = (rf32(&px[60..64]) * inv).clamp(0.0, 1.0);
+        out.extend_from_slice(&[
+            hr, hg, hb, 1.0, ar, ag, ab, rough, n.x, n.y, n.z, metal, wx, wy, wz, hit,
+        ]);
+    }
+    drop(mapped);
+    staging.unmap();
+    Ok(out)
 }
 
 impl RenderBackend for GpuPathTracer {
@@ -557,31 +730,62 @@ impl RenderBackend for GpuPathTracer {
         scene: &CompiledScene,
         settings: &RenderSettings,
     ) -> Result<Framebuffer, RenderError> {
-        let do_denoise = settings.denoise && settings.width >= 3 && settings.height >= 3;
         let w = settings.width;
         let h = settings.height;
         if w == 0 || h == 0 || w > 8192 || h > 8192 {
             return Err(RenderError("invalid render resolution".into()));
         }
+        let do_neural = settings.neural && w >= 8 && h >= 8;
+        let use_2x = do_neural
+            && settings.upscale == 2
+            && w >= 16
+            && h >= 16
+            && w.is_multiple_of(2)
+            && h.is_multiple_of(2);
+        let do_denoise = !do_neural && settings.denoise && w >= 3 && h >= 3;
+        let want_guides = do_neural || do_denoise;
+        let in_w = if use_2x { w / 2 } else { w };
+        let in_h = if use_2x { h / 2 } else { h };
         let samples = settings.samples.max(1);
         let state = get_gpu_state()?;
-        let stride_v4 = if do_denoise { 4u64 } else { 1u64 };
+        let stride_v4 = if want_guides { 4u64 } else { 1u64 };
         let hdr_size = (w as u64) * (h as u64) * 16;
-        let out_size = (w as u64) * (h as u64) * stride_v4 * 16;
+        let trace_out_size = (in_w as u64) * (in_h as u64) * stride_v4 * 16;
+        let out_size = trace_out_size.max(hdr_size);
         let out_slot = acquire_output_buffers(state, out_size, hdr_size);
+
+        let mut trace_settings = settings.clone();
+        trace_settings.width = in_w;
+        trace_settings.height = in_h;
 
         let result = {
             let _exec = state.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
             dispatch_pt_into_output_locked(
                 state,
                 scene,
-                settings,
-                do_denoise,
+                &trace_settings,
+                want_guides,
                 0,
-                !do_denoise,
+                !want_guides,
                 &out_slot,
             )?;
-            if do_denoise {
+            if do_neural {
+                neural::run_gpu_neural(
+                    state,
+                    &out_slot.out_buf,
+                    &out_slot.staging_buf,
+                    None,
+                    None,
+                    &scene.camera,
+                    in_w,
+                    in_h,
+                    w,
+                    h,
+                    samples,
+                    use_2x,
+                )?;
+                readback_denoised_colors(&state.device, &out_slot.staging_buf, hdr_size, w, h)?
+            } else if do_denoise {
                 denoise::run_gpu_denoise(
                     state,
                     &out_slot.out_buf,
@@ -599,7 +803,7 @@ impl RenderBackend for GpuPathTracer {
                 readback_hdr_accum(
                     &state.device,
                     &out_slot.staging_buf,
-                    out_size,
+                    trace_out_size,
                     w,
                     h,
                     samples,
@@ -610,10 +814,11 @@ impl RenderBackend for GpuPathTracer {
         release_output_buffers(state, out_slot);
 
         let (accum, non_finite) = result;
-        let rays = (w as u64) * (h as u64) * (samples as u64);
+        let rays = (in_w as u64) * (in_h as u64) * (samples as u64);
         let mut post_settings = settings.clone();
-        if do_denoise {
+        if do_denoise || do_neural {
             post_settings.denoise = false;
+            post_settings.neural = false;
         }
         Ok(finalize_framebuffer(
             &accum,
@@ -636,7 +841,7 @@ impl RenderBackend for GpuPathTracer {
 }
 
 /// Persistent GPU sequence session holding VRAM temporal reprojection history (`history_buf`)
-/// and executing multi-subframe shutter accumulation + GPU À-Trous denoising inside VRAM
+/// and executing multi-subframe shutter accumulation + GPU À-Trous / neural denoising inside VRAM
 /// before a single staging readback per video frame.
 #[derive(Default)]
 pub struct GpuTemporalSession {
@@ -645,6 +850,8 @@ pub struct GpuTemporalSession {
     prev_w: u32,
     prev_h: u32,
     prev_camera: Option<Camera>,
+    prev_neural: bool,
+    prev_upscale: u32,
     frame_index: u32,
 }
 
@@ -657,6 +864,8 @@ impl GpuTemporalSession {
         self.prev_camera = None;
         self.prev_w = 0;
         self.prev_h = 0;
+        self.prev_neural = false;
+        self.prev_upscale = 0;
         self.frame_index = 0;
     }
 
@@ -675,21 +884,42 @@ impl GpuTemporalSession {
         if w == 0 || h == 0 || w > 8192 || h > 8192 {
             return Err(RenderError("invalid render resolution".into()));
         }
-        let do_denoise = final_settings.denoise && w >= 3 && h >= 3;
-        let out_size = (w as u64) * (h as u64) * (if do_denoise { 4u64 } else { 1u64 }) * 16;
-        let mut same_dim_prev = self.prev_w == w && self.prev_h == h && self.prev_camera.is_some();
-        if do_denoise && self.history_cap < out_size {
+        let do_neural = final_settings.neural && w >= 8 && h >= 8;
+        let use_2x = do_neural
+            && final_settings.upscale == 2
+            && w >= 16
+            && h >= 16
+            && w.is_multiple_of(2)
+            && h.is_multiple_of(2);
+        let do_denoise = !do_neural && final_settings.denoise && w >= 3 && h >= 3;
+        let in_w = if use_2x { w / 2 } else { w };
+        let in_h = if use_2x { h / 2 } else { h };
+        let cur_upscale = if use_2x { 2u32 } else { 1u32 };
+        let hist_size = (in_w as u64) * (in_h as u64) * 4 * 16;
+        let fits_hist = hist_size <= 128 * 1024 * 1024;
+        let need_hist = (do_denoise || do_neural) && fits_hist;
+        let mut same_dim_prev = self.prev_w == in_w
+            && self.prev_h == in_h
+            && self.prev_camera.is_some()
+            && self.prev_neural == do_neural
+            && self.prev_upscale == cur_upscale;
+        if need_hist && self.history_cap < hist_size {
             self.history_buf = Some(state.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("temporal_history"),
-                size: out_size,
+                size: hist_size,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             }));
-            self.history_cap = out_size;
+            self.history_cap = hist_size;
             same_dim_prev = false;
         }
-        let prev_cam_owned = if same_dim_prev {
+        let prev_cam_owned = if same_dim_prev && need_hist {
             self.prev_camera
+        } else {
+            None
+        };
+        let active_hist = if need_hist {
+            self.history_buf.as_ref()
         } else {
             None
         };
@@ -697,22 +927,26 @@ impl GpuTemporalSession {
             state,
             sub_scenes,
             final_settings,
-            self.history_buf.as_ref(),
+            active_hist,
             prev_cam_owned.as_ref(),
         )?;
-        if do_denoise {
-            self.prev_w = w;
-            self.prev_h = h;
+        if need_hist {
+            self.prev_w = in_w;
+            self.prev_h = in_h;
             self.prev_camera = sub_scenes.first().map(|(c, _)| c.camera);
+            self.prev_neural = do_neural;
+            self.prev_upscale = cur_upscale;
             self.frame_index = self.frame_index.saturating_add(1);
         } else {
             self.prev_camera = None;
+            self.prev_neural = false;
+            self.prev_upscale = 0;
         }
         Ok(fb)
     }
 
-    /// Renders 1+ shutter sub-frames with in-VRAM accumulation + GPU À-Trous denoising without
-    /// allocating a persistent temporal history buffer (ideal for isolated stills/storyboard tiles).
+    /// Renders 1+ shutter sub-frames with in-VRAM accumulation + GPU À-Trous / neural denoising
+    /// without allocating a persistent temporal history buffer (ideal for isolated stills/storyboard tiles).
     pub fn render_stateless(
         sub_scenes: &[(&CompiledScene, RenderSettings)],
         final_settings: &RenderSettings,
@@ -737,31 +971,62 @@ fn render_subframes_vram(
     if w == 0 || h == 0 || w > 8192 || h > 8192 {
         return Err(RenderError("invalid render resolution".into()));
     }
-    let do_denoise = final_settings.denoise && w >= 3 && h >= 3;
-    let stride_v4 = if do_denoise { 4u64 } else { 1u64 };
+    let do_neural = final_settings.neural && w >= 8 && h >= 8;
+    let use_2x = do_neural
+        && final_settings.upscale == 2
+        && w >= 16
+        && h >= 16
+        && w.is_multiple_of(2)
+        && h.is_multiple_of(2);
+    let do_denoise = !do_neural && final_settings.denoise && w >= 3 && h >= 3;
+    let want_guides = do_neural || do_denoise;
+    let in_w = if use_2x { w / 2 } else { w };
+    let in_h = if use_2x { h / 2 } else { h };
+    let stride_v4 = if want_guides { 4u64 } else { 1u64 };
     let hdr_size = (w as u64) * (h as u64) * 16;
-    let out_size = (w as u64) * (h as u64) * stride_v4 * 16;
+    let trace_out_size = (in_w as u64) * (in_h as u64) * stride_v4 * 16;
+    let out_size = trace_out_size.max(hdr_size);
 
     let out_slot = acquire_output_buffers(state, out_size, hdr_size);
     let mut total_samples = 0u32;
+    let cur_cam = sub_scenes.first().unwrap().0.camera;
     let res = {
         let _exec = state.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         for (idx, &(sub_scene, ref sub_settings)) in sub_scenes.iter().enumerate() {
             let s = sub_settings.samples.max(1);
             let accum_mode = u32::from(idx > 0);
-            let copy_to_staging = !do_denoise && idx + 1 == sub_scenes.len();
+            let copy_to_staging = !want_guides && idx + 1 == sub_scenes.len();
+            let mut trace_settings = sub_settings.clone();
+            trace_settings.width = in_w;
+            trace_settings.height = in_h;
             dispatch_pt_into_output_locked(
                 state,
                 sub_scene,
-                sub_settings,
-                do_denoise,
+                &trace_settings,
+                want_guides,
                 accum_mode,
                 copy_to_staging,
                 &out_slot,
             )?;
             total_samples = total_samples.saturating_add(s);
         }
-        if do_denoise {
+        if do_neural {
+            neural::run_gpu_neural(
+                state,
+                &out_slot.out_buf,
+                &out_slot.staging_buf,
+                history_buf,
+                prev_cam,
+                &cur_cam,
+                in_w,
+                in_h,
+                w,
+                h,
+                total_samples,
+                use_2x,
+            )?;
+            readback_denoised_colors(&state.device, &out_slot.staging_buf, hdr_size, w, h)?
+        } else if do_denoise {
             denoise::run_gpu_denoise(
                 state,
                 &out_slot.out_buf,
@@ -779,7 +1044,7 @@ fn render_subframes_vram(
             readback_hdr_accum(
                 &state.device,
                 &out_slot.staging_buf,
-                out_size,
+                trace_out_size,
                 w,
                 h,
                 total_samples,
@@ -790,10 +1055,11 @@ fn render_subframes_vram(
     release_output_buffers(state, out_slot);
 
     let (accum, non_finite) = res;
-    let total_rays = (w as u64) * (h as u64) * (total_samples as u64);
+    let total_rays = (in_w as u64) * (in_h as u64) * (total_samples as u64);
     let mut post_settings = final_settings.clone();
-    if do_denoise {
+    if do_denoise || do_neural {
         post_settings.denoise = false;
+        post_settings.neural = false;
     }
     Ok(finalize_framebuffer(
         &accum,
@@ -1498,6 +1764,7 @@ fn readback_denoised_colors(
             color,
             albedo: Vec3::ZERO,
             normal: Vec3::Y,
+            ..Default::default()
         });
     }
     drop(data);
@@ -1556,6 +1823,7 @@ fn readback_hdr_accum(
                 color,
                 albedo,
                 normal,
+                ..Default::default()
             });
         }
     } else {
@@ -1568,6 +1836,7 @@ fn readback_hdr_accum(
                 color,
                 albedo: Vec3::ZERO,
                 normal: Vec3::Y,
+                ..Default::default()
             });
         }
     }
@@ -2393,5 +2662,135 @@ mod tests {
         let fb_shutter = session.render_frame(&refs, &s0).unwrap();
         assert_eq!(fb_shutter.rays, 64 * 48 * 12);
         assert_eq!(fb_shutter.non_finite_pixels, 0);
+
+        // Extended G-buffer capture exports finite hdr, albedo, rough, normal, metal, world_pos, hit.
+        let mut s_cap = s0.clone();
+        s_cap.samples = 4;
+        let cap = GpuPathTracer.capture_guides(&c0, &s_cap).unwrap();
+        assert_eq!(cap.data.len(), 64 * 48 * 16);
+        assert!(cap.data.iter().all(|v| v.is_finite()));
+        // Floor pixels have roughness ~0.85, cube pixels ~0.35 -> both appear inside [0.3, 0.9].
+        let has_cube_rough = cap
+            .data
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .any(|px| px[7] < 0.5 && px[15] > 0.5);
+        assert!(
+            has_cube_rough,
+            "capture should record low-roughness cube hit"
+        );
+    }
+
+    #[test]
+    fn step4_neural_1x_2x_and_temporal_vram_work() {
+        if !GpuPathTracer::is_available() {
+            return;
+        }
+        let src = r#"
+            camera main { pos [0, 1.5, 5.2]; target [0, 0.7, 0]; fov 45; }
+            material floor_m { base [0.6, 0.6, 0.6]; roughness 0.85; }
+            material back_m  { base [0.75, 0.35, 0.25]; roughness 0.9; }
+            material cube_m  { base [0.25, 0.55, 0.9]; roughness 0.35; }
+            part floor { mesh plane 14; material floor_m; }
+            part back  { mesh box 8 4 0.3; material back_m; pos [0, 2.0, -2.2]; }
+            part cube  { mesh box 1 1 1; material cube_m; pos [-1.0, 0.5, 0]; }
+            animate cube { pos 0 [-1.0, 0.5, 0]; pos 10 [1.0, 0.5, 0]; }
+            animate main { pos 0 [0, 1.5, 5.2]; pos 10 [0.4, 1.6, 5.0]; }
+            light area_key { type area; shape rect [2.5, 2.5]; pos [-1.0, 3.8, 1.5]; rot [-70, -15, 0]; power 85; color [1.0, 0.96, 0.9]; }
+        "#;
+        let doc = umbra_dsl::parse(src).unwrap();
+        let (mut graph, diags) = build_from_document(&doc);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        umbra_scene::evaluate_at_frame(&mut graph, 0.0);
+        let c0 = compile(&graph).unwrap();
+        let mut s_base = c0.render.clone();
+        s_base.width = 64;
+        s_base.height = 48;
+        s_base.samples = 2;
+
+        let fb_raw = GpuPathTracer.render(&c0, &s_base).unwrap();
+        let mut s_ref = s_base.clone();
+        s_ref.samples = 128;
+        let fb_ref = GpuPathTracer.render(&c0, &s_ref).unwrap();
+
+        let mut s_1x = s_base.clone();
+        s_1x.neural = true;
+        s_1x.upscale = 1;
+        let fb_1x = GpuPathTracer.render(&c0, &s_1x).unwrap();
+        assert_eq!(fb_1x.non_finite_pixels, 0);
+        assert_eq!(fb_1x.rays, 64 * 48 * 2);
+
+        let mut s_2x = s_base.clone();
+        s_2x.neural = true;
+        s_2x.upscale = 2;
+        let fb_2x = GpuPathTracer.render(&c0, &s_2x).unwrap();
+        assert_eq!(fb_2x.non_finite_pixels, 0);
+        assert_eq!(fb_2x.rays, 32 * 24 * 2);
+
+        let psnr = |a: &[u8], b: &[u8]| -> f64 {
+            let mse: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(&x, &y)| {
+                    let d = x as f64 - y as f64;
+                    d * d
+                })
+                .sum::<f64>()
+                / a.len().max(1) as f64;
+            10.0 * (255.0 * 255.0 / mse.max(1e-6)).log10()
+        };
+        let p_raw = psnr(&fb_raw.rgb, &fb_ref.rgb);
+        let p_1x = psnr(&fb_1x.rgb, &fb_ref.rgb);
+        let p_2x = psnr(&fb_2x.rgb, &fb_ref.rgb);
+        assert!(
+            p_1x > p_raw + 1.5,
+            "neural 1x should beat raw: {p_1x:.2} vs {p_raw:.2}"
+        );
+        assert!(
+            p_2x > p_raw + 1.0,
+            "neural 2x should beat raw: {p_2x:.2} vs {p_raw:.2}"
+        );
+
+        // Temporal neural session across frames 0, 1, 2 (both 1x and 2x).
+        let mut session = GpuTemporalSession::new();
+        for f in 0..3 {
+            umbra_scene::evaluate_at_frame(&mut graph, f as f32);
+            let sc = compile(&graph).unwrap();
+            let mut ss = s_1x.clone();
+            ss.seed = 42 + f;
+            let fb = session.render_frame(&[(&sc, ss.clone())], &ss).unwrap();
+            assert_eq!(fb.non_finite_pixels, 0);
+        }
+        assert_eq!(session.frame_count(), 3);
+
+        for f in 0..3 {
+            umbra_scene::evaluate_at_frame(&mut graph, f as f32);
+            let sc = compile(&graph).unwrap();
+            let mut ss = s_2x.clone();
+            ss.seed = 142 + f;
+            let fb = session.render_frame(&[(&sc, ss.clone())], &ss).unwrap();
+            assert_eq!(fb.non_finite_pixels, 0);
+            assert_eq!(fb.rays, 32 * 24 * 2);
+        }
+        assert_eq!(session.frame_count(), 6);
+
+        // Tiled 1280x720 1x + 2x must succeed under wgpu storage buffer limits with zero NaNs.
+        let mut s_hd_1x = s_1x.clone();
+        s_hd_1x.width = 1280;
+        s_hd_1x.height = 720;
+        let fb_hd_1x = GpuPathTracer.render(&c0, &s_hd_1x).unwrap();
+        assert_eq!(fb_hd_1x.width, 1280);
+        assert_eq!(fb_hd_1x.height, 720);
+        assert_eq!(fb_hd_1x.non_finite_pixels, 0);
+
+        let mut s_hd_2x = s_2x.clone();
+        s_hd_2x.width = 1280;
+        s_hd_2x.height = 720;
+        let fb_hd_2x = GpuPathTracer.render(&c0, &s_hd_2x).unwrap();
+        assert_eq!(fb_hd_2x.width, 1280);
+        assert_eq!(fb_hd_2x.height, 720);
+        assert_eq!(fb_hd_2x.non_finite_pixels, 0);
     }
 }

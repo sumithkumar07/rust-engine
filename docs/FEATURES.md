@@ -22,6 +22,7 @@ silently.
 | HDRI environment (`environment { hdri "…" }`) | Solid | CDF sampling; render test with injected texture; file loading sandboxed |
 | CPU path tracer, raster preview | Solid | Determinism + visual goldens |
 | GPU path tracer / raster / temporal denoise | Experimental (unverified) | Code + WGSL exist, tests skip without adapter; parity/speed not verified on real GPU |
+| Neural denoiser + 2x upscale (`--neural`, `--upscale 1|2`) | Experimental | Embedded ~1.39 MB weights (own procedural captures, `crates/umbra_gpu/weights/README.md`); GPU WGSL inference + temporal history unverified on real GPU (author RTX 3050 numbers attributed, unverified); CPU inference (`umbra_render::neural_cpu`, same weights) verified deterministic + PSNR-tested on no-GPU VM, much slower, stateless per frame. Off by default; raster/tiny frames fall back to À-Trous. Trained on few procedural families — may soften/hallucinate on unseen scenes |
 | glTF/GLB import+export | Solid | Khronos-validated externally; importer fuzzed, accessor/index caps |
 | OBJ/STL/PLY/FBX/USDA import | Solid (subsets) | ASCII/subset importers, fuzzed; FBX = ASCII mesh subset only |
 | 3MF export | Experimental | Export-only, one round-trip test |
@@ -38,7 +39,7 @@ silently.
 Parsers/importers return typed errors instead of panicking or allocating
 without bound: scene source ≤ 8 MiB, movie source ≤ 1 MiB, list/expression
 nesting caps, render ≤ 8192×8192 and ≤ 33,177,600 pixels, samples ≤ 4096,
-array result ≤ 2M vertices/triangles, importer header counts capped by
+neural `upscale` ∈ {1,2} with output dims under the same pixel cap, array result ≤ 2M vertices/triangles, importer header counts capped by
 file size / element limits, glTF node depth ≤ 512, WAV rate 1–384 kHz with
 resample output capped. `--force` bypasses scene validation, never these
 allocation limits.

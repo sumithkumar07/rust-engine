@@ -154,6 +154,7 @@ light ceiling {
   - `environment`: `sky true;`, `sun_direction [x, y, z];`, `turbidity 2.5;`, `fog_density 0.02;`
   - `material`: `dispersion 0.6;` (chromatic refractive dispersion on `transmission > 0`)
   - `render`: `restir true;`
+- Step 4 neural rendering (experimental): `render { neural true; upscale 1|2; }` — embedded neural denoiser / 2x super-resolution (GPU WGSL, or CPU inference with the same weights; `--upscale 2` implies neural). See docs/CLI.md.
 
 ## Complete Phase 0 example
 
