@@ -7,6 +7,21 @@ pub fn apply_overlays(
     width: u32,
     height: u32,
 ) {
+    apply_overlays_scaled(overlays, frame, rgb, width, height, 1)
+}
+
+/// Like [`apply_overlays`], but text glyph scale is multiplied by
+/// `text_scale` (the neural upscale factor) so overlay text keeps
+/// the same size relative to the frame with or without upscale.
+/// Bars/fade are resolution-relative already and unaffected.
+pub fn apply_overlays_scaled(
+    overlays: &[OverlaySpec],
+    frame: f32,
+    rgb: &mut [u8],
+    width: u32,
+    height: u32,
+    text_scale: u32,
+) {
     if overlays.is_empty() || width == 0 || height == 0 || rgb.len() < (width * height * 3) as usize
     {
         return;
@@ -22,7 +37,7 @@ pub fn apply_overlays(
             OverlayKind::Title | OverlayKind::Subtitle => {
                 let env = envelope_alpha(ov, frame);
                 if env > 1e-3 {
-                    draw_text_overlay(ov, env, rgb, width, height);
+                    draw_text_overlay(ov, env, rgb, width, height, text_scale.max(1));
                 }
             }
         }
@@ -77,7 +92,14 @@ fn draw_fade(ov: &OverlaySpec, frame: f32, rgb: &mut [u8], width: u32, height: u
     }
 }
 
-fn draw_text_overlay(ov: &OverlaySpec, env: f32, rgb: &mut [u8], width: u32, height: u32) {
+fn draw_text_overlay(
+    ov: &OverlaySpec,
+    env: f32,
+    rgb: &mut [u8],
+    width: u32,
+    height: u32,
+    text_scale: u32,
+) {
     let lines: Vec<&str> = ov.text.lines().collect();
     if lines.is_empty() {
         return;
@@ -88,7 +110,7 @@ fn draw_text_overlay(ov: &OverlaySpec, env: f32, rgb: &mut [u8], width: u32, hei
         .max()
         .unwrap_or(1)
         .max(1);
-    let mut scale = ov.size.round().clamp(1.0, 8.0) as u32;
+    let mut scale = (ov.size.round().clamp(1.0, 8.0) as u32) * text_scale.max(1);
     let max_box_w = ((width as f32) * 0.90) as u32;
     while scale > 1 && (max_chars as u32 * 6 * scale) + scale * 8 > max_box_w {
         scale -= 1;

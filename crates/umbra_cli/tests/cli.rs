@@ -2081,3 +2081,118 @@ fn step4_neural_cli_flags_work() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn limit_fixes_single_wav_movie_progress_resume_and_report_caps() {
+    let dir = std::env::temp_dir().join(format!("umbra_cli_limit_fixes_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let scene = dir.join("shot.umbra");
+    std::fs::write(
+        &scene,
+        r#"scene "audio_shot" {
+            render { width 64; height 36; samples 2; fps 12; bpm 120; seed 5; }
+            camera main { pos [0, 1.0, 4.0]; target [0, 0.5, 0]; fov 40; }
+            material m { base [0.3, 0.5, 0.8]; roughness 0.4; }
+            part box1 { mesh box 1 1 1; material m; ground true; }
+            light sun { type directional; direction [-0.3, -1.0, -0.4]; power 3; }
+            audio bed { type synth; synth pad; beat 0; duration 1.0; gain 0.8; }
+            environment { color [0.05, 0.05, 0.08]; strength 1.0; }
+        }"#,
+    )
+    .unwrap();
+
+    // Single-render WAV (previously IO003).
+    let wav = dir.join("mix.wav");
+    let (code, v) = run_cli(&[
+        "render",
+        scene.to_str().unwrap(),
+        "-o",
+        wav.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "single wav failed: {v}");
+    assert!(wav.exists() && std::fs::metadata(&wav).unwrap().len() > 44);
+    assert!(v["render"]["audio_lufs"].as_f64().unwrap() > -24.0);
+
+    // Movie: progress on stderr (structured in JSON mode), stdout
+    // stays one report; --resume reuses frames on the second run.
+    let movie = dir.join("film.movie");
+    std::fs::write(
+        &movie,
+        r#"movie "Audio Test" {
+            fps 12; width 64; height 36; samples 2;
+            shot "one" { scene "shot.umbra"; frames 0..5;
+                dialogue "Hero" at 0.1 for 0.4 "Hello!"; }
+        }"#,
+    )
+    .unwrap();
+    let mp4 = dir.join("film.mp4");
+    let run_movie = |extra: &[&str]| {
+        let mut args = vec![
+            "movie",
+            movie.to_str().unwrap(),
+            "-o",
+            mp4.to_str().unwrap(),
+            "--backend",
+            "raster",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let out = Command::new(env!("CARGO_BIN_EXE_umbra"))
+            .args(&args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let json: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("movie stdout not one JSON report: {stdout:?}: {e}"));
+        (out.status.code().unwrap_or(-1), json, stderr)
+    };
+    let (code, v, stderr) = run_movie(&[]);
+    assert_eq!(code, 0, "movie failed: {v} stderr={stderr}");
+    assert_eq!(v["movie"]["total_frames"], 6);
+    assert_eq!(v["movie"]["resumed_frames"], 0);
+    assert!(v["movie"]["audio_lufs"].as_f64().unwrap() > -24.0);
+    let progress_lines: Vec<Value> = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|j: &Value| j["schema"] == "umbra/progress/v1")
+        .collect();
+    assert_eq!(progress_lines.len(), 6, "progress events: {stderr}");
+    assert_eq!(progress_lines[5]["frames_done"], 6);
+
+    let (code, v, stderr) = run_movie(&["--resume"]);
+    assert_eq!(code, 0, "movie resume failed: {v} stderr={stderr}");
+    assert_eq!(v["movie"]["resumed_frames"], 6);
+
+    // Report caps: many overlapping parts stay a small report with
+    // explicit totals instead of hundreds of warnings.
+    let pile = dir.join("pile.umbra");
+    let mut src = String::from(
+        "scene \"pile\" { render { width 64; height 36; samples 1; } \
+         camera main { pos [0, 2, 8]; target [0, 0.5, 0]; fov 40; } \
+         material m { base [0.8,0.8,0.8]; roughness 0.9; } \
+         part \"floor\" { mesh plane 20; material m; }\n",
+    );
+    for i in 0..40 {
+        src.push_str(&format!(
+            "part \"b{i}\" {{ mesh box 1 1 1; material m; pos [{}, 0.5, 0]; }}\n",
+            i as f32 * 0.01
+        ));
+    }
+    src.push_str("light key { type directional; direction [-0.5,-1,-0.5]; power 3; } }");
+    std::fs::write(&pile, src).unwrap();
+    let (code, v) = run_cli(&["check", pile.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0);
+    assert!(v["diagnostics"].as_array().unwrap().len() <= 22);
+    assert!(v["diagnostics_total"].as_u64().unwrap() <= 22);
+    assert_eq!(v["diagnostics_truncated"], 0);
+    let audit = &v["scene"]["audit"];
+    assert!(audit["issues"].as_array().unwrap().len() <= 50);
+    assert!(audit["issues_total"].as_u64().unwrap() > 50);
+    assert!(audit["issues_truncated"].as_u64().unwrap() > 0);
+    assert!(audit["penetration_total"].as_u64().unwrap() > 100);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

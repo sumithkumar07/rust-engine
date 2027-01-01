@@ -6,8 +6,9 @@ pub mod assets;
 pub use assets::{asset_dsl, expand_scene_assets, AssetParams, ASSET_PRESETS};
 pub mod movie;
 pub use movie::{
-    parse_movie, render_movie, render_movie_dsl, DialogueLine, Movie, MovieDsl, MovieOutput, Shot,
-    ShotOutput, MOVIE_MANIFEST_SCHEMA,
+    parse_movie, render_movie, render_movie_dsl, render_movie_dsl_with_options,
+    render_movie_with_options, DialogueLine, Movie, MovieDsl, MovieOutput, MovieProgress,
+    MovieProgressCallback, MovieRenderOptions, Shot, ShotOutput, MOVIE_MANIFEST_SCHEMA,
 };
 pub mod overlay;
 
@@ -26,7 +27,9 @@ pub use umbra_render::{
     RenderError, SoftRasterBackend,
 };
 pub use umbra_scene::{
-    audit::{analyze_framebuffer_quality, audit_scene, RenderQualityAudit, SpatialAudit},
+    audit::{
+        analyze_framebuffer_quality, audit_scene, RenderQualityAudit, SpatialAudit, SpatialIssue,
+    },
     compile, evaluate_at_frame, validate, CompiledScene, Light, LightKind, Material,
     RenderSettings, SceneGraph, SceneStats, Texture, Tonemap,
 };
@@ -543,6 +546,157 @@ pub fn render_to_png(
     Ok((out, sha))
 }
 
+/// Render only a scene's audio timeline to a WAV file (single-render
+/// `-o mix.wav`): mixes the full scene duration — from `opts.frame`
+/// (default 0) through the last audio track / animation keyframe /
+/// overlay — loudness-normalized like sequence audio. No image is
+/// rendered. A scene with no audio tracks still writes a valid
+/// (silent) WAV of the scene duration.
+pub fn render_audio(
+    source: &str,
+    opts: &SceneOptions,
+    render_opts: &RenderOptions,
+    out_path: &Path,
+) -> Result<FrameSequenceOutput, UmbraError> {
+    let (mut graph, mut diags) = build_sequence_graph(source, opts, render_opts)?;
+    let start_frame = opts.frame.unwrap_or(0.0).max(0.0);
+    evaluate_at_frame(&mut graph, start_frame);
+    let compiled = compile(&graph).map_err(|errs| {
+        diags.extend(errs);
+        UmbraError::Validation {
+            diagnostics: diags.clone(),
+            scene: None,
+            render: None,
+        }
+    })?;
+    let fps = compiled.render.fps.clamp(1, 120);
+    // Full scene duration: last audio end, animation keyframe, or
+    // overlay end, whichever is latest (at least one second).
+    let mut end_frame = start_frame + fps as f32;
+    for tr in &compiled.audio_tracks {
+        let dur = if tr.duration_sec > 0.0 {
+            tr.duration_sec
+        } else {
+            1.0
+        };
+        end_frame = end_frame.max(tr.start_frame + dur * fps as f32);
+    }
+    for anim in &graph.animations {
+        let mut last = |frames: &[(f32, umbra_math::Vec3)]| {
+            for (f, _) in frames {
+                end_frame = end_frame.max(*f);
+            }
+        };
+        last(&anim.pos);
+        last(&anim.rot);
+        last(&anim.scale);
+        last(&anim.cam_target);
+        last(&anim.color);
+        last(&anim.base);
+        last(&anim.emission);
+        for frames in [
+            &anim.fov,
+            &anim.power,
+            &anim.emission_strength,
+            &anim.roughness,
+            &anim.metallic,
+            &anim.opacity,
+        ] {
+            for (f, _) in frames {
+                end_frame = end_frame.max(*f);
+            }
+        }
+        for frames in anim.morphs.values() {
+            for (f, _) in frames {
+                end_frame = end_frame.max(*f);
+            }
+        }
+    }
+    for ov in &compiled.overlays {
+        if ov.end_frame < 500_000.0 {
+            end_frame = end_frame.max(ov.end_frame);
+        }
+    }
+    let start_u = start_frame.floor().max(0.0) as u32;
+    let end_u = (end_frame.ceil() as u32).max(start_u);
+    let aspect = compiled.render.width as f32 / compiled.render.height.max(1) as f32;
+    let audit = audit_scene(&compiled, aspect);
+    diags.extend(audit_warning_diagnostics(&audit));
+    let cam_name = active_camera_name(&graph);
+    let first = CheckReport {
+        compiled: compiled.clone(),
+        camera_name: cam_name,
+        diagnostics: diags.clone(),
+        audit,
+    };
+    let total_t0 = Instant::now();
+    let mixed = mix_scene_audio(
+        &compiled.audio_tracks,
+        start_u,
+        end_u,
+        fps,
+        compiled.render.bpm,
+        compiled.render.seed,
+        &mut diags,
+        Some(&first),
+    )?;
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                diags.push(Diagnostic::error(
+                    "IO002",
+                    format!("cannot create output directory: {e}"),
+                    Span::default(),
+                ));
+                UmbraError::Io {
+                    diagnostics: diags.clone(),
+                    scene: Some(Box::new(first.clone())),
+                }
+            })?;
+        }
+    }
+    umbra_io::write_wav_pcm16(
+        &out_path.to_string_lossy(),
+        mixed.sample_rate,
+        &mixed.samples,
+    )
+    .map_err(|e| {
+        diags.push(Diagnostic::error("IO003", e.to_string(), Span::default()));
+        UmbraError::Io {
+            diagnostics: diags.clone(),
+            scene: Some(Box::new(first.clone())),
+        }
+    })?;
+    let sha = std::fs::read(out_path)
+        .map(|b| sha256_hex(&b))
+        .unwrap_or_default();
+    Ok(FrameSequenceOutput {
+        first_scene: first,
+        frames: Vec::new(),
+        diagnostics: diags,
+        total_rays: 0,
+        total_duration_ms: total_t0.elapsed().as_millis() as u64,
+        width: compiled.render.width,
+        height: compiled.render.height,
+        samples: compiled.render.samples,
+        seed: compiled.render.seed,
+        tonemap: compiled.render.tonemap,
+        exposure: compiled.render.exposure,
+        shutter: compiled.render.shutter,
+        fps,
+        denoise: compiled.render.denoise,
+        neural: compiled.render.neural,
+        upscale: compiled.render.upscale,
+        backend: "cpu",
+        video_output: None,
+        video_sha256: None,
+        audio_output: Some(out_path.to_path_buf()),
+        audio_sha256: Some(sha),
+        audio_lufs: Some(mixed.integrated_lufs),
+        audio_peak_db: Some(mixed.peak_dbfs),
+    })
+}
+
 pub fn sample_storyboard_frames(start: u32, end: u32, count: u32) -> Vec<u32> {
     if start > end || count == 0 {
         return Vec::new();
@@ -608,6 +762,21 @@ pub fn render_frames(
     render_opts: &RenderOptions,
     frames: RangeInclusive<u32>,
     base_out: &Path,
+) -> Result<FrameSequenceOutput, UmbraError> {
+    render_frames_with_progress(source, opts, render_opts, frames, base_out, None)
+}
+
+/// `render_frames` with a per-frame progress callback
+/// `(scene_frame, done_in_range, total_in_range)`, called after each
+/// frame file is written. Used by the movie pipeline so long renders
+/// report progress instead of going silent.
+pub(crate) fn render_frames_with_progress(
+    source: &str,
+    opts: &SceneOptions,
+    render_opts: &RenderOptions,
+    frames: RangeInclusive<u32>,
+    base_out: &Path,
+    mut progress: Option<&mut dyn FnMut(u32, usize, usize)>,
 ) -> Result<FrameSequenceOutput, UmbraError> {
     if frames.is_empty() {
         return Err(UmbraError::Usage {
@@ -770,7 +939,8 @@ pub fn render_frames(
     #[cfg(not(feature = "gpu"))]
     let mut gpu_session = ();
 
-    for f in frames {
+    let range_total = (end_frame.saturating_sub(start_frame) + 1) as usize;
+    for (range_idx, f) in frames.enumerate() {
         let (compiled, audit, fb, bname, frame_ms) = compile_and_render_step(
             &mut graph,
             f as f32,
@@ -843,6 +1013,9 @@ pub fn render_frames(
             rays: fb.rays,
             duration_ms: frame_ms,
         });
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(f, range_idx + 1, range_total);
+        }
     }
 
     let (video_output, video_sha256, audio_lufs, audio_peak_db) = if let Some(tmp_dir) = mp4_tmp_dir
@@ -1033,13 +1206,40 @@ fn mix_scene_audio(
         .saturating_add(1)
         .max(1);
     let duration_sec = (frame_count as f32) / (fps.max(1) as f32);
+    let clips = scene_audio_clips(tracks, start_frame, fps, bpm, seed, 0.0, None, diags, first)?;
+    umbra_io::mix_audio_timeline(duration_sec, -16.0, &clips).map_err(|e| {
+        diags.push(Diagnostic::error("IO003", e.to_string(), Span::default()));
+        UmbraError::Io {
+            diagnostics: diags.clone(),
+            scene: first.cloned().map(Box::new),
+        }
+    })
+}
+
+/// Build mixer clips for a scene's `audio` tracks, offset by
+/// `offset_sec` on the destination timeline (movie shot placement).
+/// `max_end_sec` caps clip ends (a shot's audio must not bleed into
+/// the next shot). Shared by sequence WAV/MP4 audio and the movie
+/// pipeline so scene audio is never silently dropped.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scene_audio_clips(
+    tracks: &[umbra_scene::AudioTrack],
+    start_frame: u32,
+    fps: u32,
+    bpm: f32,
+    seed: u64,
+    offset_sec: f32,
+    max_end_sec: Option<f32>,
+    diags: &mut Vec<Diagnostic>,
+    first: Option<&CheckReport>,
+) -> Result<Vec<umbra_io::AudioClipSpec>, UmbraError> {
     let mut clips = Vec::with_capacity(tracks.len());
     let _ = bpm;
 
     for (idx, tr) in tracks.iter().enumerate() {
-        let offset_sec = (tr.start_frame - start_frame as f32) / (fps.max(1) as f32);
-        let clip_start_sec = offset_sec.max(0.0);
-        let trim_front_sec = (-offset_sec).max(0.0);
+        let rel_sec = (tr.start_frame - start_frame as f32) / (fps.max(1) as f32);
+        let clip_start_sec = rel_sec.max(0.0);
+        let trim_front_sec = (-rel_sec).max(0.0);
 
         let (source, eff_duration) = match tr.kind {
             umbra_scene::AudioTrackKind::Clip => {
@@ -1100,10 +1300,20 @@ fn mix_scene_audio(
             }
         };
 
+        let start_sec = offset_sec + clip_start_sec;
+        let duration_sec = match max_end_sec {
+            // eff_duration 0 means "play the whole clip"; cap it too.
+            Some(cap) if eff_duration > 0.0 => eff_duration.min((cap - start_sec).max(0.0)),
+            Some(cap) => (cap - start_sec).max(0.0),
+            None => eff_duration,
+        };
+        if max_end_sec.is_some() && duration_sec <= 1e-4 {
+            continue;
+        }
         clips.push(umbra_io::AudioClipSpec {
             name: tr.name.clone(),
-            start_sec: clip_start_sec,
-            duration_sec: eff_duration,
+            start_sec,
+            duration_sec,
             gain: tr.gain,
             pan: tr.pan,
             fade_in_sec: tr.fade_in_sec,
@@ -1112,13 +1322,7 @@ fn mix_scene_audio(
         });
     }
 
-    umbra_io::mix_audio_timeline(duration_sec, -16.0, &clips).map_err(|e| {
-        diags.push(Diagnostic::error("IO003", e.to_string(), Span::default()));
-        UmbraError::Io {
-            diagnostics: diags.clone(),
-            scene: first.cloned().map(Box::new),
-        }
-    })
+    Ok(clips)
 }
 
 pub fn render_storyboard(
@@ -1307,6 +1511,22 @@ fn build_sequence_graph(
     let (mut graph, mut diags) = umbra_scene::build_from_document_with_loader(&doc, Some(&loader));
     apply_render_options(render_opts, &mut graph);
     diags.extend(validate(&graph));
+    // Neural spp guidance (limit test): below ~16 spp the embedded
+    // net keeps detail but leaves grain / lifted blacks on dense,
+    // dark, unseen scenes. Warn once per render call; not an error.
+    if graph.render.neural && graph.render.samples < 16 {
+        diags.push(
+            Diagnostic::warning(
+                "RND006",
+                format!(
+                    "neural denoising at {} spp is below the recommended 16 spp for dense scenes; expect residual grain and lifted blacks",
+                    graph.render.samples
+                ),
+                Span::default(),
+            )
+            .with_hint("raise --samples to 16+ for dense/dark scenes, or accept grain at preview spp"),
+        );
+    }
     if !opts.force && diags.iter().any(|d| d.severity == Severity::Error) {
         return Err(UmbraError::Validation {
             diagnostics: diags,
@@ -1794,7 +2014,32 @@ fn render_compiled_step(
             });
         }
     }
-    overlay::apply_overlays(&compiled.overlays, frame, &mut fb.rgb, fb.width, fb.height);
+    // Overlay text is sized relative to the traced frame: under
+    // neural 2x upscale the output is twice the trace resolution, so
+    // scale glyphs by the upscale factor or text reads half-size
+    // compared with the same scene rendered at trace resolution.
+    let overlay_scale = if use_2x
+        || (backend_choice == Backend::Gpu
+            && compiled.render.neural
+            && compiled.render.upscale == 2
+            && gpu_available
+            && out_w >= 16
+            && out_h >= 16
+            && out_w % 2 == 0
+            && out_h % 2 == 0)
+    {
+        2
+    } else {
+        1
+    };
+    overlay::apply_overlays_scaled(
+        &compiled.overlays,
+        frame,
+        &mut fb.rgb,
+        fb.width,
+        fb.height,
+        overlay_scale,
+    );
     let frame_ms = ft0.elapsed().as_millis() as u64;
     Ok((compiled, audit, fb, backend_name, frame_ms))
 }
@@ -2361,13 +2606,63 @@ fn audit_warning_diagnostics(audit: &SpatialAudit) -> Vec<Diagnostic> {
             Span::default(),
         ));
     }
+    // Penetration warnings: deduplicate, drop intentional intra-asset
+    // contact (asset parts are named `<instance>__<part>`; a cottage
+    // door seated in its own wall is not a finding), then cap the
+    // list at the deepest few plus one summary. Assembled scenes
+    // otherwise emit hundreds of SCN008s that bury real warnings.
+    // The audit itself (and the strict gate, which reads it
+    // directly) is unchanged — this only shapes non-strict reports.
+    const MAX_PENETRATION_WARNINGS: usize = 20;
+    let mut penetrations: Vec<&umbra_scene::audit::SpatialIssue> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut intra_asset = 0usize;
     for iss in &audit.issues {
-        if iss.kind == "penetration" || iss.kind == "audit_truncated" {
+        if iss.kind == "audit_truncated" {
             warns.push(
                 Diagnostic::warning("SCN008", iss.message.clone(), Span::default())
                     .with_hint(iss.hint.clone()),
             );
+        } else if iss.kind == "penetration" {
+            if iss.parts.len() == 2 {
+                let a = iss.parts[0].split_once("__").map(|(p, _)| p);
+                let b = iss.parts[1].split_once("__").map(|(p, _)| p);
+                if a.is_some() && a == b {
+                    intra_asset += 1;
+                    continue;
+                }
+            }
+            if seen.insert(iss.message.clone()) {
+                penetrations.push(iss);
+            }
         }
+    }
+    penetrations.sort_by(|a, b| {
+        b.value
+            .partial_cmp(&a.value)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    let total = penetrations.len();
+    for iss in penetrations.iter().take(MAX_PENETRATION_WARNINGS) {
+        warns.push(
+            Diagnostic::warning("SCN008", iss.message.clone(), Span::default())
+                .with_hint(iss.hint.clone()),
+        );
+    }
+    if total > MAX_PENETRATION_WARNINGS {
+        let deepest = penetrations.first().map(|i| i.value).unwrap_or(0.0);
+        warns.push(
+            Diagnostic::warning(
+                "SCN008",
+                format!(
+                    "penetration summary: {total} interpenetrating part pairs (deepest {deepest:.3}m), showing {}; {intra_asset} intentional intra-asset contacts omitted",
+                    total.min(MAX_PENETRATION_WARNINGS)
+                ),
+                Span::default(),
+            )
+            .with_hint("full pair list is in scene.audit.issues (capped in JSON reports); strict mode rejects penetration deeper than 0.1m"),
+        );
     }
     warns
 }

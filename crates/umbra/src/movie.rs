@@ -14,10 +14,12 @@
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::{
-    check, render_frames, Diagnostic, FrameEntry, RenderOptions, SceneOptions, Span, UmbraError,
+    check, render_frames_with_progress, scene_audio_clips, Diagnostic, FrameEntry, RenderOptions,
+    SceneOptions, Span, UmbraError,
 };
 
 /// Manifest schema identifier written by [`render_movie`].
@@ -247,6 +249,48 @@ pub struct ShotOutput {
     pub frames: Vec<FrameEntry>,
     pub backend: &'static str,
     pub duration_ms: u64,
+    /// Frames reused from a previous render (`--resume`); their
+    /// `rays`/`duration_ms` are 0 and hashes are of the existing files.
+    pub resumed_frames: u64,
+}
+
+/// Progress event emitted after each movie frame is written (or
+/// reused under resume), so long renders never go silent.
+#[derive(Clone, Debug)]
+pub struct MovieProgress {
+    pub shot_index: usize,
+    pub shot_name: String,
+    /// Scene frame number just completed.
+    pub scene_frame: u32,
+    /// Global frames completed so far (1-based count).
+    pub frames_done: u64,
+    pub total_frames: u64,
+    pub elapsed_ms: u64,
+    pub resumed: bool,
+}
+
+/// Movie progress callback (see [`MovieProgress`]).
+pub type MovieProgressCallback = Arc<dyn Fn(&MovieProgress) + Send + Sync>;
+
+/// Options for [`render_movie_with_options`] /
+/// [`render_movie_dsl_with_options`].
+#[derive(Clone, Default)]
+pub struct MovieRenderOptions {
+    /// Reuse existing non-empty PNG frames in the output frames
+    /// directory instead of re-rendering them (interrupted renders
+    /// resume where they stopped). Invalid/empty files re-render.
+    pub resume: bool,
+    /// Called after every frame (rendered or resumed).
+    pub progress: Option<MovieProgressCallback>,
+}
+
+impl std::fmt::Debug for MovieRenderOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MovieRenderOptions")
+            .field("resume", &self.resume)
+            .field("progress", &self.progress.as_ref().map(|_| "<callback>"))
+            .finish()
+    }
 }
 
 /// Rendered result for a whole movie.
@@ -261,6 +305,13 @@ pub struct MovieOutput {
     pub dialogue: Vec<DialogueLine>,
     /// Path of the written `manifest.json` (`umbra/movie/v1`).
     pub manifest_path: PathBuf,
+    /// Frames reused under resume (0 for a fresh render).
+    pub resumed_frames: u64,
+    /// Mixed movie audio WAV (scene audio + dialogue), when the
+    /// `.movie` pipeline wrote one.
+    pub audio_output: Option<PathBuf>,
+    pub audio_lufs: Option<f32>,
+    pub audio_peak_db: Option<f32>,
 }
 
 fn io_error(message: String) -> UmbraError {
@@ -283,6 +334,25 @@ pub fn render_movie(
     opts: &SceneOptions,
     render_opts: &RenderOptions,
     out_dir: &Path,
+) -> Result<MovieOutput, UmbraError> {
+    render_movie_with_options(
+        movie,
+        opts,
+        render_opts,
+        out_dir,
+        &MovieRenderOptions::default(),
+    )
+}
+
+/// [`render_movie`] with progress reporting and resume: existing
+/// valid PNG frames are reused when `movie_opts.resume` is set, and
+/// `movie_opts.progress` fires after every frame.
+pub fn render_movie_with_options(
+    movie: &Movie,
+    opts: &SceneOptions,
+    render_opts: &RenderOptions,
+    out_dir: &Path,
+    movie_opts: &MovieRenderOptions,
 ) -> Result<MovieOutput, UmbraError> {
     movie.validate()?;
     for shot in &movie.shots {
@@ -307,40 +377,116 @@ pub fn render_movie(
         .map_err(|e| io_error(format!("cannot create {}: {e}", frames_dir.display())))?;
 
     let total_t0 = Instant::now();
+    let total_frames = movie.total_frames();
     let mut shot_outputs = Vec::new();
     let mut global: u64 = 0;
+    let mut total_resumed: u64 = 0;
+    let emit =
+        |shot_index: usize, shot_name: &str, scene_frame: u32, frames_done: u64, resumed: bool| {
+            if let Some(cb) = &movie_opts.progress {
+                cb(&MovieProgress {
+                    shot_index,
+                    shot_name: shot_name.to_string(),
+                    scene_frame,
+                    frames_done,
+                    total_frames,
+                    elapsed_ms: total_t0.elapsed().as_millis() as u64,
+                    resumed,
+                });
+            }
+        };
     for (index, shot) in movie.shots.iter().enumerate() {
         let shot_t0 = Instant::now();
-        let staging = frames_dir.join(format!(".shot{index:02}_{{frame}}.png"));
-        let seq = render_frames(
-            &shot.scene,
-            &shot.scene_options(opts),
-            render_opts,
-            shot.frames.clone(),
-            &staging,
-        )?;
         let first_frame = global;
-        let mut entries = Vec::with_capacity(seq.frames.len());
-        for mut entry in seq.frames {
-            let dest = frames_dir.join(format!("frame_{global:04}.png"));
-            std::fs::rename(&entry.output, &dest).map_err(|e| {
-                io_error(format!(
-                    "cannot move {} to {}: {e}",
-                    entry.output.display(),
-                    dest.display()
-                ))
-            })?;
-            entry.output = dest;
-            entries.push(entry);
-            global += 1;
+        let scene_frames: Vec<u32> = shot.frames.clone().collect();
+        let mut entries: Vec<FrameEntry> = Vec::with_capacity(scene_frames.len());
+        let mut backend: &'static str = "resumed";
+        let mut shot_resumed: u64 = 0;
+        // Walk the shot in segments of resumed vs missing frames so
+        // progress stays in frame order and missing ranges still
+        // render as one sequence (cache/temporal session intact).
+        let mut pos = 0usize;
+        while pos < scene_frames.len() {
+            let dest = frames_dir.join(format!("frame_{:04}.png", first_frame + pos as u64));
+            let reusable = movie_opts.resume && is_valid_png_file(&dest);
+            let mut seg_end = pos + 1;
+            while seg_end < scene_frames.len() {
+                let d = frames_dir.join(format!("frame_{:04}.png", first_frame + seg_end as u64));
+                if (movie_opts.resume && is_valid_png_file(&d)) != reusable {
+                    break;
+                }
+                seg_end += 1;
+            }
+            if reusable {
+                for (off, &scene_frame) in scene_frames[pos..seg_end].iter().enumerate() {
+                    let dest = frames_dir
+                        .join(format!("frame_{:04}.png", first_frame + (pos + off) as u64));
+                    let sha = std::fs::read(&dest)
+                        .map(|b| crate::sha256_hex(&b))
+                        .unwrap_or_default();
+                    entries.push(FrameEntry {
+                        frame: scene_frame,
+                        output: dest,
+                        sha256: sha,
+                        rays: 0,
+                        duration_ms: 0,
+                    });
+                    shot_resumed += 1;
+                    emit(
+                        index,
+                        &shot.name,
+                        scene_frame,
+                        first_frame + (pos + off) as u64 + 1,
+                        true,
+                    );
+                }
+            } else {
+                let staging = frames_dir.join(format!(".shot{index:02}_{{frame}}.png"));
+                let seg_first_global = first_frame + pos as u64;
+                let mut cb = |scene_frame: u32, done: usize, _total: usize| {
+                    emit(
+                        index,
+                        &shot.name,
+                        scene_frame,
+                        seg_first_global + done as u64,
+                        false,
+                    );
+                };
+                let seq = render_frames_with_progress(
+                    &shot.scene,
+                    &shot.scene_options(opts),
+                    render_opts,
+                    scene_frames[pos]..=scene_frames[seg_end - 1],
+                    &staging,
+                    Some(&mut cb),
+                )?;
+                backend = seq.backend;
+                for (off, mut entry) in seq.frames.into_iter().enumerate() {
+                    let dest = frames_dir
+                        .join(format!("frame_{:04}.png", first_frame + (pos + off) as u64));
+                    std::fs::rename(&entry.output, &dest).map_err(|e| {
+                        io_error(format!(
+                            "cannot move {} to {}: {e}",
+                            entry.output.display(),
+                            dest.display()
+                        ))
+                    })?;
+                    entry.output = dest;
+                    entries.push(entry);
+                }
+            }
+            pos = seg_end;
         }
+        global += scene_frames.len() as u64;
+        total_resumed += shot_resumed;
         shot_outputs.push(ShotOutput {
             name: shot.name.clone(),
             camera_note: shot.camera_note.clone(),
             first_frame,
             frames: entries,
-            backend: seq.backend,
+            backend,
             duration_ms: shot_t0.elapsed().as_millis() as u64,
+            resumed_frames: shot_resumed,
         });
     }
 
@@ -353,10 +499,29 @@ pub fn render_movie(
         total_duration_ms: total_t0.elapsed().as_millis() as u64,
         dialogue: movie.dialogue.clone(),
         manifest_path: out_dir.join("manifest.json"),
+        resumed_frames: total_resumed,
+        audio_output: None,
+        audio_lufs: None,
+        audio_peak_db: None,
     };
     std::fs::write(&output.manifest_path, manifest_json(&output))
         .map_err(|e| io_error(format!("cannot write manifest: {e}")))?;
     Ok(output)
+}
+
+/// Resume reuse gate: file exists, is non-empty, and starts with the
+/// PNG signature (a truncated frame from an interrupted render is
+/// re-rendered, never trusted).
+fn is_valid_png_file(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    if f.metadata().map(|m| m.len()).unwrap_or(0) < 33 {
+        return false;
+    }
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && magic == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
 }
 
 fn json_escape(s: &str) -> String {
@@ -393,6 +558,10 @@ fn manifest_json(output: &MovieOutput) -> String {
         "  \"total_duration_ms\": {},\n",
         output.total_duration_ms
     ));
+    s.push_str(&format!(
+        "  \"resumed_frames\": {},\n",
+        output.resumed_frames
+    ));
     s.push_str("  \"shots\": [\n");
     for (i, shot) in output.shots.iter().enumerate() {
         s.push_str("    {\n");
@@ -411,6 +580,10 @@ fn manifest_json(output: &MovieOutput) -> String {
         s.push_str(&format!("      \"frame_count\": {},\n", shot.frames.len()));
         s.push_str(&format!("      \"backend\": \"{}\",\n", shot.backend));
         s.push_str(&format!("      \"duration_ms\": {},\n", shot.duration_ms));
+        s.push_str(&format!(
+            "      \"resumed_frames\": {},\n",
+            shot.resumed_frames
+        ));
         s.push_str("      \"frames\": [\n");
         for (j, frame) in shot.frames.iter().enumerate() {
             let file = frame
@@ -990,6 +1163,103 @@ fn parse_wav_pcm16(bytes: &[u8]) -> Option<(u32, Vec<f32>)> {
     None
 }
 
+/// Mix the full movie audio timeline to a stereo WAV: every shot's
+/// scene `audio` tracks (offset to the shot, capped at the shot end)
+/// plus dialogue (user WAVs / placeholder tones), loudness-normalized
+/// together to -16 LUFS. Scene audio is never silently dropped.
+fn write_movie_audio(
+    movie: &Movie,
+    opts: &SceneOptions,
+    base_dir: &Path,
+    wav_path: &Path,
+) -> Result<(f32, f32), UmbraError> {
+    let mut clips: Vec<umbra_io::AudioClipSpec> = Vec::new();
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    let fps = movie.fps.max(1);
+    let mut shot_start_frame: u64 = 0;
+    for shot in &movie.shots {
+        let shot_offset = shot_start_frame as f32 / fps as f32;
+        let shot_end = (shot_start_frame + shot.frame_count()) as f32 / fps as f32;
+        let report = check(&shot.scene, &shot.scene_options(opts))?;
+        if !report.compiled.audio_tracks.is_empty() {
+            let mut shot_clips = scene_audio_clips(
+                &report.compiled.audio_tracks,
+                *shot.frames.start(),
+                fps,
+                report.compiled.render.bpm,
+                report.compiled.render.seed,
+                shot_offset,
+                Some(shot_end),
+                &mut diags,
+                Some(&report),
+            )?;
+            clips.append(&mut shot_clips);
+        }
+        shot_start_frame += shot.frame_count();
+    }
+    for d in &movie.dialogue {
+        let samples: Vec<[f32; 2]> = if let Some(rel) = &d.audio {
+            if rel.contains("..") || Path::new(rel).is_absolute() {
+                return Err(io_error(format!(
+                    "dialogue audio path '{rel}' must stay inside the movie directory"
+                )));
+            }
+            umbra_io::read_wav_stereo_48k(&base_dir.join(rel).to_string_lossy())
+                .map_err(|e| io_error(format!("cannot read dialogue audio '{rel}': {e}")))?
+        } else {
+            // Placeholder: gentle two-tone blip, pitch keyed by speaker.
+            let hash: u32 = d
+                .speaker
+                .bytes()
+                .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
+            let freq = 220.0 + f64::from(hash % 220);
+            let len = (d.duration_seconds * 48_000.0) as usize;
+            (0..len)
+                .map(|i| {
+                    let t = i as f64 / 48_000.0;
+                    let env = ((i as f64 / len.max(1) as f64) * std::f64::consts::PI).sin();
+                    let f = if (t * 3.0) as u32 % 2 == 0 {
+                        freq
+                    } else {
+                        freq * 1.25
+                    };
+                    let v = (0.16 * env * (2.0 * std::f64::consts::PI * f * t).sin()) as f32;
+                    [v, v]
+                })
+                .collect()
+        };
+        clips.push(umbra_io::AudioClipSpec {
+            name: format!("dialogue:{}", d.speaker),
+            start_sec: d.start_seconds as f32,
+            duration_sec: d.duration_seconds as f32,
+            gain: 1.0,
+            pan: 0.0,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+            source: umbra_io::AudioSource::WavSamples(samples),
+        });
+    }
+    let duration = movie.duration_seconds().max(0.1) as f32;
+    let mixed = umbra_io::mix_audio_timeline(duration, -16.0, &clips)
+        .map_err(|e| io_error(format!("movie audio mix failed: {e}")))?;
+    umbra_io::write_wav_pcm16(
+        &wav_path.to_string_lossy(),
+        mixed.sample_rate,
+        &mixed.samples,
+    )
+    .map_err(|e| io_error(format!("cannot write movie audio: {e}")))?;
+    Ok((mixed.integrated_lufs, mixed.peak_dbfs))
+}
+
+/// PNG height from the IHDR header (for subtitle font scaling).
+fn png_height(path: &Path) -> Option<u32> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    Some(u32::from_be_bytes(bytes[20..24].try_into().ok()?))
+}
+
 /// Render a `.movie` file end-to-end: frames via [`render_movie`], sidecar
 /// `.srt` + dialogue `.wav` beside the output, then ffmpeg assembles the
 /// MP4 with burned-in subtitles and the audio track muxed. Returns the
@@ -999,6 +1269,23 @@ pub fn render_movie_dsl(
     out_mp4: &Path,
     opts: &SceneOptions,
     render_opts: &RenderOptions,
+) -> Result<MovieOutput, UmbraError> {
+    render_movie_dsl_with_options(
+        movie_path,
+        out_mp4,
+        opts,
+        render_opts,
+        &MovieRenderOptions::default(),
+    )
+}
+
+/// [`render_movie_dsl`] with progress reporting and resume.
+pub fn render_movie_dsl_with_options(
+    movie_path: &Path,
+    out_mp4: &Path,
+    opts: &SceneOptions,
+    render_opts: &RenderOptions,
+    movie_opts: &MovieRenderOptions,
 ) -> Result<MovieOutput, UmbraError> {
     let base_dir = movie_path
         .parent()
@@ -1028,13 +1315,15 @@ pub fn render_movie_dsl(
         ro.seed_mode = parsed.seed_mode.unwrap_or_default();
     }
     let work = out_mp4.with_extension("umbra-movie");
-    let output = render_movie(&parsed.movie, opts, &ro, &work)?;
+    let mut output = render_movie_with_options(&parsed.movie, opts, &ro, &work, movie_opts)?;
     let srt_path = out_mp4.with_extension("srt");
     std::fs::write(&srt_path, subtitles_srt(&parsed.movie))
         .map_err(|e| io_error(format!("cannot write subtitles: {e}")))?;
-    let wav_path = work.join("dialogue.wav");
-    std::fs::write(&wav_path, dialogue_wav(&parsed.movie, &base_dir)?)
-        .map_err(|e| io_error(format!("cannot write dialogue audio: {e}")))?;
+    let wav_path = work.join("movie_audio.wav");
+    let (audio_lufs, audio_peak_db) = write_movie_audio(&parsed.movie, opts, &base_dir, &wav_path)?;
+    output.audio_output = Some(wav_path.clone());
+    output.audio_lufs = Some(audio_lufs);
+    output.audio_peak_db = Some(audio_peak_db);
     // Burn subtitles when there is dialogue; escape path for filter syntax.
     let mut cmd = std::process::Command::new("ffmpeg");
     cmd.args([
@@ -1054,10 +1343,15 @@ pub fn render_movie_dsl(
             .replace('\\', "/")
             .replace(':', "\\:")
             .replace('\'', "\\'");
+        // Subtitle size relative to output height (15 at 270p), so
+        // burned dialogue matches overlay text scale at any output
+        // resolution / neural upscale.
+        let out_h = png_height(&work.join("frames/frame_0000.png")).unwrap_or(270);
+        let font_size = ((15.0 * out_h as f32 / 270.0).round() as u32).clamp(10, 64);
         cmd.args([
             "-vf",
             &format!(
-                "subtitles='{srt}':force_style='FontSize=15,PrimaryColour=&HFFFFFF,Outline=1'"
+                "subtitles='{srt}':force_style='FontSize={font_size},PrimaryColour=&HFFFFFF,Outline=1'"
             ),
         ]);
     }

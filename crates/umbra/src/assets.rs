@@ -6,7 +6,11 @@
 //! facade pipeline ([`expand_scene_assets`]) before parsing, so check,
 //! render, export, MCP, and the movie layer all support it. Presets are
 //! deterministic DSL fragments; material/part names are prefixed with the
-//! instance name so several instances never collide. Characters declare a
+//! instance name so several instances never collide. Part names use a
+//! `<instance>__<part>` double-underscore marker so the spatial audit
+//! can recognise intentional intra-asset contact (door seated in a
+//! cottage wall, limbs at character joints) and not warn an asset
+//! against itself. Characters declare a
 //! Phase B `character` rig named after the instance, so
 //! `play "hero" { clip walk; ... }` works immediately.
 
@@ -69,9 +73,9 @@ pub fn asset_dsl(preset: &str, instance: &str, p: &AssetParams) -> Result<String
         "star" => format!(
             "material {n}_glow {{ emission [6.0, 4.2, 1.2]; }}\n\
              group \"{n}\" {{ pos {}; rot [0, {}, 0]; scale {};\n\
-             part \"{n}_core\" {{ mesh sphere 0.22; material {n}_glow; subdiv 1; }}\n\
-             part \"{n}_spike_v\" {{ mesh box 0.07 0.72 0.07; material {n}_glow; }}\n\
-             part \"{n}_spike_h\" {{ mesh box 0.72 0.07 0.07; material {n}_glow; }} }}\n\
+             part \"{n}__core\" {{ mesh sphere 0.22; material {n}_glow; subdiv 1; }}\n\
+             part \"{n}__spike_v\" {{ mesh box 0.07 0.72 0.07; material {n}_glow; }}\n\
+             part \"{n}__spike_h\" {{ mesh box 0.72 0.07 0.07; material {n}_glow; }} }}\n\
              light {n}_light {{ type point; pos {}; color [1.0, 0.8, 0.45]; power 10.0; }}\n",
             v3(p.pos), f(p.rot_y_deg), v3([p.scale, p.scale, p.scale]),
             v3([p.pos[0], p.pos[1] + 0.3 * p.scale, p.pos[2] + 0.4])
@@ -80,9 +84,9 @@ pub fn asset_dsl(preset: &str, instance: &str, p: &AssetParams) -> Result<String
             "material {n}_trunk {{ base [0.25, 0.16, 0.10]; roughness 0.9; }}\n\
              material {n}_leaf {{ base {}; roughness 0.9; }}\n\
              group \"{n}\" {{ pos {}; rot [0, {}, 0]; scale {};\n\
-             part \"{n}_trunk_p\" {{ mesh cylinder 0.09 0.8; material {n}_trunk; pos [0, 0.4, 0]; }}\n\
-             part \"{n}_cone1\" {{ mesh cone 0.62 1.5; material {n}_leaf; pos [0, 1.35, 0]; }}\n\
-             part \"{n}_cone2\" {{ mesh cone 0.45 1.1; material {n}_leaf; pos [0, 2.0, 0]; }} }}\n",
+             part \"{n}__trunk_p\" {{ mesh cylinder 0.09 0.8; material {n}_trunk; pos [0, 0.4, 0]; }}\n\
+             part \"{n}__cone1\" {{ mesh cone 0.62 1.5; material {n}_leaf; pos [0, 1.35, 0]; }}\n\
+             part \"{n}__cone2\" {{ mesh cone 0.45 1.1; material {n}_leaf; pos [0, 2.0, 0]; }} }}\n",
             v3(main), v3(p.pos), f(p.rot_y_deg), v3([p.scale, p.scale, p.scale])
         ),
         "cottage" => format!(
@@ -91,20 +95,20 @@ pub fn asset_dsl(preset: &str, instance: &str, p: &AssetParams) -> Result<String
              material {n}_door {{ base [0.30, 0.18, 0.10]; roughness 0.9; }}\n\
              material {n}_window {{ emission [2.4, 1.7, 0.8]; }}\n\
              group \"{n}\" {{ pos {}; rot [0, {}, 0]; scale {};\n\
-             part \"{n}_body\" {{ mesh box 1.8 1.3 1.5; material {n}_wall; pos [0, 0.65, 0]; }}\n\
-             part \"{n}_roof_p\" {{ mesh cone 1.55 0.85; material {n}_roof; pos [0, 1.72, 0]; rot [0, 45, 0]; scale [1, 1, 0.82]; }}\n\
-             part \"{n}_door_p\" {{ mesh box 0.42 0.85 0.06; material {n}_door; pos [-0.35, 0.43, 0.76]; }}\n\
-             part \"{n}_win_p\" {{ mesh box 0.45 0.45 0.06; material {n}_window; pos [0.45, 0.8, 0.76]; }}\n\
-             part \"{n}_chimney\" {{ mesh box 0.28 0.7 0.28; material {n}_door; pos [0.55, 1.95, -0.3]; }} }}\n",
+             part \"{n}__body\" {{ mesh box 1.8 1.3 1.5; material {n}_wall; pos [0, 0.65, 0]; }}\n\
+             part \"{n}__roof_p\" {{ mesh cone 1.55 0.85; material {n}_roof; pos [0, 1.72, 0]; rot [0, 45, 0]; scale [1, 1, 0.82]; }}\n\
+             part \"{n}__door_p\" {{ mesh box 0.42 0.85 0.06; material {n}_door; pos [-0.35, 0.43, 0.76]; }}\n\
+             part \"{n}__win_p\" {{ mesh box 0.45 0.45 0.06; material {n}_window; pos [0.45, 0.8, 0.76]; }}\n\
+             part \"{n}__chimney\" {{ mesh box 0.28 0.7 0.28; material {n}_door; pos [0.55, 1.95, -0.3]; }} }}\n",
             v3(main), v3(p.pos), f(p.rot_y_deg), v3([p.scale, p.scale, p.scale])
         ),
         "lamp" => format!(
             "material {n}_post {{ base [0.16, 0.16, 0.18]; metallic 0.7; roughness 0.45; }}\n\
              material {n}_bulb {{ emission [3.2, 2.4, 1.3]; }}\n\
              group \"{n}\" {{ pos {}; rot [0, {}, 0]; scale {};\n\
-             part \"{n}_pole\" {{ mesh cylinder 0.045 1.9; material {n}_post; pos [0, 0.95, 0]; }}\n\
-             part \"{n}_head\" {{ mesh sphere 0.17; material {n}_bulb; pos [0, 2.0, 0]; }}\n\
-             part \"{n}_cap\" {{ mesh cone 0.3 0.25; material {n}_post; pos [0, 2.22, 0]; }} }}\n\
+             part \"{n}__pole\" {{ mesh cylinder 0.045 1.9; material {n}_post; pos [0, 0.95, 0]; }}\n\
+             part \"{n}__head\" {{ mesh sphere 0.17; material {n}_bulb; pos [0, 2.0, 0]; }}\n\
+             part \"{n}__cap\" {{ mesh cone 0.3 0.25; material {n}_post; pos [0, 2.22, 0]; }} }}\n\
              light {n}_light {{ type point; pos {}; color [1.0, 0.85, 0.55]; power 12.0; }}\n",
             v3(p.pos), f(p.rot_y_deg), v3([p.scale, p.scale, p.scale]),
             v3([p.pos[0], p.pos[1] + 2.0 * p.scale, p.pos[2] + 0.3])
@@ -112,22 +116,22 @@ pub fn asset_dsl(preset: &str, instance: &str, p: &AssetParams) -> Result<String
         "rock" => format!(
             "material {n}_stone {{ base {}; roughness 0.95; }}\n\
              group \"{n}\" {{ pos {}; rot [0, {}, 0]; scale {};\n\
-             part \"{n}_main\" {{ mesh sphere 0.42; material {n}_stone; pos [0, 0.26, 0]; scale [1.15, 0.72, 0.9]; subdiv 1; }}\n\
-             part \"{n}_small\" {{ mesh sphere 0.24; material {n}_stone; pos [0.42, 0.14, 0.18]; scale [1, 0.7, 1]; subdiv 1; }} }}\n",
+             part \"{n}__main\" {{ mesh sphere 0.42; material {n}_stone; pos [0, 0.26, 0]; scale [1.15, 0.72, 0.9]; subdiv 1; }}\n\
+             part \"{n}__small\" {{ mesh sphere 0.24; material {n}_stone; pos [0.42, 0.14, 0.18]; scale [1, 0.7, 1]; subdiv 1; }} }}\n",
             v3(main), v3(p.pos), f(p.rot_y_deg), v3([p.scale, p.scale, p.scale])
         ),
         "signpost" => format!(
             "material {n}_wood {{ base [0.38, 0.25, 0.14]; roughness 0.9; }}\n\
              material {n}_board {{ base {}; roughness 0.85; }}\n\
              group \"{n}\" {{ pos {}; rot [0, {}, 0]; scale {};\n\
-             part \"{n}_pole\" {{ mesh cylinder 0.05 1.5; material {n}_wood; pos [0, 0.75, 0]; }}\n\
-             part \"{n}_sign1\" {{ mesh box 0.85 0.2 0.05; material {n}_board; pos [0.28, 1.32, 0]; rot [0, 0, -4]; }}\n\
-             part \"{n}_sign2\" {{ mesh box 0.7 0.2 0.05; material {n}_wood; pos [-0.22, 1.02, 0]; rot [0, 0, 5]; }} }}\n",
+             part \"{n}__pole\" {{ mesh cylinder 0.05 1.5; material {n}_wood; pos [0, 0.75, 0]; }}\n\
+             part \"{n}__sign1\" {{ mesh box 0.85 0.2 0.05; material {n}_board; pos [0.28, 1.32, 0]; rot [0, 0, -4]; }}\n\
+             part \"{n}__sign2\" {{ mesh box 0.7 0.2 0.05; material {n}_wood; pos [-0.22, 1.02, 0]; rot [0, 0, 5]; }} }}\n",
             v3(main), v3(p.pos), f(p.rot_y_deg), v3([p.scale, p.scale, p.scale])
         ),
         "set_day" => format!(
             "material {n}_ground {{ base {}; roughness 0.95; }}\n\
-             part \"{n}_ground_p\" {{ mesh plane 40; material {n}_ground; pos {}; }}\n\
+             part \"{n}__ground_p\" {{ mesh plane 40; material {n}_ground; pos {}; }}\n\
              light {n}_sun {{ type directional; direction [0.45, -1.0, -0.35]; color [1.0, 0.95, 0.85]; power 3.2; }}\n\
              light {n}_fill {{ type directional; direction [-0.6, -0.4, 0.8]; color [0.55, 0.65, 0.85]; power 0.7; }}\n\
              environment {{ color [0.35, 0.55, 0.85]; strength 0.55; }}\n",
@@ -136,11 +140,11 @@ pub fn asset_dsl(preset: &str, instance: &str, p: &AssetParams) -> Result<String
         "set_night" => format!(
             "material {n}_ground {{ base {}; roughness 0.95; }}\n\
              material {n}_moon {{ emission [1.6, 1.7, 1.9]; }}\n\
-             part \"{n}_ground_p\" {{ mesh plane 40; material {n}_ground; pos {}; }}\n\
-             part \"{n}_moon_p\" {{ mesh sphere 0.7; material {n}_moon; pos [-3.6, 3.8, -7]; }}\n\
-             part \"{n}_star1\" {{ mesh sphere 0.05; material {n}_moon; pos [-1.6, 3.3, -6]; }}\n\
-             part \"{n}_star2\" {{ mesh sphere 0.04; material {n}_moon; pos [0.8, 3.9, -6]; }}\n\
-             part \"{n}_star3\" {{ mesh sphere 0.05; material {n}_moon; pos [2.8, 3.2, -6]; }}\n\
+             part \"{n}__ground_p\" {{ mesh plane 40; material {n}_ground; pos {}; }}\n\
+             part \"{n}__moon_p\" {{ mesh sphere 0.7; material {n}_moon; pos [-3.6, 3.8, -7]; }}\n\
+             part \"{n}__star1\" {{ mesh sphere 0.05; material {n}_moon; pos [-1.6, 3.3, -6]; }}\n\
+             part \"{n}__star2\" {{ mesh sphere 0.04; material {n}_moon; pos [0.8, 3.9, -6]; }}\n\
+             part \"{n}__star3\" {{ mesh sphere 0.05; material {n}_moon; pos [2.8, 3.2, -6]; }}\n\
              light {n}_moonlight {{ type directional; direction [0.4, -1.0, -0.3]; color [0.75, 0.85, 1.0]; power 2.2; }}\n\
              environment {{ color [0.015, 0.025, 0.06]; strength 1.0; }}\n",
             v3(p.color.unwrap_or([0.10, 0.22, 0.16])), v3(p.pos)
@@ -170,21 +174,21 @@ fn character_dsl(kind: &str, n: &str, p: &AssetParams, main: [f32; 3]) -> String
     let h = height * p.scale;
     let head = if kind == "alien" {
         format!(
-            "part \"{n}_head\" {{ mesh sphere 0.34; material {n}_main; attach \"{n}.head\"; pos [0, 0.26, 0]; scale [1, 1.12, 0.95]; subdiv 1; }}\n\
-             part \"{n}_eye_l\" {{ mesh sphere 0.085; material {n}_eye; attach \"{n}.head\"; pos [-0.15, 0.3, 0.29]; scale [1, 1.5, 0.6]; }}\n\
-             part \"{n}_eye_r\" {{ mesh sphere 0.085; material {n}_eye; attach \"{n}.head\"; pos [0.15, 0.3, 0.29]; scale [1, 1.5, 0.6]; }}\n\
-             part \"{n}_ant_l\" {{ mesh cylinder 0.018 0.34; material {n}_main; attach \"{n}.head\"; pos [-0.16, 0.72, 0]; rot [0, 0, 18]; }}\n\
-             part \"{n}_ant_r\" {{ mesh cylinder 0.018 0.34; material {n}_main; attach \"{n}.head\"; pos [0.16, 0.72, 0]; rot [0, 0, -18]; }}\n\
-             part \"{n}_ant_tip_l\" {{ mesh sphere 0.05; material {n}_glow; attach \"{n}.head\"; pos [-0.21, 0.88, 0]; }}\n\
-             part \"{n}_ant_tip_r\" {{ mesh sphere 0.05; material {n}_glow; attach \"{n}.head\"; pos [0.21, 0.88, 0]; }}\n"
+            "part \"{n}__head\" {{ mesh sphere 0.34; material {n}_main; attach \"{n}.head\"; pos [0, 0.26, 0]; scale [1, 1.12, 0.95]; subdiv 1; }}\n\
+             part \"{n}__eye_l\" {{ mesh sphere 0.085; material {n}_eye; attach \"{n}.head\"; pos [-0.15, 0.3, 0.29]; scale [1, 1.5, 0.6]; }}\n\
+             part \"{n}__eye_r\" {{ mesh sphere 0.085; material {n}_eye; attach \"{n}.head\"; pos [0.15, 0.3, 0.29]; scale [1, 1.5, 0.6]; }}\n\
+             part \"{n}__ant_l\" {{ mesh cylinder 0.018 0.34; material {n}_main; attach \"{n}.head\"; pos [-0.16, 0.72, 0]; rot [0, 0, 18]; }}\n\
+             part \"{n}__ant_r\" {{ mesh cylinder 0.018 0.34; material {n}_main; attach \"{n}.head\"; pos [0.16, 0.72, 0]; rot [0, 0, -18]; }}\n\
+             part \"{n}__ant_tip_l\" {{ mesh sphere 0.05; material {n}_glow; attach \"{n}.head\"; pos [-0.21, 0.88, 0]; }}\n\
+             part \"{n}__ant_tip_r\" {{ mesh sphere 0.05; material {n}_glow; attach \"{n}.head\"; pos [0.21, 0.88, 0]; }}\n"
         )
     } else {
         format!(
-            "part \"{n}_head\" {{ mesh box 0.58 0.5 0.5; material {n}_metal; attach \"{n}.head\"; pos [0, 0.16, 0]; }}\n\
-             part \"{n}_eye_l\" {{ mesh sphere 0.07; material {n}_eye; attach \"{n}.head\"; pos [-0.14, 0.2, 0.26]; }}\n\
-             part \"{n}_eye_r\" {{ mesh sphere 0.07; material {n}_eye; attach \"{n}.head\"; pos [0.14, 0.2, 0.26]; }}\n\
-             part \"{n}_antenna\" {{ mesh cylinder 0.025 0.35; material {n}_metal; attach \"{n}.head\"; pos [0, 0.55, 0]; }}\n\
-             part \"{n}_antenna_tip\" {{ mesh sphere 0.06; material {n}_glow; attach \"{n}.head\"; pos [0, 0.76, 0]; }}\n"
+            "part \"{n}__head\" {{ mesh box 0.58 0.5 0.5; material {n}_metal; attach \"{n}.head\"; pos [0, 0.16, 0]; }}\n\
+             part \"{n}__eye_l\" {{ mesh sphere 0.07; material {n}_eye; attach \"{n}.head\"; pos [-0.14, 0.2, 0.26]; }}\n\
+             part \"{n}__eye_r\" {{ mesh sphere 0.07; material {n}_eye; attach \"{n}.head\"; pos [0.14, 0.2, 0.26]; }}\n\
+             part \"{n}__antenna\" {{ mesh cylinder 0.025 0.35; material {n}_metal; attach \"{n}.head\"; pos [0, 0.55, 0]; }}\n\
+             part \"{n}__antenna_tip\" {{ mesh sphere 0.06; material {n}_glow; attach \"{n}.head\"; pos [0, 0.76, 0]; }}\n"
         )
     };
     let limb = if kind == "alien" {
@@ -198,19 +202,19 @@ fn character_dsl(kind: &str, n: &str, p: &AssetParams, main: [f32; 3]) -> String
          material {n}_eye {{ emission [0.4, 2.2, 2.6]; }}\n\
          material {n}_glow {{ emission [6.0, 4.2, 1.2]; }}\n\
          character \"{n}\" {{ height {}; leg {}; arm {}; shoulder_width {}; hip_width {}; pos {}; rot [0, {}, 0]; }}\n\
-         part \"{n}_pelvis\" {{ mesh box 0.5 0.3 0.38; material {n}_main; attach \"{n}.hips\"; pos [0, 0.06, 0]; scale {}; }}\n\
-         part \"{n}_body\" {{ mesh box 0.66 0.66 0.46; material {n}_main; attach \"{n}.spine\"; pos [0, 0.32, 0]; scale {}; }}\n\
+         part \"{n}__pelvis\" {{ mesh box 0.5 0.3 0.38; material {n}_main; attach \"{n}.hips\"; pos [0, 0.06, 0]; scale {}; }}\n\
+         part \"{n}__body\" {{ mesh box 0.66 0.66 0.46; material {n}_main; attach \"{n}.spine\"; pos [0, 0.32, 0]; scale {}; }}\n\
          {head}\
-         part \"{n}_upper_arm_l\" {{ mesh box 0.13 0.38 0.15; material {limb}; attach \"{n}.shoulder_l\"; pos [0, -0.18, 0]; }}\n\
-         part \"{n}_forearm_l\" {{ mesh box 0.11 0.32 0.13; material {limb}; attach \"{n}.elbow_l\"; pos [0, -0.15, 0]; }}\n\
-         part \"{n}_upper_arm_r\" {{ mesh box 0.13 0.38 0.15; material {limb}; attach \"{n}.shoulder_r\"; pos [0, -0.18, 0]; }}\n\
-         part \"{n}_forearm_r\" {{ mesh box 0.11 0.32 0.13; material {limb}; attach \"{n}.elbow_r\"; pos [0, -0.15, 0]; }}\n\
-         part \"{n}_thigh_l\" {{ mesh box 0.16 0.42 0.19; material {limb}; attach \"{n}.hip_l\"; pos [0, -0.19, 0]; }}\n\
-         part \"{n}_shin_l\" {{ mesh box 0.14 0.38 0.17; material {limb}; attach \"{n}.knee_l\"; pos [0, -0.18, 0]; }}\n\
-         part \"{n}_foot_l\" {{ mesh box 0.16 0.09 0.28; material {n}_main; attach \"{n}.ankle_l\"; pos [0, -0.04, 0.06]; }}\n\
-         part \"{n}_thigh_r\" {{ mesh box 0.16 0.42 0.19; material {limb}; attach \"{n}.hip_r\"; pos [0, -0.19, 0]; }}\n\
-         part \"{n}_shin_r\" {{ mesh box 0.14 0.38 0.17; material {limb}; attach \"{n}.knee_r\"; pos [0, -0.18, 0]; }}\n\
-         part \"{n}_foot_r\" {{ mesh box 0.16 0.09 0.28; material {n}_main; attach \"{n}.ankle_r\"; pos [0, -0.04, 0.06]; }}\n",
+         part \"{n}__upper_arm_l\" {{ mesh box 0.13 0.38 0.15; material {limb}; attach \"{n}.shoulder_l\"; pos [0, -0.18, 0]; }}\n\
+         part \"{n}__forearm_l\" {{ mesh box 0.11 0.32 0.13; material {limb}; attach \"{n}.elbow_l\"; pos [0, -0.15, 0]; }}\n\
+         part \"{n}__upper_arm_r\" {{ mesh box 0.13 0.38 0.15; material {limb}; attach \"{n}.shoulder_r\"; pos [0, -0.18, 0]; }}\n\
+         part \"{n}__forearm_r\" {{ mesh box 0.11 0.32 0.13; material {limb}; attach \"{n}.elbow_r\"; pos [0, -0.15, 0]; }}\n\
+         part \"{n}__thigh_l\" {{ mesh box 0.16 0.42 0.19; material {limb}; attach \"{n}.hip_l\"; pos [0, -0.19, 0]; }}\n\
+         part \"{n}__shin_l\" {{ mesh box 0.14 0.38 0.17; material {limb}; attach \"{n}.knee_l\"; pos [0, -0.18, 0]; }}\n\
+         part \"{n}__foot_l\" {{ mesh box 0.16 0.09 0.28; material {n}_main; attach \"{n}.ankle_l\"; pos [0, -0.04, 0.06]; }}\n\
+         part \"{n}__thigh_r\" {{ mesh box 0.16 0.42 0.19; material {limb}; attach \"{n}.hip_r\"; pos [0, -0.19, 0]; }}\n\
+         part \"{n}__shin_r\" {{ mesh box 0.14 0.38 0.17; material {limb}; attach \"{n}.knee_r\"; pos [0, -0.18, 0]; }}\n\
+         part \"{n}__foot_r\" {{ mesh box 0.16 0.09 0.28; material {n}_main; attach \"{n}.ankle_r\"; pos [0, -0.04, 0.06]; }}\n",
         v3(main), f(h), f(leg * p.scale), f(arm * p.scale),
         f(shoulder * p.scale), f(hip * p.scale), v3(p.pos), f(p.rot_y_deg),
         v3([p.scale, p.scale, p.scale]), v3([p.scale, p.scale, p.scale])

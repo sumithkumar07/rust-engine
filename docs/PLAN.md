@@ -235,3 +235,12 @@ regression suite (`crates/umbra/tests/visual.rs`); benchmark harness
 (`--example bench`) + docs/BENCHMARKS.md baselines. Measured honestly:
 sequence cache is within noise on current scenes (PNG encode + raster
 render dominate), it removes the part-count-growing audit/compile term.
+
+### Limit-test pipeline fixes (2027-01-01)
+
+Movie pipeline mixes shot scene `audio` with dialogue (loudness-normalized
+together), single-render `-o mix.wav` works, `umbra movie` reports per-frame
+progress (stderr; structured in JSON mode) and `--resume` reuses valid
+frames, penetration diagnostics/reports are capped with summaries and
+explicit totals (strict contract unchanged), overlay/subtitle text scales
+with neural upscale/output height, and neural below 16 spp warns `RND006`.

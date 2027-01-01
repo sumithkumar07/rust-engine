@@ -6,6 +6,13 @@ use umbra::{
 
 pub const SCHEMA: &str = "umbra/report/v1";
 
+/// Report-size caps (limit-test diagnostic noise): JSON reports keep
+/// the most important entries plus explicit totals, instead of
+/// hundreds of penetration warnings / audit rows burying real signals.
+pub const MAX_REPORT_DIAGNOSTICS: usize = 100;
+pub const MAX_REPORT_AUDIT_PARTS: usize = 100;
+pub const MAX_REPORT_AUDIT_ISSUES: usize = 50;
+
 pub fn round3(v: f32) -> f64 {
     ((v as f64) * 1000.0).round() / 1000.0
 }
@@ -38,6 +45,10 @@ pub fn diagnostics_json(diags: &[Diagnostic], input: &str) -> Vec<Value> {
         Severity::Warning => 1,
         _ => 2,
     });
+    // Cap report diagnostics (errors first, above): assembled scenes
+    // can carry hundreds of warnings; the full count travels in
+    // `diagnostics_total` / `diagnostics_truncated` on the report.
+    ordered.truncate(MAX_REPORT_DIAGNOSTICS);
     ordered
         .iter()
         .map(|d| {
@@ -59,6 +70,7 @@ pub fn audit_json(a: &SpatialAudit) -> Value {
     let parts: Vec<Value> = a
         .parts
         .iter()
+        .take(MAX_REPORT_AUDIT_PARTS)
         .map(|p| {
             json!({
                 "name": p.name,
@@ -71,9 +83,31 @@ pub fn audit_json(a: &SpatialAudit) -> Value {
             })
         })
         .collect();
-    let issues: Vec<Value> = a
-        .issues
+    // Issues: keep audit_truncated + deepest penetrations first when
+    // capping; small audits keep their original order untouched.
+    let mut issue_refs: Vec<_> = a.issues.iter().collect();
+    if issue_refs.len() > MAX_REPORT_AUDIT_ISSUES {
+        issue_refs.sort_by(|x, y| {
+            let rank = |i: &&umbra::SpatialIssue| match i.kind {
+                "audit_truncated" => 0,
+                "penetration" => 1,
+                _ => 2,
+            };
+            rank(x)
+                .cmp(&rank(y))
+                .then_with(|| {
+                    y.value
+                        .partial_cmp(&x.value)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| x.message.cmp(&y.message))
+        });
+        issue_refs.truncate(MAX_REPORT_AUDIT_ISSUES);
+    }
+    let penetration_total = a.issues.iter().filter(|i| i.kind == "penetration").count();
+    let issues: Vec<Value> = issue_refs
         .iter()
+        .copied()
         .map(|iss| {
             let mut v = json!({
                 "kind": iss.kind,
@@ -96,6 +130,11 @@ pub fn audit_json(a: &SpatialAudit) -> Value {
         "pair_total_parts": a.pair_total_parts,
         "pair_checked": a.pair_checked,
         "audit_truncated": a.audit_truncated,
+        "parts_total": a.parts.len(),
+        "parts_truncated": a.parts.len().saturating_sub(parts.len()),
+        "issues_total": a.issues.len(),
+        "issues_truncated": a.issues.len().saturating_sub(issues.len()),
+        "penetration_total": penetration_total,
         "parts": parts,
         "issues": issues,
     })
@@ -159,6 +198,8 @@ pub fn report(
         "exit_code": exit_code,
         "input": input,
         "diagnostics": diagnostics_json(diags, input),
+        "diagnostics_total": diags.len(),
+        "diagnostics_truncated": diags.len().saturating_sub(MAX_REPORT_DIAGNOSTICS),
     });
     if let Some(s) = scene {
         v["scene"] = s;

@@ -105,6 +105,9 @@ struct Cli {
     /// Frame rate for `.mp4` sequence video encoding (`render --frames A:B -o out.mp4`)
     #[arg(long, global = true)]
     fps: Option<u32>,
+    /// Movie: reuse existing valid frame PNGs instead of re-rendering them (resume an interrupted render)
+    #[arg(long, global = true)]
+    resume: bool,
 }
 
 #[derive(Subcommand)]
@@ -692,6 +695,45 @@ fn run(cli: &Cli) -> (i32, Value) {
         };
     }
 
+    // Single-render WAV: `render scene.umbra -o mix.wav` mixes the
+    // full scene audio timeline (no image rendered).
+    if let Some(out) = explicit_output {
+        if out
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+        {
+            return match umbra::render_audio(&source, &opts, &render_opts, out) {
+                Ok(seq) => {
+                    let st = status_of(&seq.diagnostics);
+                    let sc = check_report_scene_json(&seq.first_scene);
+                    let mut rj = json!({
+                        "backend": seq.backend,
+                        "width": seq.width,
+                        "height": seq.height,
+                        "samples": seq.samples,
+                        "fps": seq.fps,
+                        "duration_ms": seq.total_duration_ms,
+                        "output": out.to_string_lossy(),
+                        "output_sha256": seq.audio_sha256.clone().unwrap_or_default(),
+                        "audio_output": out.to_string_lossy(),
+                    });
+                    if let Some(lufs) = seq.audio_lufs {
+                        rj["audio_lufs"] = json!((lufs * 100.0).round() / 100.0);
+                    }
+                    if let Some(pk) = seq.audio_peak_db {
+                        rj["audio_peak_db"] = json!((pk * 100.0).round() / 100.0);
+                    }
+                    (
+                        0,
+                        report(cmd, &input, st, 0, &seq.diagnostics, Some(sc), Some(rj)),
+                    )
+                }
+                Err(e) => err_to_report(cmd, &input, &e),
+            };
+        }
+    }
+
     let rendered = match umbra::render(&source, &opts, &render_opts) {
         Ok(r) => r,
         Err(e) => return err_to_report(cmd, &input, &e),
@@ -912,6 +954,7 @@ fn run_batch(cli: &Cli, files: &[PathBuf], out_dir: &Path) -> (i32, Value) {
             exposure: cli.exposure,
             shutter: cli.shutter,
             fps: cli.fps,
+            resume: false,
         };
         let (code, rep) = run(&sub_cli);
         if code != 0 && worst_code == 0 {
@@ -963,7 +1006,40 @@ fn run_movie(cli: &Cli, file: &Path, explicit_output: Option<&PathBuf>) -> (i32,
             .unwrap_or_default(),
         ..Default::default()
     };
-    match umbra::render_movie_dsl(file, &out, &opts, &render_opts) {
+    let json_mode = cli.json;
+    let movie_opts = umbra::MovieRenderOptions {
+        resume: cli.resume,
+        progress: Some(std::sync::Arc::new(move |p: &umbra::MovieProgress| {
+            // Progress goes to stderr so stdout stays exactly one
+            // JSON report in --json mode (structured progress lines).
+            if json_mode {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "schema": "umbra/progress/v1",
+                        "shot_index": p.shot_index,
+                        "shot": p.shot_name,
+                        "scene_frame": p.scene_frame,
+                        "frames_done": p.frames_done,
+                        "total_frames": p.total_frames,
+                        "elapsed_ms": p.elapsed_ms,
+                        "resumed": p.resumed,
+                    })
+                );
+            } else {
+                eprintln!(
+                    "movie: shot '{}' frame {} ({}/{} frames, {:.1}s{})",
+                    p.shot_name,
+                    p.scene_frame,
+                    p.frames_done,
+                    p.total_frames,
+                    p.elapsed_ms as f64 / 1000.0,
+                    if p.resumed { ", resumed" } else { "" }
+                );
+            }
+        })),
+    };
+    match umbra::render_movie_dsl_with_options(file, &out, &opts, &render_opts, &movie_opts) {
         Ok(m) => {
             let mut r = report("movie", &input, "ok", 0, &[], None, None);
             r["movie"] = json!({
@@ -975,6 +1051,9 @@ fn run_movie(cli: &Cli, file: &Path, explicit_output: Option<&PathBuf>) -> (i32,
                 "total_frames": m.total_frames,
                 "duration_seconds": m.duration_seconds,
                 "dialogue_lines": m.dialogue.len(),
+                "resumed_frames": m.resumed_frames,
+                "audio_lufs": m.audio_lufs.map(|v| (v * 100.0).round() / 100.0),
+                "audio_peak_db": m.audio_peak_db.map(|v| (v * 100.0).round() / 100.0),
                 "shots": m.shots.iter().map(|s| json!({
                     "name": s.name, "first_frame": s.first_frame,
                     "frame_count": s.frames.len(), "duration_ms": s.duration_ms,

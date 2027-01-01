@@ -102,9 +102,14 @@ foot-slide warning. Working example: `examples/short_rigged/`.
 Asset library (Phase C): `use robot|alien|star|tree|cottage|lamp|rock|signpost|set_day|set_night as <name> { pos [x,y,z]; rot yaw; scale s; color [r,g,b]; }`
 inside any scene; characters are rigged, so `play "<name>" { clip walk; ... }`
 works immediately. Movie DSL: one `.movie` file with shots + timed dialogue,
-rendered end-to-end (burned subtitles, sidecar `.srt`, muxed audio; user WAV
-per line via `audio "line.wav"`, else placeholder tones — not speech):
-`umbra movie film.movie -o film.mp4 --json`. Example: `examples/lost_lamp/`.
+rendered end-to-end (burned subtitles scaled to output height, sidecar
+`.srt`, muxed audio mixing every shot's scene `audio` tracks with dialogue,
+loudness-normalized together; user WAV per line via `audio "line.wav"`, else
+placeholder tones — not speech): `umbra movie film.movie -o film.mp4 --json`
+(progress events on stderr — structured `umbra/progress/v1` lines in JSON
+mode; `--resume` reuses existing valid frame PNGs). Example:
+`examples/lost_lamp/`. Single-render `render scene.umbra -o mix.wav` mixes
+the full scene audio timeline without rendering an image.
 AI-Director Steps 1-3: scene `audio` tracks (WAV clip / synth, loudness-
 normalized mixer, `-o mix.wav`), `overlay` title/subtitle/fade/bars,
 `mesh sdf` sculpting, `physics dynamic|static` rigid bodies, particle
@@ -123,7 +128,11 @@ budget seconds per preview frame); raster backends and <8px frames
 fall back to À-Trous. `--upscale 2` implies neural and traces at half
 resolution (quarter rays); other upscale values are a usage error.
 Off by default; telemetry reports `neural`/`upscale` and the actual
-`backend` used. Weights provenance: crates/umbra_gpu/weights/README.md.
+`backend` used. Below 16 spp a `RND006` warning fires: dense/dark
+unseen scenes keep grain and lifted blacks at low spp (limit test);
+use 16+ spp there. Overlay text scales with the upscale factor so it
+keeps its relative size. Weights provenance:
+crates/umbra_gpu/weights/README.md.
 Materials: procedural nodes inside a material block —
 `node base marble 3 [0.92,0.88,0.82] [0.25,0.42,0.58];`
 `node base checker|noise|voronoi <scale> [r,g,b] [r,g,b];`
@@ -196,6 +205,10 @@ full schema and [docs/DSL.md](docs/DSL.md) for the scene language.
   legitimately interpenetrate; strict is the opt-in hard gate and
   tolerates intentional contact up to 0.1 m penetration depth (wall
   corners, seated bolts), rejecting only deeper interpenetration.
+  Non-strict reports cap penetration warnings at the deepest 20 plus a
+  summary (intentional intra-asset contact is omitted); JSON audit
+  parts/issues are capped with explicit `*_total`/`*_truncated` counts.
+  The library audit and strict verdict stay complete and exact.
 - **Emitter lights are grouped:** each emissive mesh is one mesh light
   sampled area-proportionally on CPU (light count scales with emissive
   meshes, not triangles). The GPU path still expands groups to
