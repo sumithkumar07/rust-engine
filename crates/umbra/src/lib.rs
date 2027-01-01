@@ -7,8 +7,9 @@ pub use assets::{asset_dsl, expand_scene_assets, AssetParams, ASSET_PRESETS};
 pub mod movie;
 pub use movie::{
     parse_movie, render_movie, render_movie_dsl, render_movie_dsl_with_options,
-    render_movie_with_options, DialogueLine, Movie, MovieDsl, MovieOutput, MovieProgress,
-    MovieProgressCallback, MovieRenderOptions, Shot, ShotOutput, MOVIE_MANIFEST_SCHEMA,
+    render_movie_with_options, DialogueLine, Movie, MovieCancelCheck, MovieDsl, MovieOutput,
+    MovieProgress, MovieProgressCallback, MovieRenderOptions, Shot, ShotOutput,
+    MOVIE_MANIFEST_SCHEMA,
 };
 pub mod overlay;
 
@@ -297,6 +298,10 @@ pub struct FrameSequenceOutput {
     pub audio_sha256: Option<String>,
     pub audio_lufs: Option<f32>,
     pub audio_peak_db: Option<f32>,
+    /// True when cooperative cancellation stopped the sequence between frames.
+    pub cancelled: bool,
+    /// Temporary PNG directory retained when an MP4 sequence was cancelled.
+    pub partial_frames_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -694,6 +699,8 @@ pub fn render_audio(
         audio_sha256: Some(sha),
         audio_lufs: Some(mixed.integrated_lufs),
         audio_peak_db: Some(mixed.peak_dbfs),
+        cancelled: false,
+        partial_frames_dir: None,
     })
 }
 
@@ -763,20 +770,19 @@ pub fn render_frames(
     frames: RangeInclusive<u32>,
     base_out: &Path,
 ) -> Result<FrameSequenceOutput, UmbraError> {
-    render_frames_with_progress(source, opts, render_opts, frames, base_out, None)
+    render_frames_with_progress_and_cancel(source, opts, render_opts, frames, base_out, None, None)
 }
 
-/// `render_frames` with a per-frame progress callback
-/// `(scene_frame, done_in_range, total_in_range)`, called after each
-/// frame file is written. Used by the movie pipeline so long renders
-/// report progress instead of going silent.
-pub(crate) fn render_frames_with_progress(
+/// `render_frames` with optional per-frame progress and cancellation.
+/// Cancellation is checked between frames; completed PNGs are kept.
+pub fn render_frames_with_progress_and_cancel(
     source: &str,
     opts: &SceneOptions,
     render_opts: &RenderOptions,
     frames: RangeInclusive<u32>,
     base_out: &Path,
     mut progress: Option<&mut dyn FnMut(u32, usize, usize)>,
+    cancelled: Option<&(dyn Fn() -> bool + Send + Sync)>,
 ) -> Result<FrameSequenceOutput, UmbraError> {
     if frames.is_empty() {
         return Err(UmbraError::Usage {
@@ -905,6 +911,8 @@ pub(crate) fn render_frames_with_progress(
             audio_sha256: Some(sha),
             audio_lufs: Some(mixed.integrated_lufs),
             audio_peak_db: Some(mixed.peak_dbfs),
+            cancelled: false,
+            partial_frames_dir: None,
         });
     }
 
@@ -940,7 +948,12 @@ pub(crate) fn render_frames_with_progress(
     let mut gpu_session = ();
 
     let range_total = (end_frame.saturating_sub(start_frame) + 1) as usize;
+    let mut was_cancelled = false;
     for (range_idx, f) in frames.enumerate() {
+        if cancelled.is_some_and(|check| check()) {
+            was_cancelled = true;
+            break;
+        }
         let (compiled, audit, fb, bname, frame_ms) = compile_and_render_step(
             &mut graph,
             f as f32,
@@ -1016,6 +1029,66 @@ pub(crate) fn render_frames_with_progress(
         if let Some(cb) = progress.as_deref_mut() {
             cb(f, range_idx + 1, range_total);
         }
+        if range_idx + 1 < range_total && cancelled.is_some_and(|check| check()) {
+            was_cancelled = true;
+            break;
+        }
+    }
+
+    if was_cancelled {
+        let Some(first_scene) = first_scene else {
+            if let Some(tmp_dir) = &mp4_tmp_dir {
+                if let Err(error) = std::fs::remove_dir_all(tmp_dir) {
+                    return Err(UmbraError::Io {
+                        diagnostics: vec![Diagnostic::error(
+                            "IO002",
+                            format!(
+                                "render was cancelled before the first frame and temporary output {} could not be removed: {error}",
+                                tmp_dir.display()
+                            ),
+                            Span::default(),
+                        )],
+                        scene: None,
+                    });
+                }
+            }
+            return Err(UmbraError::Usage {
+                diagnostics: vec![Diagnostic::error(
+                    "RND007",
+                    "render cancelled before the first frame",
+                    Span::default(),
+                )],
+                scene: None,
+            });
+        };
+        let partial_frames_dir = mp4_tmp_dir;
+        return Ok(FrameSequenceOutput {
+            first_scene,
+            frames: entries,
+            diagnostics: diags,
+            total_rays,
+            total_duration_ms: total_t0.elapsed().as_millis() as u64,
+            width,
+            height,
+            samples,
+            seed,
+            tonemap,
+            exposure,
+            shutter,
+            fps,
+            denoise,
+            neural,
+            upscale,
+            backend: backend_name,
+            video_output: None,
+            video_sha256: None,
+            audio_output: None,
+            audio_sha256: None,
+            audio_lufs: None,
+            audio_peak_db: None,
+            cancelled: true,
+            partial_frames_dir,
+        });
     }
 
     let (video_output, video_sha256, audio_lufs, audio_peak_db) = if let Some(tmp_dir) = mp4_tmp_dir
@@ -1163,6 +1236,7 @@ pub(crate) fn render_frames_with_progress(
             scene: None,
         });
     };
+
     Ok(FrameSequenceOutput {
         first_scene,
         frames: entries,
@@ -1187,6 +1261,8 @@ pub(crate) fn render_frames_with_progress(
         audio_sha256: None,
         audio_lufs,
         audio_peak_db,
+        cancelled: false,
+        partial_frames_dir: None,
     })
 }
 

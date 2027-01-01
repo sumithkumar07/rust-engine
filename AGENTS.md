@@ -196,6 +196,12 @@ full schema and [docs/DSL.md](docs/DSL.md) for the scene language.
   tries a hardware adapter first, then a wgpu software fallback adapter,
   and fails cleanly with `RND003` only when neither exists — a fallback
   adapter is much slower and is not GPU performance evidence).
+- **Long MCP jobs:** `umbra_render_sequence` and `umbra_movie` report
+  per-frame progress when the client supplies `_meta.progressToken`.
+  Cancellation takes effect between frames. Completed sequence frames are
+  returned with their hashes; movie frames are retained and can be reused by
+  calling `umbra_movie` with `resume: true`. A single still render cannot be
+  interrupted mid-frame.
 - **Strict means one thing everywhere:** `strict: true` / `--strict`
   applies the same spatial-audit gate (penetration, camera-inside-solid,
   nothing visible, truncated audit) plus render-quality gate in check,
@@ -215,8 +221,9 @@ full schema and [docs/DSL.md](docs/DSL.md) for the scene language.
   per-triangle lights internally. `--restir` is single-point RIS
   candidate resampling, not temporal/spatial ReSTIR; the sky is a
   stylised analytic model, not a physical atmosphere.
-- **Formats:** `glb`, `obj`, `stl`, `3mf`, `usda`, `ply`, `fbx` target
-  standard open interchange (fbx = 7.4 ASCII mesh subset). `usdc` and `abc`
+- **Formats:** `glb`, `obj`, `stl`, `usda`, `ply`, `fbx` target
+  standard open interchange (fbx = 7.4 ASCII mesh subset); `3mf` export is
+  experimental. `usdc` and `abc`
   are Umbra-specific container subsets, not OpenUSD Crate / Alembic Ogawa.
   Do not claim otherwise.
 - **Assets are sandboxed:** `import`/texture paths must be relative and stay

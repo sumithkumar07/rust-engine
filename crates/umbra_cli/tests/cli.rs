@@ -1328,20 +1328,27 @@ fn mcp_stdio_and_warm_worker_modes_work() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(mcp_lines.len(), 8);
-    assert_eq!(mcp_lines[0]["result"]["serverInfo"]["name"], "umbra");
-    let tools = mcp_lines[1]["result"]["tools"].as_array().unwrap();
+    let response = |id| {
+        mcp_lines
+            .iter()
+            .find(|line| line["id"] == id)
+            .unwrap_or_else(|| panic!("missing MCP response for id {id}"))
+    };
+    assert_eq!(response(1)["result"]["serverInfo"]["name"], "umbra");
+    let tools = response(2)["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 7); // Phase D added umbra_movie
-    for (idx, line) in mcp_lines.iter().enumerate().skip(2).take(6) {
+    for id in 3..=8 {
+        let line = response(id);
         assert_eq!(
             line["result"]["isError"],
             serde_json::json!(false),
-            "MCP call {idx} returned error: {line}"
+            "MCP call {id} returned error: {line}"
         );
     }
-    // Phase D: render (line 4) and storyboard (line 6) return MCP image blocks.
-    for idx in [4usize, 6] {
-        let content = mcp_lines[idx]["result"]["content"].as_array().unwrap();
-        assert_eq!(content.len(), 2, "line {idx}: {content:?}");
+    // Phase D: render (id 5) and storyboard (id 7) return MCP image blocks.
+    for id in [5, 7] {
+        let content = response(id)["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "request {id}: {content:?}");
         assert_eq!(content[1]["type"], "image");
         assert_eq!(content[1]["mimeType"], "image/png");
         assert!(content[1]["data"].as_str().unwrap().len() > 100);
@@ -1422,6 +1429,107 @@ fn mcp_stdio_and_warm_worker_modes_work() {
     assert_eq!(w_lines[7]["cmd"], "quit");
     assert!(w_png1.exists() && w_png2.exists() && w_glb.exists() && w_story.exists());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_sequence_reports_progress_and_cancels_with_recovery_data() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    let dir = std::env::temp_dir().join(format!("umbra_mcp_cancel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("frame.png");
+    let script = r#"
+        render { width 160; height 90; samples 4; seed 2; }
+        camera main { pos [0, 1.4, 3.8]; target [0, 0.5, 0]; fov 45; }
+        material m { base [0.85, 0.35, 0.2]; roughness 0.4; }
+        part box_a { mesh box 1 1 1; material m; ground true; }
+        animate box_a { pos 0 [0, 0.5, 0]; pos 1000 [2, 0.5, 0]; }
+        light sun { type directional; direction [-0.5, -1.0, -0.4]; power 3.5; }
+    "#;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_umbra"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "umbra_render_sequence",
+                "_meta": { "progressToken": "render-job-41" },
+                "arguments": {
+                    "script": script,
+                    "start_frame": 0,
+                    "end_frame": 999,
+                    "width": 160,
+                    "height": 90,
+                    "samples": 4,
+                    "backend": "raster",
+                    "out_path": out
+                }
+            }
+        })
+    )
+    .unwrap();
+    let progress = loop {
+        let mut line = String::new();
+        assert_ne!(
+            stdout.read_line(&mut line).unwrap(),
+            0,
+            "MCP server closed early"
+        );
+        let message: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        if message["method"] == "notifications/progress" {
+            break message;
+        }
+    };
+    assert_eq!(progress["params"]["progressToken"], "render-job-41");
+    assert!(progress["params"]["progress"].as_u64().unwrap() >= 1);
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 41, "reason": "test cancellation" }
+        })
+    )
+    .unwrap();
+
+    let cancelled = loop {
+        let mut line = String::new();
+        assert_ne!(
+            stdout.read_line(&mut line).unwrap(),
+            0,
+            "MCP server closed before cancellation response"
+        );
+        let message: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        if message["id"] == 41 {
+            break message;
+        }
+    };
+    assert_eq!(cancelled["error"]["code"], -32800);
+    let partial = &cancelled["error"]["data"]["partial_result"];
+    assert_eq!(partial["cancelled"], true);
+    assert!(!partial["frames"].as_array().unwrap().is_empty());
+    assert!(partial["frames"].as_array().unwrap().len() < 1000);
+    let first_frame = partial["frames"][0]["output"].as_str().unwrap();
+    assert!(PathBuf::from(first_frame).exists());
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::{
-    check, render_frames_with_progress, scene_audio_clips, Diagnostic, FrameEntry, RenderOptions,
-    SceneOptions, Span, UmbraError,
+    check, render_frames_with_progress_and_cancel, scene_audio_clips, Diagnostic, FrameEntry,
+    RenderOptions, SceneOptions, Span, UmbraError,
 };
 
 /// Manifest schema identifier written by [`render_movie`].
@@ -271,6 +271,7 @@ pub struct MovieProgress {
 
 /// Movie progress callback (see [`MovieProgress`]).
 pub type MovieProgressCallback = Arc<dyn Fn(&MovieProgress) + Send + Sync>;
+pub type MovieCancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Options for [`render_movie_with_options`] /
 /// [`render_movie_dsl_with_options`].
@@ -282,6 +283,8 @@ pub struct MovieRenderOptions {
     pub resume: bool,
     /// Called after every frame (rendered or resumed).
     pub progress: Option<MovieProgressCallback>,
+    /// Checked between frames; completed PNGs are kept for `resume`.
+    pub cancelled: Option<MovieCancelCheck>,
 }
 
 impl std::fmt::Debug for MovieRenderOptions {
@@ -289,6 +292,7 @@ impl std::fmt::Debug for MovieRenderOptions {
         f.debug_struct("MovieRenderOptions")
             .field("resume", &self.resume)
             .field("progress", &self.progress.as_ref().map(|_| "<callback>"))
+            .field("cancelled", &self.cancelled.as_ref().map(|_| "<callback>"))
             .finish()
     }
 }
@@ -439,6 +443,23 @@ pub fn render_movie_with_options(
                         first_frame + (pos + off) as u64 + 1,
                         true,
                     );
+                    if movie_opts.cancelled.as_ref().is_some_and(|check| check()) {
+                        return Err(UmbraError::Usage {
+                            diagnostics: vec![Diagnostic::error(
+                                "RND007",
+                                format!(
+                                    "movie render cancelled after {} frames; completed frames are kept in {}",
+                                    first_frame + (pos + off) as u64 + 1,
+                                    frames_dir.display()
+                                ),
+                                Span::default(),
+                            )
+                            .with_hint(
+                                "call umbra_movie again with resume=true to reuse completed frames",
+                            )],
+                            scene: None,
+                        });
+                    }
                 }
             } else {
                 let staging = frames_dir.join(format!(".shot{index:02}_{{frame}}.png"));
@@ -452,15 +473,17 @@ pub fn render_movie_with_options(
                         false,
                     );
                 };
-                let seq = render_frames_with_progress(
+                let seq = render_frames_with_progress_and_cancel(
                     &shot.scene,
                     &shot.scene_options(opts),
                     render_opts,
                     scene_frames[pos]..=scene_frames[seg_end - 1],
                     &staging,
                     Some(&mut cb),
+                    movie_opts.cancelled.as_deref(),
                 )?;
                 backend = seq.backend;
+                let sequence_cancelled = seq.cancelled;
                 for (off, mut entry) in seq.frames.into_iter().enumerate() {
                     let dest = frames_dir
                         .join(format!("frame_{:04}.png", first_frame + (pos + off) as u64));
@@ -473,6 +496,21 @@ pub fn render_movie_with_options(
                     })?;
                     entry.output = dest;
                     entries.push(entry);
+                }
+                if sequence_cancelled {
+                    return Err(UmbraError::Usage {
+                        diagnostics: vec![Diagnostic::error(
+                            "RND007",
+                            format!(
+                                "movie render cancelled after {} frames; completed frames are kept in {}",
+                                global + entries.len() as u64,
+                                frames_dir.display()
+                            ),
+                            Span::default(),
+                        )
+                        .with_hint("call umbra_movie again with resume=true to reuse completed frames")],
+                        scene: None,
+                    });
                 }
             }
             pos = seg_end;

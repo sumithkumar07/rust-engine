@@ -3,6 +3,7 @@
 //! neural spp guidance.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn tmpdir(name: &str) -> PathBuf {
@@ -50,6 +51,95 @@ fn wav_rms(path: &std::path::Path, start_sec: f64, end_sec: f64) -> f64 {
 }
 
 #[test]
+fn frame_sequence_cancellation_keeps_completed_frames() {
+    let dir = tmpdir("sequence-cancel");
+    let output = dir.join("frame.png");
+    let stopped = Arc::new(AtomicBool::new(false));
+    let progress_stopped = Arc::clone(&stopped);
+    let mut progress = move |_frame: u32, done: usize, _total: usize| {
+        if done == 1 {
+            progress_stopped.store(true, Ordering::Relaxed);
+        }
+    };
+    let check_cancel = Arc::clone(&stopped);
+    let cancelled = move || check_cancel.load(Ordering::Relaxed);
+    let result = umbra::render_frames_with_progress_and_cancel(
+        AUDIO_SCENE,
+        &umbra::SceneOptions::default(),
+        &umbra::RenderOptions {
+            width: Some(32),
+            height: Some(18),
+            samples: Some(1),
+            backend: Some(umbra::Backend::Raster),
+            ..Default::default()
+        },
+        0..=4,
+        &output,
+        Some(&mut progress),
+        Some(&cancelled),
+    )
+    .unwrap();
+
+    assert!(result.cancelled);
+    assert_eq!(result.frames.len(), 1);
+    assert!(result.frames[0].output.exists());
+}
+
+#[test]
+fn cancelled_movie_resumes_from_preserved_frames() {
+    let dir = tmpdir("movie-cancel");
+    let movie = umbra::Movie::new(
+        "cancel and resume",
+        12,
+        vec![umbra::Shot::new("one", AUDIO_SCENE, 0..=4)],
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let progress_stop = Arc::clone(&stop);
+    let cancel_stop = Arc::clone(&stop);
+    let options = umbra::MovieRenderOptions {
+        progress: Some(Arc::new(move |progress: &umbra::MovieProgress| {
+            if progress.frames_done == 1 {
+                progress_stop.store(true, Ordering::Relaxed);
+            }
+        })),
+        cancelled: Some(Arc::new(move || cancel_stop.load(Ordering::Relaxed))),
+        ..Default::default()
+    };
+    let render_options = umbra::RenderOptions {
+        width: Some(32),
+        height: Some(18),
+        samples: Some(1),
+        backend: Some(umbra::Backend::Raster),
+        ..Default::default()
+    };
+    let error = umbra::render_movie_with_options(
+        &movie,
+        &umbra::SceneOptions::default(),
+        &render_options,
+        &dir,
+        &options,
+    )
+    .unwrap_err();
+    assert!(error.message().contains("cancelled"));
+    assert!(dir.join("frames/frame_0000.png").exists());
+
+    let resumed = umbra::render_movie_with_options(
+        &movie,
+        &umbra::SceneOptions::default(),
+        &render_options,
+        &dir,
+        &umbra::MovieRenderOptions {
+            resume: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(resumed.resumed_frames, 1);
+    assert_eq!(resumed.total_frames, 5);
+    assert!(resumed.manifest_path.exists());
+}
+
+#[test]
 fn movie_mixes_scene_audio_with_dialogue_and_reports_progress() {
     if !umbra::ffmpeg_available() {
         return; // mp4 assembly needs ffmpeg; covered where present
@@ -70,6 +160,7 @@ fn movie_mixes_scene_audio_with_dialogue_and_reports_progress() {
         progress: Some(Arc::new(move |p: &umbra::MovieProgress| {
             sink.lock().unwrap().push((p.frames_done, p.total_frames));
         })),
+        ..Default::default()
     };
     let out_mp4 = dir.join("film.mp4");
     let out = umbra::render_movie_dsl_with_options(
@@ -128,6 +219,7 @@ fn movie_resume_reuses_valid_frames_and_rerenders_missing_or_corrupt() {
         progress: Some(Arc::new(move |p: &umbra::MovieProgress| {
             sink.lock().unwrap().push(p.resumed);
         })),
+        ..Default::default()
     };
     let second = umbra::render_movie_with_options(
         &movie,

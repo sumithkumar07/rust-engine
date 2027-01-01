@@ -1,87 +1,299 @@
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use serde_json::{json, Value};
 use umbra::{Backend, ExportFormat, QualityPreset, RenderOptions, SceneOptions, SeedMode};
 
 use crate::report::{check_report_scene_json, diagnostics_json, err_to_report, quality_json};
 
+type SharedStdout = Arc<Mutex<io::Stdout>>;
+
+enum ServerEvent {
+    Input(String),
+    InputError(String),
+    Eof,
+    Finished(String),
+}
+
+struct PendingRequest {
+    cancelled: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+#[derive(Clone)]
+struct RequestContext {
+    cancelled: Arc<AtomicBool>,
+    progress_token: Option<Value>,
+    last_progress: Arc<Mutex<Option<Value>>>,
+    stdout: SharedStdout,
+}
+
+impl RequestContext {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn progress(&self, done: usize, total: usize, message: String) {
+        let Some(token) = &self.progress_token else {
+            return;
+        };
+        let params = json!({
+            "progressToken": token,
+            "progress": done,
+            "total": total,
+            "message": message,
+        });
+        if let Ok(mut last) = self.last_progress.lock() {
+            *last = Some(params.clone());
+        }
+        write_message(
+            &self.stdout,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": params,
+            }),
+        );
+    }
+
+    fn last_progress(&self) -> Option<Value> {
+        self.last_progress
+            .lock()
+            .ok()
+            .and_then(|progress| progress.clone())
+    }
+}
+
 pub fn run_mcp_stdio() -> i32 {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(raw) = line else {
+    let (events_tx, events_rx) = mpsc::channel();
+    let input_tx = events_tx.clone();
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            match line {
+                Ok(line) => {
+                    if input_tx.send(ServerEvent::Input(line)).is_err() {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    let _ = input_tx.send(ServerEvent::InputError(error.to_string()));
+                    break;
+                }
+            }
+        }
+        let _ = input_tx.send(ServerEvent::Eof);
+    });
+
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let mut pending: HashMap<String, PendingRequest> = HashMap::new();
+    let mut input_closed = false;
+    while !input_closed || !pending.is_empty() {
+        let Ok(event) = events_rx.recv() else {
             break;
         };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
+        match event {
+            ServerEvent::Input(raw) => {
+                handle_message(raw, &stdout, &events_tx, &mut pending);
+            }
+            ServerEvent::InputError(error) => {
+                write_message(
+                    &stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("input error: {error}") }
+                    }),
+                );
+            }
+            ServerEvent::Eof => input_closed = true,
+            ServerEvent::Finished(key) => {
+                if let Some(request) = pending.remove(&key) {
+                    let _ = request.handle.join();
+                }
+            }
         }
-        let req: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let err = json!({
+    }
+    0
+}
+
+fn write_message(stdout: &SharedStdout, message: &Value) {
+    if let Ok(mut stdout) = stdout.lock() {
+        let _ = writeln!(stdout, "{message}");
+        let _ = stdout.flush();
+    }
+}
+
+fn request_key(id: &Value) -> String {
+    id.to_string()
+}
+
+fn handle_message(
+    raw: String,
+    stdout: &SharedStdout,
+    events_tx: &mpsc::Sender<ServerEvent>,
+    pending: &mut HashMap<String, PendingRequest>,
+) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let req: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(e) => {
+            write_message(
+                stdout,
+                &json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("parse error: {e}") }
-                });
-                let _ = writeln!(stdout, "{err}");
-                let _ = stdout.flush();
-                continue;
-            }
-        };
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        if method.starts_with("notifications/") {
-            continue;
+                }),
+            );
+            return;
         }
-        let Some(id) = id else {
-            continue;
+    };
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    if method == "notifications/cancelled" {
+        if let Some(request_id) = params.get("requestId") {
+            if let Some(request) = pending.get(&request_key(request_id)) {
+                request.cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+        return;
+    }
+    if method.starts_with("notifications/") {
+        return;
+    }
+    let Some(id) = id else {
+        return;
+    };
+    if method == "tools/call" {
+        let key = request_key(&id);
+        if pending.contains_key(&key) {
+            write_message(
+                stdout,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32600, "message": "request id is already in use" }
+                }),
+            );
+            return;
+        }
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let progress_token = params
+            .get("_meta")
+            .and_then(|meta| meta.get("progressToken"))
+            .cloned();
+        let progress_token = progress_token.filter(|token| token.is_string() || token.is_number());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let context = RequestContext {
+            cancelled: Arc::clone(&cancelled),
+            progress_token,
+            last_progress: Arc::new(Mutex::new(None)),
+            stdout: Arc::clone(stdout),
         };
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-        let resp = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "umbra", "version": env!("CARGO_PKG_VERSION") }
-                }
-            }),
-            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "tools": tool_defs() }
-            }),
-            "tools/call" => {
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let (is_err, payload) = dispatch_tool(name, &args);
+        let response_stdout = Arc::clone(stdout);
+        let done_tx = events_tx.clone();
+        let thread_key = key.clone();
+        let handle = thread::spawn(move || {
+            let (is_err, payload) = dispatch_tool_with_context(&name, &args, &context);
+            let was_cancelled = payload["cancelled"].as_bool() == Some(true)
+                || payload["diagnostics"]
+                    .as_array()
+                    .is_some_and(|diagnostics| diagnostics.iter().any(|d| d["code"] == "RND007"));
+            let response = if was_cancelled {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32800,
+                        "message": "Request cancelled",
+                        "data": cancellation_data(&name, &args, &payload, context.last_progress())
+                    }
+                })
+            } else {
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
                         "isError": is_err,
-                        "content": tool_result_content(name, &args, is_err, &payload)
+                        "content": tool_result_content(&name, &args, is_err, &payload)
                     }
                 })
+            };
+            write_message(&response_stdout, &response);
+            let _ = done_tx.send(ServerEvent::Finished(thread_key));
+        });
+        pending.insert(key, PendingRequest { cancelled, handle });
+        return;
+    }
+
+    let response = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "umbra", "version": env!("CARGO_PKG_VERSION") }
             }
-            other => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("method not found: {other}") }
-            }),
-        };
-        if writeln!(stdout, "{resp}").is_err() || stdout.flush().is_err() {
-            break;
+        }),
+        "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "tools": tool_defs() }
+        }),
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("method not found: {other}") }
+        }),
+    };
+    write_message(stdout, &response);
+}
+
+fn cancellation_data(
+    name: &str,
+    args: &Value,
+    partial_result: &Value,
+    last_progress: Option<Value>,
+) -> Value {
+    let mut recovery = json!({
+        "tool": name,
+        "last_progress": last_progress,
+        "partial_result": partial_result,
+    });
+    if name == "umbra_movie" {
+        if let Some(out_path) = args.get("out_path").and_then(Value::as_str) {
+            let frames_dir = Path::new(out_path)
+                .with_extension("umbra-movie")
+                .join("frames");
+            let mut retry_args = args.clone();
+            retry_args["resume"] = json!(true);
+            recovery["recovery"] = json!({
+                "frames_dir": frames_dir.to_string_lossy(),
+                "retry_tool": "umbra_movie",
+                "retry_arguments": retry_args,
+            });
         }
     }
-    0
+    recovery
 }
 
 /// MCP content blocks for a tool result: always the JSON text block,
@@ -187,7 +399,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "umbra_render_sequence",
-            "description": "Render an inclusive animation frame range to sequential PNG frames, muxed .mp4 (with audio tracks if defined and ffmpeg present), or mixed .wav audio track.",
+            "description": "Render an inclusive animation frame range with per-frame MCP progress and frame-boundary cancellation. Completed PNGs are preserved; returns their paths and hashes.",
             "inputSchema": {
                 "type": "object",
                 "required": ["start_frame", "end_frame", "out_path"],
@@ -244,7 +456,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "umbra_movie",
-            "description": "Render a .movie file (shots + timed dialogue) to MP4 with burned-in subtitles and muxed audio (needs ffmpeg).",
+            "description": "Render a .movie file to MP4 with per-frame MCP progress and frame-boundary cancellation. Completed frames are preserved; set resume=true to reuse them after interruption (needs ffmpeg).",
             "inputSchema": {
                 "type": "object",
                 "required": ["file", "out_path"],
@@ -259,7 +471,8 @@ fn tool_defs() -> Value {
                     "upscale": { "type": "integer", "enum": [1, 2] },
                     "quality": { "type": "string", "enum": ["preview", "draft", "final"] },
                     "seed_mode": { "type": "string", "enum": ["temporal", "stable"] },
-                    "strict": { "type": "boolean" }
+                    "strict": { "type": "boolean" },
+                    "resume": { "type": "boolean", "description": "Reuse completed frame PNGs left by an interrupted render." }
                 }
             }
         },
@@ -308,7 +521,18 @@ fn load_source(args: &Value) -> Result<(String, String, Option<PathBuf>), (bool,
     ))
 }
 
+#[cfg(test)]
 fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
+    let context = RequestContext {
+        cancelled: Arc::new(AtomicBool::new(false)),
+        progress_token: None,
+        last_progress: Arc::new(Mutex::new(None)),
+        stdout: Arc::new(Mutex::new(io::stdout())),
+    };
+    dispatch_tool_with_context(name, args, &context)
+}
+
+fn dispatch_tool_with_context(name: &str, args: &Value, context: &RequestContext) -> (bool, Value) {
     match name {
         "umbra_spec" => (
             false,
@@ -479,12 +703,24 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                 strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
                 ..Default::default()
             };
-            match umbra::render_frames(
+            let progress_context = context.clone();
+            let mut progress = move |frame: u32, done: usize, total: usize| {
+                progress_context.progress(
+                    done,
+                    total,
+                    format!("Rendered frame {frame} ({done}/{total})"),
+                );
+            };
+            let cancel_context = context.clone();
+            let cancelled = move || cancel_context.is_cancelled();
+            match umbra::render_frames_with_progress_and_cancel(
                 &src,
                 &opts,
                 &ropts,
                 start_frame..=end_frame,
                 Path::new(out_path),
+                Some(&mut progress),
+                Some(&cancelled),
             ) {
                 Ok(seq) => {
                     let frames_v: Vec<Value> = seq
@@ -513,6 +749,8 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                             "upscale": seq.upscale,
                             "frame_range": [start_frame, end_frame],
                             "frames": frames_v,
+                            "cancelled": seq.cancelled,
+                            "partial_frames_dir": seq.partial_frames_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
                             "video_output": seq.video_output.as_ref().map(|p| p.to_string_lossy().to_string()),
                             "video_sha256": seq.video_sha256,
                             "audio_output": seq.audio_output.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -626,7 +864,34 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                 strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
                 ..Default::default()
             };
-            match umbra::render_movie_dsl(Path::new(file), Path::new(out_path), &opts, &ropts) {
+            let progress_context = context.clone();
+            let progress = Arc::new(move |p: &umbra::MovieProgress| {
+                progress_context.progress(
+                    p.frames_done as usize,
+                    p.total_frames as usize,
+                    format!(
+                        "Shot '{}' frame {} ({}/{}){}",
+                        p.shot_name,
+                        p.scene_frame,
+                        p.frames_done,
+                        p.total_frames,
+                        if p.resumed { " (resumed)" } else { "" }
+                    ),
+                );
+            });
+            let cancel_context = context.clone();
+            let movie_opts = umbra::MovieRenderOptions {
+                resume: args.get("resume").and_then(Value::as_bool).unwrap_or(false),
+                progress: Some(progress),
+                cancelled: Some(Arc::new(move || cancel_context.is_cancelled())),
+            };
+            match umbra::render_movie_dsl_with_options(
+                Path::new(file),
+                Path::new(out_path),
+                &opts,
+                &ropts,
+                &movie_opts,
+            ) {
                 Ok(out) => (
                     false,
                     json!({
@@ -638,6 +903,10 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                         "dialogue_lines": out.dialogue.len(),
                         "output": out_path,
                         "manifest": out.manifest_path.to_string_lossy(),
+                        "work_dir": Path::new(out_path).with_extension("umbra-movie").to_string_lossy(),
+                        "frames_dir": Path::new(out_path).with_extension("umbra-movie").join("frames").to_string_lossy(),
+                        "audio_output": out.audio_output.as_ref().map(|p| p.to_string_lossy().to_string()),
+                        "resumed_frames": out.resumed_frames,
                     }),
                 ),
                 Err(e) => {

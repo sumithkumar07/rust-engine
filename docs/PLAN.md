@@ -91,7 +91,7 @@ Acceptance criteria:
 - **Built (11 crates; test count at that milestone was 91 workspace tests — see Phase D note for current count; `fmt`/`clippy` clean, `LICENSE` Apache-2.0 and `.gitignore` at repo root, stripped `thin`-LTO `umbra.exe` = `8.35 MB`):**
   - Core facade & crates: `umbra` (`gpu` feature-gated unified Rust facade), `umbra_math`, `umbra_dsl` (`let` variables, arithmetic, live `dsl_spec_text()`), `umbra_geom` (BVH `intersect_any`, T-junction BSP CSG, modeling/repair), `umbra_scene` (spatial/visibility `audit`, `on`/`ground` alignment, `exposure`, rigging), `umbra_render`, `umbra_gpu`, `umbra_io`, `umbra_plugin`, `umbra_py`, `umbra_cli`.
   - Rendering: deterministic `CpuPathTracer` (NEE + MIS, single-point RIS (`--restir` flag), GGX, clearcoat, dielectric transmission + dispersion, HDRI CDF sampling, stylised analytic sky, volumetric fog, EV exposure, pure-Rust edge-preserving **À-Trous denoiser** replacing native `oidn` in v1, AgX/ACES/None), scanline-binned `SoftRasterBackend`, and cached-device headless `GpuPathTracer` (with `MaterialGraph`, stylised analytic sky, volumetric fog, dispersion, RIS, EV exposure, and `--denoise`) + `GpuRasterPreview`.
-  - Agent interfaces: `umbra spec` (`2182` chars / `311` words live spec), `umbra check --json` spatial/visibility audit, `umbra render --strict --json` luminance/coverage telemetry, stdio `umbra mcp` JSON-RPC 2.0 server (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_export`), and persistent `umbra worker` mode keeping GPU hot (`122–135 ms` warm 480×270×16 vs `1,126 ms` cold).
+  - Agent interfaces: `umbra spec` (`2182` chars / `311` words live spec), `umbra check --json` spatial/visibility audit, `umbra render --strict --json` luminance/coverage telemetry, stdio `umbra mcp` JSON-RPC 2.0 server (seven tools; progress and frame-boundary cancellation for long sequence/movie jobs), and persistent `umbra worker` mode keeping GPU hot (`122–135 ms` warm 480×270×16 vs `1,126 ms` cold).
   - Standard interchange formats: **glTF 2.0 (`.glb`/`.gltf` incl. `KHR_lights_punctual`), OBJ + MTL, STL (ASCII/binary), `.3mf`, `.usda` (USD ASCII w/ `MaterialBindingAPI`, `faceVarying` normals/UVs, nested `Xform` + lights), ASCII `.ply`, FBX 7.4 ASCII**, and PNG/EXR/HDR/JPEG textures.
   - Umbra-specific container subsets (not OpenUSD Crate / OpenVDB / Alembic Ogawa binary): **`.usdc` (`UMBRUSDC`), `.vdb` (`UMB_UVDB` with trilinear sampling), `.abc` (`umbra/abc/v1` JSON)**, and **`.upkg` (`umbra/package/v1`)**.
   - Scripting & plugins (v1 scope): `umbra_py` delegates to `umbra` and exposes `spec`, `check_script`, `render_script`, and `Scene` builder (`exposure`, `denoise`, `base_dir`); `umbra_plugin` is an in-process Rust trait/registry (`bloom`, `vignette`, experimental) — dynamic WASM/native plugin loading is deferred past v1. Python bindings are experimental/untested; `.vdb` is a library-only Umbra container, not wired into rendering. See docs/FEATURES.md.
@@ -169,7 +169,8 @@ Build upward, no rewrite. Each phase ships something watchable.
 
 Sumith's source milestones merged into the workspace on top of Phase A:
 M1 easing curves, animated lights/materials, camera/light `track` +
-auto-focus, storyboard contact sheets, MCP 6 tools; M2 Catmull-Clark
+auto-focus, storyboard contact sheets, MCP tools (since expanded to seven);
+M2 Catmull-Clark
 `subdiv`, spline `tube`, `taper`/`bend`, `cyclorama`, stochastic opacity,
 `ground_fade`; M3 cached GPU buffers, `--shutter` motion blur, `--fps` +
 `.mp4` encoding via external `ffmpeg`. CPU-side features verified in the
@@ -220,11 +221,12 @@ base64 PNG image content blocks and a `umbra_movie` tool exists;
 emissive meshes group into one area-sampled mesh light on CPU (GPU
 still expands per-triangle internally); documentation truth pass
 (RIS not ReSTIR, stylised sky, GPU software-fallback behaviour);
-`render_frames` empty range is a typed error, not a panic. Verified:
-131/131 workspace tests at Phase D (release, `--locked`), fmt/clippy clean;
-Cornell golden hash changed with grouped emitter sampling. CI workflow
-still needs the repo owner to add `.github/workflows/ci.yml` (the
-agent's GitHub app lacks workflows permission).
+`render_frames` empty range is a typed error, not a panic. Verified at Phase D:
+131/131 workspace tests (release, `--locked`), fmt/clippy clean; Cornell golden
+hash changed with grouped emitter sampling. A cross-platform workflow checks
+formatting, Clippy, locked workspace tests, and the `umbra` facade with default
+features disabled. Physical GPU configurations remain uncertified until the
+evidence gate in docs/FEATURES.md is met.
 
 Hardening step 1 (2027-01-01, no new features): render quality presets
 (preview/draft/final) across facade/CLI/MCP/movie DSL with explicit-flag
@@ -244,3 +246,15 @@ progress (stderr; structured in JSON mode) and `--resume` reuses valid
 frames, penetration diagnostics/reports are capped with summaries and
 explicit totals (strict contract unchanged), overlay/subtitle text scales
 with neural upscale/output height, and neural below 16 spp warns `RND006`.
+
+## Agent-loop reliability (2027-01-02)
+
+CI checks formatting, Clippy, locked workspace tests on Linux and Windows,
+plus a CPU-only `umbra` facade test run. MCP sequence/movie requests support
+progress tokens and JSON-RPC cancellation at frame boundaries; completed
+sequence frames are returned with hashes, while movie frames remain resumable
+with `resume: true`. Single still renders are not interrupted mid-frame.
+GPU hardware support remains uncertified until the evidence gate in
+docs/FEATURES.md is satisfied. The v1 maintenance boundary defers new work on
+Python/plugins and peripheral or Umbra-specific formats until the core agent
+loop stays green.

@@ -10,11 +10,11 @@ Binary: `umbra` (crate `umbra_cli`). Stable contract version: `umbra/report/v1`.
 | `umbra check <file.umbra> [--strict] [--json]` | Parse, evaluate, validate scene, and emit spatial/visibility audit (`camera_clearance`, penetrations, floating, near-miss, coverage) |
 | `umbra render <file.umbra> [-o out.png] [--preview] [--strict] [flags] [--json]` | Validate then render a still image with luminance/coverage quality telemetry |
 | `umbra info <file.umbra> [--json]` | Summarize scene stats (nodes, triangles, lights, materials, camera) and spatial audit |
-| `umbra export <file.umbra> --format glb\|obj\|stl\|3mf\|usda\|ply\|fbx\|usdc\|abc -o out.glb [--scene] [--json]` | Compile scene and write interchange file (`usdc`/`abc` are Umbra-specific container subsets; `glb`/`obj`/`stl`/`3mf`/`usda`/`ply`/`fbx` target standard open formats) |
+| `umbra export <file.umbra> --format glb\|obj\|stl\|3mf\|usda\|ply\|fbx\|usdc\|abc -o out.glb [--scene] [--json]` | Compile scene and write interchange file (`3mf` export is experimental; `usdc`/`abc` are Umbra-specific container subsets) |
 | `umbra pack <file.umbra> [-o out.upkg] [--json]` | Bundle script + referenced assets + SHA-256 `umbra_manifest.json` |
 | `umbra batch <a.umbra> <b.umbra> -o out_dir [--json]` | Deterministically render multiple scenes in one batch |
 | `umbra movie <film.movie> [-o film.mp4] [--resume] [--json]` | Render a `.movie` file (shots + timed dialogue) to MP4 with burned-in subtitles (scaled to output height), sidecar `.srt`, and muxed audio mixing scene `audio` tracks + dialogue (needs ffmpeg). Progress per frame on stderr (`umbra/progress/v1` JSON lines in `--json` mode); `--resume` reuses existing valid frame PNGs |
-| `umbra mcp` | Run slim stdio JSON-RPC 2.0 MCP server (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_render_sequence`, `umbra_storyboard`, `umbra_export`) |
+| `umbra mcp` | Run stdio JSON-RPC 2.0 MCP server (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_render_sequence`, `umbra_storyboard`, `umbra_movie`, `umbra_export`) |
 | `umbra worker` | Run persistent JSON-lines warm worker keeping the `wgpu` device, pipelines, and BLAS caches hot across requests |
 
 ### Common flags
@@ -41,6 +41,12 @@ Binary: `umbra` (crate `umbra_cli`). Stable contract version: `umbra/report/v1`.
 - `--fps N`: frame rate (`1..=120`, default `24`) for `.mp4` sequence video encoding.
 - `--verbose`: debug logging to stderr.
 - `--schema`: print the JSON report schema version and exit.
+
+MCP sequence and movie calls accept progress tokens via `_meta.progressToken`
+and emit per-frame `notifications/progress`. `notifications/cancelled` stops
+these jobs at a frame boundary; completed PNG frames are retained. For a
+cancelled movie, call `umbra_movie` again with `"resume": true` to reuse
+completed frames. Single-image renders are not interruptible mid-frame.
 
 ## Exit codes (stable)
 

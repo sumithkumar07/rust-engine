@@ -13,7 +13,7 @@ silently.
 | Overlay title/subtitle/fade/bars | Solid | In-engine compositor; distinct from dialogue SRT burn (different output, both kept deliberately) |
 | Characters, clips, IK, attach | Solid | Phase B + Step 3 tests |
 | Asset presets (`use robot as hero`) | Solid | Phase C tests, expansion fuzzed |
-| MCP 7 tools (image blocks, movie) | Solid | Phase D tests |
+| MCP 7 tools (image blocks, movie, job control) | Solid | stdio protocol tests; per-frame progress, frame-boundary cancellation, retained sequence output, and movie resume tests |
 | CSG / subdiv / tube / cyclorama / SDF | Solid | Geometry + visual golden tests |
 | Physics, particles | Solid | Step 2 tests + visual golden |
 | Audio synth/mixer/WAV, loudness | Solid | Step 1 tests; WAV decoder fuzzed, rate/output capped |
@@ -33,6 +33,40 @@ silently.
 | Python bindings (`umbra_py`) | Experimental, untested | Thin pyo3 wrapper, no pyproject/stubs/tests. Removal-or-invest candidate for maintainer decision |
 | Worker mode | Solid | Persistent stdio worker; warm-GPU benefit unverified |
 | Facade file API (`check_file`, `render_file`, `export_file`, `load_and_compile`, `resolve_backend`, `sample_storyboard_frames`, `find_ffmpeg`, `ffmpeg_available`) | Solid | Plausible library API, now covered by `feature_truth.rs`; kept public deliberately |
+
+## GPU verification gate
+
+GPU support is optional and is not certified for any physical adapter until a
+hardware run is recorded. A successful software/fallback-adapter run proves
+that the code path can start; it is not evidence of hardware parity or speed.
+
+Before calling a GPU configuration supported, record the Umbra commit, OS,
+GPU model/vendor, driver, `wgpu` backend/adapter, and whether the adapter is
+hardware or software. Run the GPU path-tracer, raster, denoiser, temporal
+sequence, and neural smoke tests on that adapter; require finite output and
+no device validation errors. For CPU/GPU parity use the fixed Cornell,
+Mechanical, imported-GLB, material-graph, and sky/fog scenes: MAE < 18 and
+PSNR > 18 dB for the general set; denoised Cornell MAE < 14 and PSNR > 20 dB.
+These are correctness gates, not a claim of cross-device bit identity.
+Publish performance numbers only with the full hardware/driver/backend
+metadata and workload settings. The current verified-hardware matrix is
+empty; software adapters and unverified author measurements do not count.
+
+## v1 maintenance boundary
+
+The v1 reliability target is the deterministic CPU engine and its agent loop:
+the Rust facade, DSL/check diagnostics, CLI JSON contract, seven MCP tools,
+and core scene/movie rendering. Keep GLB, OBJ, and STL as the primary
+interchange path. Do not expand peripheral formats or integrations until CI
+and this core workflow remain green.
+
+Existing experimental APIs are retained for compatibility, but are not v1
+support commitments and should not receive feature expansion before the core
+gate is met: Python bindings and plugins; 3MF; `.usdc`, `.abc`, `.vdb`, and
+`.upkg` Umbra-specific containers; and unverified GPU/neural-GPU paths. Their
+status must remain explicit in release notes and agent-facing specs. Revisit
+each surface only with an owner, a testable acceptance criterion, and a
+decision to invest, deprecate, or remove it.
 
 ## Safety limits (malformed-input hardening)
 

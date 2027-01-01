@@ -171,7 +171,7 @@ enum Commands {
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
     },
-    /// Start slim JSON-RPC 2.0 MCP server over stdio (`umbra_spec`, `umbra_check`, `umbra_render`, `umbra_export`)
+    /// Start stdio JSON-RPC 2.0 MCP server with seven tools and frame-job progress/cancellation
     Mcp,
     /// Start persistent JSON-lines worker keeping GPU device and pipelines resident across requests
     Worker,
@@ -1038,6 +1038,7 @@ fn run_movie(cli: &Cli, file: &Path, explicit_output: Option<&PathBuf>) -> (i32,
                 );
             }
         })),
+        ..Default::default()
     };
     match umbra::render_movie_dsl_with_options(file, &out, &opts, &render_opts, &movie_opts) {
         Ok(m) => {
