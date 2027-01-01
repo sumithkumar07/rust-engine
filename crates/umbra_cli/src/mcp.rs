@@ -109,6 +109,8 @@ pub fn run_mcp_stdio() -> i32 {
                     }),
                 );
             }
+            // EOF does not cancel pending calls: pipelined clients may
+            // close stdin and still expect every queued response.
             ServerEvent::Eof => input_closed = true,
             ServerEvent::Finished(key) => {
                 if let Some(request) = pending.remove(&key) {
@@ -199,7 +201,9 @@ fn handle_message(
             .get("_meta")
             .and_then(|meta| meta.get("progressToken"))
             .cloned();
-        let progress_token = progress_token.filter(|token| token.is_string() || token.is_number());
+        // MCP progress tokens are strings or integers, not floats/objects.
+        let progress_token =
+            progress_token.filter(|token| token.is_string() || token.is_i64() || token.is_u64());
         let cancelled = Arc::new(AtomicBool::new(false));
         let context = RequestContext {
             cancelled: Arc::clone(&cancelled),
@@ -211,7 +215,25 @@ fn handle_message(
         let done_tx = events_tx.clone();
         let thread_key = key.clone();
         let handle = thread::spawn(move || {
-            let (is_err, payload) = dispatch_tool_with_context(&name, &args, &context);
+            // A panicking tool must still answer and signal Finished;
+            // otherwise the request hangs and EOF never exits the server.
+            let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dispatch_tool_with_context(&name, &args, &context)
+            }));
+            let (is_err, payload) = match dispatched {
+                Ok(result) => result,
+                Err(_) => (
+                    true,
+                    json!({
+                        "status": "error",
+                        "diagnostics": [{
+                            "code": "RND008",
+                            "severity": "error",
+                            "message": format!("tool {name} panicked; server remains available"),
+                        }],
+                    }),
+                ),
+            };
             let was_cancelled = payload["cancelled"].as_bool() == Some(true)
                 || payload["diagnostics"]
                     .as_array()
