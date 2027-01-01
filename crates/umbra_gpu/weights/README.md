@@ -20,10 +20,22 @@ gitignored; do not commit them.
   (`crates/umbra/src/bin/umbra_capture.rs`) from procedural scene
   families generated for training. No third-party datasets, no
   pretrained third-party model weights.
+- 1x weights fine-tuned 2027-01-01 for dense/dark scenes: CPU
+  G-buffer captures (256x144, 2-16 spp inputs, 128 spp references)
+  from 14 own scenes (showcase cottage variants, forest/cottage/
+  interior/character-closeup asset scenes, Lost Lamp, physics,
+  mechanical); 1,500 Adam steps (64x64 patches, Charbonnier +
+  gradient loss on log irradiance, flips/exposure augmentation,
+  NumPy trainer mirroring `neural_cpu.rs`), then blended 50/50 with
+  the original weights. Held-out frames (showcase f80, IK close-up,
+  forest, Cornell; 192 spp references): mean log-PSNR improved at
+  4/8/16 spp (29.89->31.02 / 31.99->32.70 / 33.28->33.62 dB) with
+  Cornell not regressed; darkest-decile blacks remain somewhat
+  lifted on dense scenes. 2x weights unchanged.
 - License: same as the repository (Apache-2.0).
 - SHA-256 of the **decoded** bytes (verify:
   `base64 -d umbra_1x.uwts.b64 | sha256sum`):
-  - `umbra_1x.uwts` `478bf1d8e88bc886bc98e362a0dd345cb929e90a0bff421dd25d1507c8b31a8c`
+  - `umbra_1x.uwts` `4484bd1c06ef0608c6be0d3345618d6cc8914f9c1fffeee09561fe0117e6d15e`
   - `umbra_2x.uwts` `ca02b7d6447f1063473f4e3073dc6fcea8dd35933bf0235750213452c8b4d3e9`
 
 ## Format (`UMBRWTS2`)
