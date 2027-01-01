@@ -296,9 +296,6 @@ fn conv_layer(
 ) {
     let ov_base = gid.z * 4u;
     let out_v4 = np.out_v4;
-    if ov_base >= out_v4 {
-        return;
-    }
     let kh = np.kh;
     let kw = np.kw;
     let pad = i32(kh / 2u);
