@@ -1,0 +1,47 @@
+// Umbra gallery: material & light showcase — glass dispersion, metals, clearcoat.
+scene "gallery materials" {
+    render { width 1280; height 720; samples 96; seed 5; tonemap "agx"; exposure 0.45; }
+    camera main { pos [0.4, 1.65, 5.6]; target [0, 0.85, -0.4]; fov 36; aperture 0.035; focus_distance 5.9; }
+
+    material floor { base [0.16,0.17,0.20]; roughness 0.35; metallic 0.1; node base checker 1.6 [0.32,0.34,0.40] [0.07,0.08,0.11]; }
+    material backdrop { base [0.05,0.07,0.13]; roughness 0.9; node base noise 1.2 [0.04,0.06,0.11] [0.08,0.11,0.20]; }
+    material glass { base [0.96,0.99,1.0]; roughness 0.03; transmission 1.0; ior 1.52; dispersion 0.06; }
+    material glass_teal { base [0.35,0.95,0.90]; roughness 0.05; transmission 0.92; ior 1.48; dispersion 0.04; }
+    material glass_amber { base [1.0,0.62,0.18]; roughness 0.05; transmission 0.92; ior 1.50; dispersion 0.05; }
+    material gold { base [1.0,0.71,0.29]; metallic 1.0; roughness 0.14; }
+    material chrome { base [0.95,0.96,0.98]; metallic 1.0; roughness 0.05; }
+    material copper { base [0.95,0.45,0.30]; metallic 1.0; roughness 0.20; }
+    material candy { base [0.85,0.08,0.16]; metallic 0.2; roughness 0.28; clearcoat 1.0; clearcoat_roughness 0.08; }
+    material ceramic { base [0.10,0.45,0.62]; roughness 0.32; clearcoat 0.9; clearcoat_roughness 0.12; node base marble 2.4 [0.12,0.52,0.70] [0.05,0.30,0.48]; }
+    material glow_warm { base [1.0,0.72,0.34]; emission [1.0,0.58,0.18]; emission_strength 3.2; }
+    material glow_cyan { base [0.4,0.95,1.0]; emission [0.15,0.75,1.0]; emission_strength 2.6; }
+    material pedestal { base [0.24,0.25,0.29]; roughness 0.5; metallic 0.3; node roughness noise 6 0.35 0.6; }
+
+    part "floor" { mesh plane 30; material floor; }
+    part "backdrop" { mesh cyclorama 16 7 3.5; material backdrop; pos [0, 0, -3.2]; }
+
+    part "ped_l" { mesh cylinder 0.62 0.55; material pedestal; pos [-1.65, 0.275, -0.5]; bevel 0.03; }
+    part "ped_c" { mesh cylinder 0.78 0.80; material pedestal; pos [0, 0.40, -0.7]; bevel 0.03; }
+    part "ped_r" { mesh cylinder 0.62 0.42; material pedestal; pos [1.65, 0.21, -0.5]; bevel 0.03; }
+
+    part "glass_orb" { mesh sphere 0.52; material glass; pos [0, 1.34, -0.7]; }
+    part "orb_core" { mesh sphere 0.11; material glow_warm; pos [0, 1.34, -0.7]; }
+    part "gold_torus" { mesh torus 0.42 0.15; material gold; pos [-1.65, 1.02, -0.5]; rot [18, -24, 0]; }
+    part "chrome_orb" { mesh sphere 0.34; material chrome; pos [1.65, 0.78, -0.5]; }
+    part "copper_knot" { mesh torus 0.24 0.09; material copper; pos [2.02, 0.30, 1.18]; rot [72, 15, 20]; }
+    part "teal_gem" { mesh sphere 0.32; material glass_teal; pos [-0.95, 0.32, 0.85]; }
+    part "amber_drop" { mesh lathe 36 [0.01,0, 0.24,0.06, 0.30,0.26, 0.20,0.52, 0.07,0.72, 0.01,0.80]; material glass_amber; pos [0.95, 0.0, 0.70]; }
+    part "candy_orb" { mesh sphere 0.30; material candy; pos [-2.35, 0.30, 0.55]; }
+    part "ceramic_vase" { mesh lathe 36 [0.01,0, 0.26,0.02, 0.34,0.22, 0.28,0.52, 0.15,0.78, 0.17,0.95, 0.22,1.02]; material ceramic; pos [2.40, 0.0, 0.45]; }
+    part "prism" { mesh extrude 0.55 [0,0.5, -0.42,0, 0.42,0]; material glass; pos [-1.15, 0.0, 1.35]; rot [0, 55, 0]; }
+    part "glow_bar_l" { mesh box 0.06 1.7 0.06; material glow_cyan; pos [-2.9, 0.85, -1.6]; rot [0, 0, 8]; }
+    part "glow_bar_r" { mesh box 0.06 1.7 0.06; material glow_warm; pos [2.9, 0.85, -1.6]; rot [0, 0, -8]; }
+    part "small_gold" { mesh sphere 0.17; material gold; pos [0.62, 0.17, 1.25]; }
+    part "small_chrome" { mesh sphere 0.13; material chrome; pos [-0.78, 0.13, 1.35]; }
+
+    light key { type area; shape rect [3.2, 2.2]; pos [-3.2, 4.2, 3.4]; rot [-42, -38, 0]; color [1.0, 0.90, 0.78]; power 520; }
+    light rim_cyan { type area; shape rect [2.6, 1.6]; pos [3.6, 2.6, -2.4]; rot [-25, 55, 0]; color [0.35, 0.75, 1.0]; power 340; }
+    light rim_warm { type point; pos [-3.4, 1.6, -2.2]; color [1.0, 0.55, 0.22]; power 45; }
+    light top { type area; shape rect [4, 1.2]; pos [0, 5.2, 0.6]; rot [-80, 0, 0]; color [0.9, 0.95, 1.0]; power 260; }
+    environment { color [0.012, 0.018, 0.035]; strength 1.0; fog_density 0.0; }
+}

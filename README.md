@@ -8,9 +8,9 @@
 
 [Quickstart](#quickstart) · [Gallery](#gallery) · [Example films](#example-films) · [Make a film](skills/umbra-movie/SKILL.md) · [Docs](docs/) · [Feature status](docs/FEATURES.md)
 
-![The Lamplighter — art-directed showcase scene rendered in Umbra](docs/images/lamplighter-hero.svg)
+![The Lamplighter at night — cinematic frame rendered in Umbra](docs/images/gallery-night.svg)
 
-*"The Lamplighter" — every mesh, material, light, and camera move written in code. CPU path tracer, final preset 1280×720 / 128 spp, denoised. Scene: [`examples/showcase/`](examples/showcase/).*
+*"The Lamplighter" at night — every mesh, material, light, and camera move written in code. CPU path tracer, 960×540 / 64 spp, denoised, bloom + vignette. Scene: [`examples/gallery/night.umbra`](examples/gallery/night.umbra).*
 
 </div>
 
@@ -59,21 +59,19 @@ pixels.
 
 Every frame below was rendered by Umbra itself — no external renderer,
 no AI image generation. Settings are stated per image; full notes in
-[docs/GALLERY.md](docs/GALLERY.md).
+[docs/GALLERY.md](docs/GALLERY.md), scenes in
+[`examples/gallery/`](examples/gallery/).
 
-![Lamplighter wave keyframe](docs/images/lamplighter-wave.svg)
+![The Lamplighter cottage in bright daylight](docs/images/gallery-day.svg)
 
-*Showcase keyframe, draft preset 960×540 / 32 spp, CPU path tracer +
-denoise. SDF-sculpted robot, subdivision cottage, fog, DOF, bloom.*
+*Same set relit for day: bright stylized cottage, SDF robot, subdivision
+timber framing. CPU path tracer, 960×540 / 64 spp, denoised.*
 
+![Glass, metal and clearcoat material showcase](docs/images/gallery-materials.svg)
 
-
-![Neural denoiser before and after retraining](docs/images/neural-before-after.svg)
-
-*Embedded neural denoiser at 4 spp, before vs after dense/dark-scene
-retraining (+1.13 dB held-out at 4 spp). CPU inference, same weights
-as the GPU WGSL path.*
-
+*Material showcase: glass transmission with dispersion, gold / chrome /
+copper, clearcoat ceramic. CPU path tracer, 960×540 / 96 spp, denoised,
+bloom + vignette.*
 
 ## Quickstart
 
