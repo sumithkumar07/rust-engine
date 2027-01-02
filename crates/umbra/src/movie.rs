@@ -1242,8 +1242,17 @@ fn write_movie_audio(
                     "dialogue audio path '{rel}' must stay inside the movie directory"
                 )));
             }
-            umbra_io::read_wav_stereo_48k(&base_dir.join(rel).to_string_lossy())
-                .map_err(|e| io_error(format!("cannot read dialogue audio '{rel}': {e}")))?
+            {
+                let report =
+                    umbra_io::read_wav_stereo_48k_report(&base_dir.join(rel).to_string_lossy())
+                        .map_err(|e| {
+                            io_error(format!("cannot read dialogue audio '{rel}': {e}"))
+                        })?;
+                for w in &report.warnings {
+                    eprintln!("warning[AUD001]: {w}");
+                }
+                report.samples
+            }
         } else {
             // Placeholder: gentle two-tone blip, pitch keyed by speaker.
             let hash: u32 = d

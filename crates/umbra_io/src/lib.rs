@@ -18,9 +18,10 @@ pub mod volume;
 pub mod zip_store;
 
 pub use audio::{
-    decode_wav_stereo_48k, encode_wav_pcm16_bytes, measure_bs1770_lufs, mix_audio_timeline,
-    read_wav_stereo_48k, synthesize_sfx, write_wav_pcm16, AudioClipSpec, AudioSource,
-    AudioSynthKind, MixedAudio, MIX_SAMPLE_RATE,
+    decode_wav_stereo_48k, decode_wav_stereo_48k_report, encode_wav_pcm16_bytes,
+    measure_bs1770_lufs, mix_audio_timeline, read_wav_stereo_48k, read_wav_stereo_48k_report,
+    synthesize_sfx, write_wav_pcm16, AudioClipSpec, AudioSource, AudioSynthKind, MixedAudio,
+    WavDecode, MAX_WAV_SECONDS, MIX_SAMPLE_RATE,
 };
 pub use fbx::{export_fbx, import_fbx};
 pub use gltf::{

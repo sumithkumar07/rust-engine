@@ -837,3 +837,92 @@ mod tests {
         }
     }
 }
+
+/// Oriented box for rotation-aware collision/audit queries.
+#[derive(Clone, Copy, Debug)]
+pub struct Obb {
+    pub center: Vec3,
+    /// Orthonormal axes (columns of the rotation).
+    pub axes: [Vec3; 3],
+    pub half: Vec3,
+}
+
+impl Obb {
+    pub fn from_quat(center: Vec3, rot: Quat, half: Vec3) -> Self {
+        let m = rot.to_mat4();
+        Self {
+            center,
+            axes: [
+                Vec3::new(m.m[0], m.m[1], m.m[2]),
+                Vec3::new(m.m[4], m.m[5], m.m[6]),
+                Vec3::new(m.m[8], m.m[9], m.m[10]),
+            ],
+            half,
+        }
+    }
+    /// Support radius along a unit direction.
+    pub fn radius_along(&self, dir: Vec3) -> f32 {
+        self.half.x * dir.dot(self.axes[0]).abs()
+            + self.half.y * dir.dot(self.axes[1]).abs()
+            + self.half.z * dir.dot(self.axes[2]).abs()
+    }
+}
+
+/// Separating-axis OBB overlap (15 axes). Returns `(normal, penetration)`
+/// with `normal` pointing from `a` toward `b`, or `None` when separated.
+/// Rotation-aware: unlike an AABB test, a long thin box rotated 45 degrees
+/// no longer reports phantom overlap with everything near its corners.
+pub fn obb_overlap(a: &Obb, b: &Obb) -> Option<(Vec3, f32)> {
+    let d = b.center - a.center;
+    let mut axes: Vec<Vec3> = Vec::with_capacity(15);
+    axes.extend_from_slice(&a.axes);
+    axes.extend_from_slice(&b.axes);
+    for x in a.axes {
+        for y in b.axes {
+            let c = x.cross(y);
+            if c.length_squared() > 1e-6 {
+                axes.push(c.normalize());
+            }
+        }
+    }
+    let mut best: Option<(Vec3, f32)> = None;
+    for axis in axes {
+        let dist = d.dot(axis);
+        let overlap = a.radius_along(axis) + b.radius_along(axis) - dist.abs();
+        if overlap <= 0.0 {
+            return None;
+        }
+        if best.is_none_or(|(_, p)| overlap < p) {
+            let n = if dist >= 0.0 { axis } else { -axis };
+            best = Some((n, overlap));
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod obb_tests {
+    use super::*;
+
+    #[test]
+    fn rotated_thin_box_has_no_phantom_overlap() {
+        // Long thin box along X rotated 45deg about Y; a small box near the
+        // AABB corner but clear of the actual OBB must not overlap.
+        let a = Obb::from_quat(
+            Vec3::ZERO,
+            Quat::from_euler_xyz_deg(Vec3::new(0.0, 45.0, 0.0)),
+            Vec3::new(2.0, 0.1, 0.1),
+        );
+        let corner = Obb::from_quat(Vec3::new(1.4, 0.0, 1.4), Quat::IDENTITY, Vec3::splat(0.1));
+        assert!(obb_overlap(&a, &corner).is_none());
+        // A box on the rotated long axis does overlap, normal along it.
+        let on_axis = Obb::from_quat(Vec3::new(1.2, 0.0, -1.2), Quat::IDENTITY, Vec3::splat(0.2));
+        let (n, pen) = obb_overlap(&a, &on_axis).expect("overlap");
+        assert!(pen > 0.0, "{n:?} {pen}"); // min axis is the thin Y extent
+                                           // Axis-aligned sanity: unit cubes 1.5 apart overlap by 0.5 on X.
+        let c1 = Obb::from_quat(Vec3::ZERO, Quat::IDENTITY, Vec3::splat(0.5));
+        let c2 = Obb::from_quat(Vec3::new(0.5, 0.0, 0.0), Quat::IDENTITY, Vec3::splat(0.5));
+        let (n, pen) = obb_overlap(&c1, &c2).unwrap();
+        assert!((pen - 0.5).abs() < 1e-5 && (n.x - 1.0).abs() < 1e-5);
+    }
+}

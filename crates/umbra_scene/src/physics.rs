@@ -1,6 +1,6 @@
 use umbra_dsl::Span;
 use umbra_geom::Mesh;
-use umbra_math::{Aabb, Mat4, Onb, Quat, Vec3};
+use umbra_math::{obb_overlap, Aabb, Mat4, Obb, Onb, Quat, Vec3};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PhysicsMode {
@@ -169,10 +169,13 @@ fn step_bodies(bodies: &mut [SimBody], gravity: Vec3, dt: f32) {
                 let top_y = bodies[j].pos.y;
                 let half_x = bodies[j].half.x;
                 let half_z = bodies[j].half.z;
+                // Rotation-aware support height: a tumbling box rests on
+                // its actual lowest extent, not its unrotated half.y.
                 let dyn_half_y = if bodies[i].is_sphere {
                     bodies[i].radius
                 } else {
-                    bodies[i].half.y
+                    Obb::from_quat(bodies[i].pos, bodies[i].rot, bodies[i].half)
+                        .radius_along(Vec3::Y)
                 };
                 let inside_xz = (bodies[i].pos.x - bodies[j].pos.x).abs()
                     <= half_x + bodies[i].half.x
@@ -211,9 +214,10 @@ fn step_bodies(bodies: &mut [SimBody], gravity: Vec3, dt: f32) {
             } else {
                 let s_pos = bodies[j].pos;
                 let s_half = bodies[j].half;
+                let s_rot = bodies[j].rot;
                 let s_rest = bodies[j].restitution;
                 let s_fric = bodies[j].friction;
-                resolve_pair_static(&mut bodies[i], s_pos, s_half, s_rest, s_fric);
+                resolve_pair_static(&mut bodies[i], s_pos, s_rot, s_half, s_rest, s_fric);
             }
         }
     }
@@ -323,23 +327,26 @@ pub fn simulate_physics_at_frame(
     PhysicsCache::default().poses_at(inputs, gravity, fps, frame)
 }
 
-fn resolve_pair_static(d: &mut SimBody, s_pos: Vec3, s_half: Vec3, s_rest: f32, s_fric: f32) {
-    let diff = d.pos - s_pos;
-    let sum_half = d.half + s_half;
-    let ov_x = sum_half.x - diff.x.abs();
-    let ov_y = sum_half.y - diff.y.abs();
-    let ov_z = sum_half.z - diff.z.abs();
-    if ov_x <= 0.0 || ov_y <= 0.0 || ov_z <= 0.0 {
-        return;
-    }
-    let normal = if ov_y <= ov_x && ov_y <= ov_z {
-        Vec3::new(0.0, if diff.y >= 0.0 { 1.0 } else { -1.0 }, 0.0)
-    } else if ov_x <= ov_z {
-        Vec3::new(if diff.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+fn resolve_pair_static(
+    d: &mut SimBody,
+    s_pos: Vec3,
+    s_rot: Quat,
+    s_half: Vec3,
+    s_rest: f32,
+    s_fric: f32,
+) {
+    // Rotation-aware OBB SAT (scoped: box colliders only; spheres keep
+    // their radius path via a cube of half=radius, planes handled above).
+    let d_half = if d.is_sphere {
+        Vec3::splat(d.radius)
     } else {
-        Vec3::new(0.0, 0.0, if diff.z >= 0.0 { 1.0 } else { -1.0 })
+        d.half
     };
-    let pen = ov_x.min(ov_y).min(ov_z);
+    let a = Obb::from_quat(s_pos, s_rot, s_half);
+    let b = Obb::from_quat(d.pos, d.rot, d_half);
+    let Some((normal, pen)) = obb_overlap(&a, &b) else {
+        return;
+    };
     d.pos += normal * pen;
     let vn = d.vel.dot(normal);
     if vn < 0.0 {
@@ -375,21 +382,23 @@ fn resolve_pair_dynamic(a: &mut SimBody, b: &mut SimBody) {
         let n = if dist > 1e-5 { diff / dist } else { Vec3::Y };
         (n, r_sum - dist)
     } else {
-        let sum_h = a.half + b.half;
-        let ov_x = sum_h.x - diff.x.abs();
-        let ov_y = sum_h.y - diff.y.abs();
-        let ov_z = sum_h.z - diff.z.abs();
-        if ov_x <= 0.0 || ov_y <= 0.0 || ov_z <= 0.0 {
-            return;
-        }
-        let n = if ov_y <= ov_x && ov_y <= ov_z {
-            Vec3::new(0.0, if diff.y >= 0.0 { 1.0 } else { -1.0 }, 0.0)
-        } else if ov_x <= ov_z {
-            Vec3::new(if diff.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+        // Rotation-aware OBB SAT for box-involved pairs.
+        let ah = if a.is_sphere {
+            Vec3::splat(a.radius)
         } else {
-            Vec3::new(0.0, 0.0, if diff.z >= 0.0 { 1.0 } else { -1.0 })
+            a.half
         };
-        (n, ov_x.min(ov_y).min(ov_z))
+        let bh = if b.is_sphere {
+            Vec3::splat(b.radius)
+        } else {
+            b.half
+        };
+        let oa = Obb::from_quat(a.pos, a.rot, ah);
+        let ob = Obb::from_quat(b.pos, b.rot, bh);
+        match obb_overlap(&oa, &ob) {
+            Some(v) => v,
+            None => return,
+        }
     };
 
     a.pos = a.pos - normal * (pen * (a.inv_mass / total_inv));

@@ -48,6 +48,7 @@ fn default_hint(code: &str) -> &'static str {
         "MOV" => "see docs/DSL.md (.movie format) or `umbra spec`",
         "CHR" => "check the character/play block named in the message",
         "AST" => "run `umbra spec` for the asset library list",
+        "AUD" => "check the audio clip named in the message (length/format)",
         _ => "run `umbra check --json` for structured diagnostics",
     }
 }

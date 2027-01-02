@@ -11,7 +11,8 @@ use umbra::{
 };
 
 use crate::report::{
-    check_report_scene_json, diagnostics_json, err_to_report, quality_json, report,
+    check_report_scene_json, description_json, diagnostics_json, err_to_report, quality_json,
+    report,
 };
 
 type SharedStdout = Arc<Mutex<io::Stdout>>;
@@ -762,6 +763,8 @@ fn dispatch_tool_with_context(name: &str, args: &Value, context: &RequestContext
                             "output": p,
                             "output_sha256": sha,
                             "quality": quality_json(&out.quality),
+                        "description": description_json(&out.description),
+                            "description": description_json(&out.description),
                         }),
                     ),
                     Err(e) => {
@@ -786,6 +789,8 @@ fn dispatch_tool_with_context(name: &str, args: &Value, context: &RequestContext
                             "duration_ms": out.duration_ms,
                             "output_sha256": umbra::sha256_hex(&out.framebuffer.rgb),
                             "quality": quality_json(&out.quality),
+                        "description": description_json(&out.description),
+                            "description": description_json(&out.description),
                         }),
                     ),
                     Err(e) => {

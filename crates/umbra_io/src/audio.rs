@@ -84,7 +84,23 @@ pub struct MixedAudio {
     pub duration_sec: f32,
 }
 
+/// Decoded WAV plus non-fatal warnings (e.g. >10 min truncation).
+/// Truncation must never be silent: callers surface `warnings` as
+/// diagnostics so agents know audio was cut.
+#[derive(Clone, Debug, Default)]
+pub struct WavDecode {
+    pub samples: Vec<[f32; 2]>,
+    pub warnings: Vec<String>,
+}
+
+/// Maximum decoded clip length kept, in seconds (10 minutes at 48 kHz).
+pub const MAX_WAV_SECONDS: f64 = 600.0;
+
 pub fn read_wav_stereo_48k(path: &str) -> Result<Vec<[f32; 2]>, IoError> {
+    Ok(read_wav_stereo_48k_report(path)?.samples)
+}
+
+pub fn read_wav_stereo_48k_report(path: &str) -> Result<WavDecode, IoError> {
     let meta =
         std::fs::metadata(path).map_err(|e| IoError(format!("cannot stat WAV '{path}': {e}")))?;
     if meta.len() > MAX_WAV_BYTES {
@@ -95,10 +111,14 @@ pub fn read_wav_stereo_48k(path: &str) -> Result<Vec<[f32; 2]>, IoError> {
     }
     let bytes =
         std::fs::read(path).map_err(|e| IoError(format!("cannot read WAV '{path}': {e}")))?;
-    decode_wav_stereo_48k(&bytes, path)
+    decode_wav_stereo_48k_report(&bytes, path)
 }
 
 pub fn decode_wav_stereo_48k(bytes: &[u8], label: &str) -> Result<Vec<[f32; 2]>, IoError> {
+    Ok(decode_wav_stereo_48k_report(bytes, label)?.samples)
+}
+
+pub fn decode_wav_stereo_48k_report(bytes: &[u8], label: &str) -> Result<WavDecode, IoError> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(IoError(format!(
             "'{label}' is not a valid RIFF/WAVE audio file"
@@ -190,14 +210,21 @@ pub fn decode_wav_stereo_48k(bytes: &[u8], label: &str) -> Result<Vec<[f32; 2]>,
         stereo.push([ch0.clamp(-1.0, 1.0), ch1.clamp(-1.0, 1.0)]);
     }
 
-    if sample_rate == MIX_SAMPLE_RATE {
-        return Ok(stereo);
+    let source_seconds = total_frames as f64 / f64::from(sample_rate);
+    let mut warnings = Vec::new();
+    if source_seconds > MAX_WAV_SECONDS {
+        warnings.push(format!(
+            "WAV '{label}' is {source_seconds:.1}s; truncated to {MAX_WAV_SECONDS:.0}s (10 minute decode cap) — split the clip or raise the cap deliberately"
+        ));
     }
-    Ok(resample_stereo_linear(
-        &stereo,
-        sample_rate,
-        MIX_SAMPLE_RATE,
-    ))
+    let cap = (MIX_SAMPLE_RATE as f64 * MAX_WAV_SECONDS) as usize;
+    let mut samples = if sample_rate == MIX_SAMPLE_RATE {
+        stereo
+    } else {
+        resample_stereo_linear(&stereo, sample_rate, MIX_SAMPLE_RATE)
+    };
+    samples.truncate(cap);
+    Ok(WavDecode { samples, warnings })
 }
 
 fn decode_sample(bytes: &[u8], tag: u16, bits: u16) -> f32 {
@@ -696,5 +723,30 @@ mod tests {
     fn malformed_wav_is_rejected() {
         assert!(decode_wav_stereo_48k(b"RIFF\x00\x00\x00\x00AVI ", "bad").is_err());
         assert!(decode_wav_stereo_48k(b"RIFF\x04\x00\x00\x00WAVE", "nofmt").is_err());
+    }
+}
+
+#[cfg(test)]
+mod wav_truncation_tests {
+    use super::*;
+
+    fn wav_bytes(rate: u32, seconds: f32) -> Vec<u8> {
+        let n = (rate as f32 * seconds) as usize;
+        let samples = vec![[0.1f32, 0.1]; n];
+        encode_wav_pcm16_bytes(rate, &samples).unwrap()
+    }
+
+    #[test]
+    fn over_ten_minutes_warns_and_truncates() {
+        // 601 s at 8 kHz resamples past the 10-minute 48 kHz cap.
+        let bytes = wav_bytes(8_000, 601.0);
+        let out = decode_wav_stereo_48k_report(&bytes, "long.wav").unwrap();
+        assert_eq!(out.samples.len(), 48_000 * 600);
+        assert_eq!(out.warnings.len(), 1);
+        assert!(out.warnings[0].contains("truncated"), "{}", out.warnings[0]);
+        // Short clip: no warning.
+        let short = decode_wav_stereo_48k_report(&wav_bytes(48_000, 1.0), "s.wav").unwrap();
+        assert!(short.warnings.is_empty());
+        assert_eq!(short.samples.len(), 48_000);
     }
 }

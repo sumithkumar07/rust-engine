@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use umbra::{
-    CheckReport, CompiledScene, Diagnostic, RenderQualityAudit, Severity, SpatialAudit, Tonemap,
-    UmbraError,
+    CheckReport, CompiledScene, Diagnostic, ImageDescription, RenderQualityAudit, Severity,
+    SpatialAudit, Tonemap, UmbraError,
 };
 
 pub const SCHEMA: &str = "umbra/report/v1";
@@ -235,6 +235,7 @@ pub fn err_to_report(cmd: &str, input: &str, err: &UmbraError) -> (i32, Value) {
             "rays": r.framebuffer.rays,
             "duration_ms": r.duration_ms,
             "quality": quality_json(&r.quality),
+            "description": description_json(&r.description),
         })),
         _ => None,
     };
@@ -242,4 +243,20 @@ pub fn err_to_report(cmd: &str, input: &str, err: &UmbraError) -> (i32, Value) {
         code,
         report(cmd, input, "error", code, diags, scene_v, render_v),
     )
+}
+
+pub fn description_json(d: &ImageDescription) -> Value {
+    json!({
+        "summary": d.summary,
+        "exposure": d.exposure,
+        "mean_luminance": round3(d.mean_luminance),
+        "brightness_grid": d.brightness_grid.iter().map(|v| round3(*v)).collect::<Vec<_>>(),
+        "brightest_region": d.brightest_region,
+        "dominant_colors": d.dominant_colors.iter()
+            .map(|(hex, pct)| json!({"hex": hex, "pct": round3(*pct)}))
+            .collect::<Vec<_>>(),
+        "layout": d.layout.iter()
+            .map(|(name, region, cov)| json!({"part": name, "region": region, "coverage_pct": round3(*cov)}))
+            .collect::<Vec<_>>(),
+    })
 }

@@ -14,8 +14,8 @@ use umbra::{
 };
 
 use report::{
-    check_report_scene_json, err_to_report, quality_json, report, scene_json, status_of,
-    tonemap_name, SCHEMA,
+    check_report_scene_json, description_json, err_to_report, quality_json, report, scene_json,
+    status_of, tonemap_name, SCHEMA,
 };
 
 #[derive(Parser)]
@@ -833,6 +833,7 @@ fn run(cli: &Cli) -> (i32, Value) {
         "output": out_str,
         "output_sha256": sha,
         "quality": quality_json(&rendered.quality),
+        "description": description_json(&rendered.description),
     });
     let st = status_of(&rendered.diagnostics);
     (

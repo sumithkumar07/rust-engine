@@ -29,7 +29,8 @@ pub use umbra_render::{
 };
 pub use umbra_scene::{
     audit::{
-        analyze_framebuffer_quality, audit_scene, RenderQualityAudit, SpatialAudit, SpatialIssue,
+        analyze_framebuffer_quality, audit_scene, describe_frame, ImageDescription,
+        RenderQualityAudit, SpatialAudit, SpatialIssue,
     },
     compile, evaluate_at_frame, validate, CompiledScene, Light, LightKind, Material,
     RenderSettings, SceneGraph, SceneStats, Texture, Tonemap,
@@ -260,6 +261,8 @@ pub struct RenderOutput {
     pub camera_name: String,
     pub audit: SpatialAudit,
     pub quality: RenderQualityAudit,
+    /// Structured image description for text-only agents.
+    pub description: ImageDescription,
     pub duration_ms: u64,
     pub backend: &'static str,
 }
@@ -463,6 +466,7 @@ pub fn render(
 
     let quality =
         analyze_framebuffer_quality(&fb.rgb, fb.width, fb.height, fb.non_finite_pixels, &audit);
+    let description = describe_frame(&compiled, &fb.rgb, fb.width, fb.height, &audit);
 
     let strict_errs = if opts.strict {
         let mut errs = strict_spatial_diagnostics(&audit);
@@ -496,6 +500,7 @@ pub fn render(
             camera_name: cam_name,
             audit,
             quality,
+            description: description.clone(),
             duration_ms,
             backend: backend_name,
         };
@@ -513,6 +518,7 @@ pub fn render(
         camera_name: cam_name,
         audit,
         quality,
+        description,
         duration_ms,
         backend: backend_name,
     })
@@ -1322,14 +1328,21 @@ pub(crate) fn scene_audio_clips(
                 let Some(path) = &tr.resolved_path else {
                     continue;
                 };
-                let mut decoded =
-                    umbra_io::read_wav_stereo_48k(&path.to_string_lossy()).map_err(|e| {
+                let report = umbra_io::read_wav_stereo_48k_report(&path.to_string_lossy())
+                    .map_err(|e| {
                         diags.push(Diagnostic::error("IO001", e.to_string(), tr.span));
                         UmbraError::Io {
                             diagnostics: diags.clone(),
                             scene: first.cloned().map(Box::new),
                         }
                     })?;
+                for w in &report.warnings {
+                    diags.push(
+                        Diagnostic::warning("AUD001", w.clone(), tr.span)
+                            .with_hint("split long clips into <=10 minute segments"),
+                    );
+                }
+                let mut decoded = report.samples;
                 if trim_front_sec > 0.0 {
                     let skip = (trim_front_sec * umbra_io::MIX_SAMPLE_RATE as f32).round() as usize;
                     if skip >= decoded.len() {

@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use umbra::{Backend, Diagnostic, ExportFormat, RenderOptions, SceneOptions, Span, Tonemap};
 
 use crate::report::{
-    check_report_scene_json, err_to_report, quality_json, report, status_of, tonemap_name,
+    check_report_scene_json, description_json, err_to_report, quality_json, report, status_of,
+    tonemap_name,
 };
 
 pub fn run_worker_stdio() -> i32 {
@@ -131,6 +132,8 @@ fn handle_worker_req(cmd: &str, req: &Value) -> (i32, Value) {
                         "output": out_path,
                         "output_sha256": sha,
                         "quality": quality_json(&out.quality),
+                        "description": description_json(&out.description),
+                            "description": description_json(&out.description),
                     });
                     (
                         0,

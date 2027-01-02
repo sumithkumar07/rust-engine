@@ -1,0 +1,558 @@
+// Umbra showcase: "The Lamplighter" - same engine, art-directed.
+scene "the lamplighter showcase" {
+    render { width 1280; height 720; samples 128; seed 99; tonemap "agx"; exposure 0.05; fps 12; }
+    camera main { pos [0.4, 2.05, 9.4]; target [0.0, 1.18, -0.7]; fov 40; aperture 0.035; focus_distance 9.2; }
+    material ground { base [0.07,0.18,0.10]; roughness 0.95; node base noise 2.2 [0.05,0.14,0.08] [0.11,0.26,0.12]; node bump noise 9 0.05; }
+    material path { base [0.34,0.33,0.32]; roughness 0.9; node base voronoi 3.5 [0.42,0.40,0.37] [0.24,0.23,0.22]; node bump noise 12 0.03; }
+    material stone { base [0.45,0.43,0.40]; roughness 0.92; node base voronoi 2.6 [0.55,0.52,0.47] [0.32,0.30,0.28]; node bump noise 10 0.04; }
+    material plaster { base [0.82,0.68,0.50]; roughness 0.85; node base noise 3.0 [0.86,0.72,0.54] [0.74,0.58,0.42]; node bump noise 14 0.015; }
+    material timber { base [0.30,0.18,0.10]; roughness 0.8; node base marble 2.0 [0.36,0.22,0.12] [0.20,0.12,0.07]; node bump noise 8 0.03; }
+    material roof { base [0.42,0.16,0.12]; roughness 0.75; node base noise 4.0 [0.50,0.20,0.14] [0.32,0.12,0.10]; node roughness noise 6 0.55 0.9; }
+    material door { base [0.12,0.35,0.38]; roughness 0.45; clearcoat 0.6; clearcoat_roughness 0.25; node base marble 1.6 [0.14,0.40,0.43] [0.08,0.26,0.30]; }
+    material window { base [1.0,0.72,0.35]; emission [1.0,0.62,0.24]; emission_strength 2.3; roughness 0.2; }
+    material iron { base [0.16,0.17,0.20]; metallic 0.85; roughness 0.42; node roughness noise 7 0.3 0.6; }
+    material brass { base [0.72,0.50,0.22]; metallic 0.95; roughness 0.28; }
+    material lamp_glass { base [1.0,0.78,0.42]; emission [1.0,0.66,0.28]; emission_strength 2.7; roughness 0.15; }
+    material trunk { base [0.26,0.16,0.10]; roughness 0.95; node base marble 2.4 [0.32,0.20,0.12] [0.17,0.10,0.06]; node bump noise 9 0.05; }
+    material leaf1 { base [0.07,0.27,0.14]; roughness 0.9; node base noise 3.2 [0.05,0.21,0.10] [0.13,0.36,0.17]; node bump noise 11 0.04; }
+    material leaf2 { base [0.10,0.34,0.16]; roughness 0.9; node base noise 2.6 [0.08,0.27,0.12] [0.17,0.43,0.20]; node bump noise 10 0.04; }
+    material pine { base [0.045,0.20,0.16]; roughness 0.92; node base noise 3.6 [0.035,0.16,0.12] [0.09,0.28,0.20]; }
+    material hill { base [0.07,0.18,0.16]; roughness 1.0; node base noise 0.8 [0.06,0.15,0.14] [0.10,0.24,0.20]; }
+    material paint { base [0.92,0.38,0.10]; metallic 0.25; roughness 0.34; clearcoat 0.8; clearcoat_roughness 0.18; node roughness noise 9 0.22 0.45; }
+    material cream { base [0.92,0.86,0.74]; metallic 0.15; roughness 0.3; clearcoat 0.7; clearcoat_roughness 0.2; }
+    material teal { base [0.10,0.48,0.52]; metallic 0.3; roughness 0.32; clearcoat 0.7; clearcoat_roughness 0.2; }
+    material darkmetal { base [0.20,0.23,0.28]; metallic 0.9; roughness 0.35; node roughness noise 8 0.25 0.5; }
+    material face { base [0.05,0.07,0.10]; metallic 0.4; roughness 0.18; clearcoat 1.0; clearcoat_roughness 0.08; }
+    material eye { base [0.5,1.0,1.0]; emission [0.35,1.6,1.9]; emission_strength 2.4; }
+    material heart { base [1.0,0.75,0.35]; emission [1.0,0.62,0.22]; emission_strength 3.4; }
+    material star_m { base [1.0,0.85,0.45]; emission [1.0,0.78,0.38]; emission_strength 4.5; }
+    material moon_m { base [0.92,0.94,1.0]; emission [0.75,0.82,1.0]; emission_strength 0.75; node base noise 1.8 [0.95,0.96,1.0] [0.72,0.76,0.86]; }
+    material smoke { base [0.75,0.78,0.85]; roughness 1.0; opacity 0.32; }
+    material flower1 { base [0.95,0.45,0.55]; roughness 0.6; }
+    material flower2 { base [0.98,0.80,0.30]; roughness 0.6; }
+    material mush_cap { base [0.75,0.22,0.16]; roughness 0.5; clearcoat 0.5; }
+    material mush_stem { base [0.88,0.80,0.66]; roughness 0.85; }
+    material star_dot { base [0.92,0.95,1.0]; roughness 1.0; }
+    material firefly { base [1.0,0.9,0.4]; emission [1.0,0.82,0.30]; emission_strength 6.0; }
+    part "ground" { mesh plane 60; material ground; }
+    part "hill0" { mesh sphere 1; material hill; pos [-9.000, -5.040, -13.000]; scale [7.000, 3.850, 4.900]; }
+    part "hill1" { mesh sphere 1; material hill; pos [2.000, -7.200, -16.000]; scale [10.000, 5.500, 7.000]; }
+    part "hill2" { mesh sphere 1; material hill; pos [11.000, -4.320, -12.000]; scale [6.000, 3.300, 4.200]; }
+    part "moon" { mesh sphere 0.7; material moon_m; pos [3.100, 6.100, -11.000]; }
+    part "star0" { mesh disk 0.028; material star_dot; pos [-3.876, 4.000, -10.745]; }
+    part "star1" { mesh disk 0.043; material star_dot; pos [0.789, 5.138, -13.710]; }
+    part "star2" { mesh disk 0.028; material star_dot; pos [-10.175, 5.498, -13.651]; }
+    part "star3" { mesh disk 0.033; material star_dot; pos [-1.661, 7.582, -13.381]; }
+    part "star4" { mesh disk 0.039; material star_dot; pos [2.804, 8.223, -11.114]; }
+    part "star5" { mesh disk 0.035; material star_dot; pos [10.478, 3.447, -9.708]; }
+    part "star6" { mesh disk 0.054; material star_dot; pos [-7.826, 3.824, -12.458]; }
+    part "star7" { mesh disk 0.038; material star_dot; pos [-7.024, 6.282, -10.805]; }
+    part "star8" { mesh disk 0.032; material star_dot; pos [1.050, 3.533, -13.702]; }
+    part "star9" { mesh disk 0.045; material star_dot; pos [3.969, 5.466, -12.429]; }
+    part "star10" { mesh disk 0.049; material star_dot; pos [-1.030, 4.789, -10.028]; }
+    part "star11" { mesh disk 0.056; material star_dot; pos [-5.630, 6.244, -11.374]; }
+    part "star12" { mesh disk 0.029; material star_dot; pos [5.048, 4.726, -9.099]; }
+    part "star13" { mesh disk 0.042; material star_dot; pos [-1.801, 7.213, -13.240]; }
+    part "star14" { mesh disk 0.045; material star_dot; pos [-10.137, 6.742, -10.177]; }
+    part "star15" { mesh disk 0.046; material star_dot; pos [8.261, 4.863, -10.524]; }
+    part "star16" { mesh disk 0.058; material star_dot; pos [1.758, 5.618, -9.800]; }
+    part "star17" { mesh disk 0.050; material star_dot; pos [-0.570, 6.720, -13.697]; }
+    part "star18" { mesh disk 0.035; material star_dot; pos [3.237, 8.463, -9.890]; }
+    part "star19" { mesh disk 0.041; material star_dot; pos [-2.513, 6.744, -13.887]; }
+    part "star20" { mesh disk 0.052; material star_dot; pos [-7.303, 3.821, -13.705]; }
+    part "star21" { mesh disk 0.055; material star_dot; pos [-8.155, 4.512, -12.045]; }
+    part "star22" { mesh disk 0.056; material star_dot; pos [-9.227, 5.581, -11.253]; }
+    part "star23" { mesh disk 0.040; material star_dot; pos [7.024, 7.779, -12.608]; }
+    part "star24" { mesh disk 0.030; material star_dot; pos [-3.107, 7.886, -9.211]; }
+    part "star25" { mesh disk 0.042; material star_dot; pos [-7.123, 4.429, -12.833]; }
+    part "star26" { mesh disk 0.040; material star_dot; pos [1.961, 4.593, -13.980]; }
+    part "star27" { mesh disk 0.049; material star_dot; pos [-2.876, 6.202, -9.235]; }
+    part "star28" { mesh disk 0.027; material star_dot; pos [0.341, 6.473, -10.619]; }
+    part "star29" { mesh disk 0.053; material star_dot; pos [8.790, 7.334, -9.627]; }
+    part "star30" { mesh disk 0.047; material star_dot; pos [-2.368, 5.315, -13.482]; }
+    part "star31" { mesh disk 0.031; material star_dot; pos [-9.631, 3.557, -12.956]; }
+    part "star32" { mesh disk 0.030; material star_dot; pos [-3.519, 3.479, -13.999]; }
+    part "star33" { mesh disk 0.056; material star_dot; pos [-8.768, 5.127, -13.872]; }
+    part "star34" { mesh disk 0.037; material star_dot; pos [2.510, 3.987, -12.739]; }
+    part "star35" { mesh disk 0.060; material star_dot; pos [-2.988, 3.851, -9.755]; }
+    part "star36" { mesh disk 0.029; material star_dot; pos [-0.748, 5.764, -13.571]; }
+    part "star37" { mesh disk 0.031; material star_dot; pos [-3.462, 4.603, -9.856]; }
+    part "path0" { mesh cylinder 0.34 0.07; material path; pos [-0.076, 0.035, 4.600]; rot [0.00, 171.18, 0.00]; scale [1.038, 1.000, 0.694]; bevel 0.02; }
+    part "path1" { mesh cylinder 0.34 0.07; material path; pos [0.240, 0.035, 4.173]; rot [0.00, 4.87, 0.00]; scale [1.038, 1.000, 0.944]; bevel 0.02; }
+    part "path2" { mesh cylinder 0.34 0.07; material path; pos [0.509, 0.035, 3.747]; rot [0.00, 125.32, 0.00]; scale [0.918, 1.000, 0.760]; bevel 0.02; }
+    part "path3" { mesh cylinder 0.34 0.07; material path; pos [0.595, 0.035, 3.320]; rot [0.00, 138.95, 0.00]; scale [1.040, 1.000, 0.884]; bevel 0.02; }
+    part "path4" { mesh cylinder 0.34 0.07; material path; pos [0.795, 0.035, 2.893]; rot [0.00, 40.15, 0.00]; scale [1.165, 1.000, 0.945]; bevel 0.02; }
+    part "path5" { mesh cylinder 0.34 0.07; material path; pos [1.027, 0.035, 2.467]; rot [0.00, 145.09, 0.00]; scale [1.168, 1.000, 0.872]; bevel 0.02; }
+    part "path6" { mesh cylinder 0.34 0.07; material path; pos [1.047, 0.035, 2.040]; rot [0.00, 93.17, 0.00]; scale [0.960, 1.000, 0.659]; bevel 0.02; }
+    part "path7" { mesh cylinder 0.34 0.07; material path; pos [1.108, 0.035, 1.613]; rot [0.00, 50.30, 0.00]; scale [0.917, 1.000, 0.858]; bevel 0.02; }
+    part "path8" { mesh cylinder 0.34 0.07; material path; pos [1.321, 0.035, 1.187]; rot [0.00, 80.50, 0.00]; scale [1.222, 1.000, 0.946]; bevel 0.02; }
+    part "path9" { mesh cylinder 0.34 0.07; material path; pos [1.357, 0.035, 0.760]; rot [0.00, 65.63, 0.00]; scale [0.899, 1.000, 0.718]; bevel 0.02; }
+    part "path10" { mesh cylinder 0.34 0.07; material path; pos [1.246, 0.035, 0.333]; rot [0.00, 36.79, 0.00]; scale [1.081, 1.000, 0.920]; bevel 0.02; }
+    part "path11" { mesh cylinder 0.34 0.07; material path; pos [1.334, 0.035, -0.093]; rot [0.00, 86.31, 0.00]; scale [1.094, 1.000, 0.890]; bevel 0.02; }
+    part "path12" { mesh cylinder 0.34 0.07; material path; pos [1.175, 0.035, -0.520]; rot [0.00, 118.91, 0.00]; scale [1.209, 1.000, 0.885]; bevel 0.02; }
+    part "path13" { mesh cylinder 0.34 0.07; material path; pos [1.225, 0.035, -0.947]; rot [0.00, 86.05, 0.00]; scale [0.880, 1.000, 0.887]; bevel 0.02; }
+    part "path14" { mesh cylinder 0.34 0.07; material path; pos [1.086, 0.035, -1.373]; rot [0.00, 144.15, 0.00]; scale [1.237, 1.000, 0.769]; bevel 0.02; }
+    part "path15" { mesh cylinder 0.34 0.07; material path; pos [1.012, 0.035, -1.800]; rot [0.00, 170.42, 0.00]; scale [1.126, 1.000, 0.701]; bevel 0.02; }
+    group "cottage" { pos [-3.15, 0, -2.7]; rot [0, 20, 0];
+        part "foundation" { mesh box 3.3 0.55 2.7; material stone; pos [0.000, 0.270, 0.000]; bevel 0.05; }
+        part "walls" { mesh box 3.0 2.0 2.4; material plaster; pos [0.000, 1.500, 0.000]; bevel 0.06; }
+        part "beam_v0" { mesh box 0.13 2.0 0.08; material timber; pos [-1.480, 1.500, 1.220]; }
+        part "beam_v1" { mesh box 0.13 2.0 0.08; material timber; pos [-0.750, 1.500, 1.220]; }
+        part "beam_v2" { mesh box 0.13 2.0 0.08; material timber; pos [0.000, 1.500, 1.220]; }
+        part "beam_v3" { mesh box 0.13 2.0 0.08; material timber; pos [0.750, 1.500, 1.220]; }
+        part "beam_v4" { mesh box 0.13 2.0 0.08; material timber; pos [1.480, 1.500, 1.220]; }
+        part "beam_h0" { mesh box 3.05 0.13 0.08; material timber; pos [0.000, 0.620, 1.220]; }
+        part "beam_h1" { mesh box 3.05 0.13 0.08; material timber; pos [0.000, 1.500, 1.220]; }
+        part "beam_h2" { mesh box 3.05 0.13 0.08; material timber; pos [0.000, 2.420, 1.220]; }
+        part "beam_d0" { mesh box 0.11 1.05 0.07; material timber; pos [-1.100, 1.050, 1.230]; rot [0.00, 0.00, 38.00]; }
+        part "beam_d1" { mesh box 0.11 1.05 0.07; material timber; pos [1.100, 1.050, 1.230]; rot [0.00, 0.00, -38.00]; }
+        part "beam_d2" { mesh box 0.11 1.05 0.07; material timber; pos [-1.100, 1.950, 1.230]; rot [0.00, 0.00, -38.00]; }
+        part "beam_d3" { mesh box 0.11 1.05 0.07; material timber; pos [1.100, 1.950, 1.230]; rot [0.00, 0.00, 38.00]; }
+        part "roof_l" { mesh box 2.15 0.14 3.1; material roof; pos [-0.860, 3.020, 0.000]; rot [0.00, 0.00, 38.00]; bevel 0.03; }
+        part "shingle_l0" { mesh box 0.34 0.05 3.14; material roof; pos [-1.490, 2.617, 0.000]; rot [0.00, 0.00, 38.00]; }
+        part "shingle_l1" { mesh box 0.34 0.05 3.14; material roof; pos [-1.175, 2.864, 0.000]; rot [0.00, 0.00, 38.00]; }
+        part "shingle_l2" { mesh box 0.34 0.05 3.14; material roof; pos [-0.860, 3.110, 0.000]; rot [0.00, 0.00, 38.00]; }
+        part "shingle_l3" { mesh box 0.34 0.05 3.14; material roof; pos [-0.545, 3.356, 0.000]; rot [0.00, 0.00, 38.00]; }
+        part "shingle_l4" { mesh box 0.34 0.05 3.14; material roof; pos [-0.230, 3.603, 0.000]; rot [0.00, 0.00, 38.00]; }
+        part "roof_r" { mesh box 2.15 0.14 3.1; material roof; pos [0.860, 3.020, 0.000]; rot [0.00, 0.00, -38.00]; bevel 0.03; }
+        part "shingle_r0" { mesh box 0.34 0.05 3.14; material roof; pos [0.230, 3.603, 0.000]; rot [0.00, 0.00, -38.00]; }
+        part "shingle_r1" { mesh box 0.34 0.05 3.14; material roof; pos [0.545, 3.356, 0.000]; rot [0.00, 0.00, -38.00]; }
+        part "shingle_r2" { mesh box 0.34 0.05 3.14; material roof; pos [0.860, 3.110, 0.000]; rot [0.00, 0.00, -38.00]; }
+        part "shingle_r3" { mesh box 0.34 0.05 3.14; material roof; pos [1.175, 2.864, 0.000]; rot [0.00, 0.00, -38.00]; }
+        part "shingle_r4" { mesh box 0.34 0.05 3.14; material roof; pos [1.490, 2.617, 0.000]; rot [0.00, 0.00, -38.00]; }
+        part "ridge" { mesh cylinder 0.11 3.2; material timber; pos [0.000, 3.620, 0.000]; rot [90.00, 0.00, 0.00]; }
+        part "gable" { mesh extrude 0.12 [-1.5,0, 1.5,0, 0,1.15]; material plaster; pos [0.000, 2.500, 1.140]; }
+        part "chimney" { mesh box 0.5 1.3 0.5; material stone; pos [0.950, 3.550, -0.500]; bevel 0.03; }
+        part "chimney_cap" { mesh box 0.66 0.12 0.66; material stone; pos [0.950, 4.240, -0.500]; }
+        part "door" { mesh box 0.78 1.5 0.09; material door; pos [0.550, 1.280, 1.240]; bevel 0.03; }
+        part "door_arch" { mesh cylinder 0.39 0.09; material door; pos [0.550, 2.030, 1.240]; rot [90.00, 0.00, 0.00]; }
+        part "door_frame" { mesh torus 0.44 0.05; material timber; pos [0.550, 2.030, 1.270]; }
+        part "door_plank0" { mesh box 0.04 1.44 0.03; material timber; pos [0.320, 1.280, 1.300]; }
+        part "door_plank1" { mesh box 0.04 1.44 0.03; material timber; pos [0.550, 1.280, 1.300]; }
+        part "door_plank2" { mesh box 0.04 1.44 0.03; material timber; pos [0.780, 1.280, 1.300]; }
+        part "knob" { mesh sphere 0.055; material brass; pos [0.820, 1.280, 1.330]; }
+        part "step" { mesh box 1.1 0.16 0.55; material stone; pos [0.550, 0.420, 1.500]; bevel 0.03; }
+        part "porch_post0" { mesh cylinder 0.06 1.9; material timber; pos [-0.050, 1.450, 1.950]; }
+        part "porch_post1" { mesh cylinder 0.06 1.9; material timber; pos [1.150, 1.450, 1.950]; }
+        part "porch_roof" { mesh box 1.7 0.09 0.95; material roof; pos [0.550, 2.480, 1.720]; rot [18.00, 0.00, 0.00]; }
+        part "win_l_glow" { mesh box 0.62 0.78 0.06; material window; pos [-0.950, 1.650, 1.240]; rot [0.00, 0.00, 0.00]; }
+        part "win_l_ft" { mesh box 0.74 0.09 0.09; material timber; pos [-0.950, 2.080, 1.260]; rot [0.00, 0.00, 0.00]; }
+        part "win_l_fb" { mesh box 0.74 0.09 0.09; material timber; pos [-0.950, 1.220, 1.260]; rot [0.00, 0.00, 0.00]; }
+        part "win_l_mv" { mesh box 0.05 0.78 0.05; material timber; pos [-0.950, 1.650, 1.290]; rot [0.00, 0.00, 0.00]; }
+        part "win_l_mh" { mesh box 0.62 0.05 0.05; material timber; pos [-0.950, 1.650, 1.290]; rot [0.00, 0.00, 0.00]; }
+        part "win_l_box" { mesh box 0.8 0.16 0.22; material timber; pos [-0.950, 1.090, 1.340]; rot [0.00, 0.00, 0.00]; }
+        part "win_l_fl0" { mesh lathe 8 [0.01,-0.05, 0.06,-0.02, 0.07,0.02, 0.03,0.06, 0.01,0.065]; material flower2; pos [-1.250, 1.210, 1.360]; }
+        part "win_l_lf0" { mesh lathe 8 [0.01,-0.06, 0.08,-0.02, 0.09,0.03, 0.04,0.07, 0.01,0.075]; material leaf2; pos [-1.270, 1.150, 1.320]; scale [1.000, 0.700, 1.000]; }
+        part "win_l_fl1" { mesh lathe 8 [0.01,-0.05, 0.06,-0.02, 0.07,0.02, 0.03,0.06, 0.01,0.065]; material flower1; pos [-1.100, 1.210, 1.360]; }
+        part "win_l_lf1" { mesh lathe 8 [0.01,-0.06, 0.08,-0.02, 0.09,0.03, 0.04,0.07, 0.01,0.075]; material leaf2; pos [-1.110, 1.150, 1.320]; scale [1.000, 0.700, 1.000]; }
+        part "win_l_fl2" { mesh lathe 8 [0.01,-0.05, 0.06,-0.02, 0.07,0.02, 0.03,0.06, 0.01,0.065]; material flower2; pos [-0.950, 1.210, 1.360]; }
+        part "win_l_lf2" { mesh lathe 8 [0.01,-0.06, 0.08,-0.02, 0.09,0.03, 0.04,0.07, 0.01,0.075]; material leaf2; pos [-0.950, 1.150, 1.320]; scale [1.000, 0.700, 1.000]; }
+        part "win_l_fl3" { mesh lathe 8 [0.01,-0.05, 0.06,-0.02, 0.07,0.02, 0.03,0.06, 0.01,0.065]; material flower1; pos [-0.800, 1.210, 1.360]; }
+        part "win_l_lf3" { mesh lathe 8 [0.01,-0.06, 0.08,-0.02, 0.09,0.03, 0.04,0.07, 0.01,0.075]; material leaf2; pos [-0.790, 1.150, 1.320]; scale [1.000, 0.700, 1.000]; }
+        part "win_l_fl4" { mesh lathe 8 [0.01,-0.05, 0.06,-0.02, 0.07,0.02, 0.03,0.06, 0.01,0.065]; material flower2; pos [-0.650, 1.210, 1.360]; }
+        part "win_l_lf4" { mesh lathe 8 [0.01,-0.06, 0.08,-0.02, 0.09,0.03, 0.04,0.07, 0.01,0.075]; material leaf2; pos [-0.630, 1.150, 1.320]; scale [1.000, 0.700, 1.000]; }
+        part "win_r_glow" { mesh box 0.62 0.78 0.06; material window; pos [1.180, 1.650, 1.240]; rot [0.00, 0.00, 0.00]; }
+        part "win_r_ft" { mesh box 0.74 0.09 0.09; material timber; pos [1.180, 2.080, 1.260]; rot [0.00, 0.00, 0.00]; }
+        part "win_r_fb" { mesh box 0.74 0.09 0.09; material timber; pos [1.180, 1.220, 1.260]; rot [0.00, 0.00, 0.00]; }
+        part "win_r_mv" { mesh box 0.05 0.78 0.05; material timber; pos [1.180, 1.650, 1.290]; rot [0.00, 0.00, 0.00]; }
+        part "win_r_mh" { mesh box 0.62 0.05 0.05; material timber; pos [1.180, 1.650, 1.290]; rot [0.00, 0.00, 0.00]; }
+        part "win_r_box" { mesh box 0.8 0.16 0.22; material timber; pos [1.180, 1.090, 1.340]; rot [0.00, 0.00, 0.00]; }
+        part "win_r_fl0" { mesh lathe 8 [0.01,-0.05, 0.06,-0.02, 0.07,0.02, 0.03,0.06, 0.01,0.065]; material flower2; pos [0.880, 1.210, 1.360]; }
+        part "win_r_lf0" { mesh lathe 8 [0.01,-0.06, 0.08,-0.02, 0.09,0.03, 0.04,0.07, 0.01,0.075]; material leaf2; pos [0.860, 1.150, 1.320]; scale [1.000, 0.700, 1.000]; }
+        part "win_r_fl1" { mesh lathe 8 [0.01,-0.05, 0.06,-0.02, 0.07,0.02, 0.03,0.06, 0.01,0.065]; material flower1; pos [1.030, 1.210, 1.360]; }
+        part "win_r_lf1" { mesh lathe 8 [0.01,-0.06, 0.08,-0.02, 0.09,0.03, 0.04,0.07, 0.01,0.075]; material leaf2; pos [1.020, 1.150, 1.320]; scale [1.000, 0.700, 1.000]; }
+        part "win_r_fl2" { mesh lathe 8 [0.01,-0.05, 0.06,-0.02, 0.07,0.02, 0.03,0.06, 0.01,0.065]; material flower2; pos [1.180, 1.210, 1.360]; }
+        part "win_r_lf2" { mesh lathe 8 [0.01,-0.06, 0.08,-0.02, 0.09,0.03, 0.04,0.07, 0.01,0.075]; material leaf2; pos [1.180, 1.150, 1.320]; scale [1.000, 0.700, 1.000]; }
+        part "win_r_fl3" { mesh lathe 8 [0.01,-0.05, 0.06,-0.02, 0.07,0.02, 0.03,0.06, 0.01,0.065]; material flower1; pos [1.330, 1.210, 1.360]; }
+        part "win_r_lf3" { mesh lathe 8 [0.01,-0.06, 0.08,-0.02, 0.09,0.03, 0.04,0.07, 0.01,0.075]; material leaf2; pos [1.340, 1.150, 1.320]; scale [1.000, 0.700, 1.000]; }
+        part "win_r_fl4" { mesh lathe 8 [0.01,-0.05, 0.06,-0.02, 0.07,0.02, 0.03,0.06, 0.01,0.065]; material flower2; pos [1.480, 1.210, 1.360]; }
+        part "win_r_lf4" { mesh lathe 8 [0.01,-0.06, 0.08,-0.02, 0.09,0.03, 0.04,0.07, 0.01,0.075]; material leaf2; pos [1.500, 1.150, 1.320]; scale [1.000, 0.700, 1.000]; }
+        part "attic_glow" { mesh cylinder 0.30 0.05; material window; pos [0.000, 2.920, 1.630]; rot [90.00, 0.00, 0.00]; }
+        part "attic_ring" { mesh torus 0.32 0.045; material timber; pos [0.000, 2.920, 1.650]; }
+        part "attic_mv" { mesh box 0.04 0.6 0.04; material timber; pos [0.000, 2.920, 1.660]; }
+        part "attic_mh" { mesh box 0.6 0.04 0.04; material timber; pos [0.000, 2.920, 1.660]; }
+        part "lantern_chain" { mesh cylinder 0.015 0.3; material iron; pos [-0.050, 2.280, 1.950]; }
+        part "lantern_glass" { mesh sphere 0.11; material lamp_glass; pos [-0.050, 2.050, 1.950]; scale [1.000, 1.250, 1.000]; }
+        part "lantern_cap" { mesh cone 0.16 0.14; material iron; pos [-0.050, 2.240, 1.950]; }
+    }
+    group "smoke" { pos [-2.05, 4.35, -3.35];
+        part "puff0" { mesh sphere 0.16; material smoke; pos [0.000, 0.000, 0.000]; scale [1.250, 0.800, 1.000]; }
+        part "puff1" { mesh sphere 0.23; material smoke; pos [0.160, 0.300, -0.050]; scale [1.250, 0.800, 1.000]; }
+        part "puff2" { mesh sphere 0.30; material smoke; pos [0.320, 0.600, -0.100]; scale [1.250, 0.800, 1.000]; }
+        part "puff3" { mesh sphere 0.37; material smoke; pos [0.480, 0.900, -0.150]; scale [1.250, 0.800, 1.000]; }
+        part "puff4" { mesh sphere 0.44; material smoke; pos [0.640, 1.200, -0.200]; scale [1.250, 0.800, 1.000]; }
+        part "puff5" { mesh sphere 0.51; material smoke; pos [0.800, 1.500, -0.250]; scale [1.250, 0.800, 1.000]; }
+    }
+    part "oak_r_trunk" { mesh tube 0.149 [[4.35,0,-2.90],[4.49,1.03,-2.90],[4.29,1.95,-2.90]]; material trunk; }
+    part "oak_r_br0" { mesh tube 0.069 [[4.35,1.78,-2.90],[4.83,2.71,-2.85],[5.15,2.64,-2.80]]; material trunk; }
+    part "oak_r_br1" { mesh tube 0.069 [[4.35,1.78,-2.90],[3.83,2.77,-2.95],[3.49,2.82,-3.00]]; material trunk; }
+    part "oak_r_br2" { mesh tube 0.069 [[4.35,1.78,-2.90],[4.45,2.95,-2.77],[4.52,3.33,-2.65]]; material trunk; }
+    part "oak_r_leaf0" { mesh sdf 20 sphere [0,0,0] 1.208 smooth_union 0.18 sphere [0.423,0.302,0] 0.749; material leaf2; pos [4.350, 3.162, -2.900]; manifold true; }
+    part "oak_r_leaf1" { mesh sdf 20 sphere [0,0,0] 0.828 smooth_union 0.18 sphere [0.290,0.207,0] 0.513; material leaf1; pos [5.212, 2.702, -2.728]; manifold true; }
+    part "oak_r_leaf2" { mesh sdf 20 sphere [0,0,0] 0.897 smooth_union 0.18 sphere [0.314,0.224,0] 0.556; material leaf2; pos [3.430, 2.875, -3.015]; manifold true; }
+    part "oak_r_leaf3" { mesh sdf 20 sphere [0,0,0] 0.805 smooth_union 0.18 sphere [0.282,0.201,0] 0.499; material leaf1; pos [4.637, 3.737, -3.130]; manifold true; }
+    part "oak_r_leaf4" { mesh sdf 20 sphere [0,0,0] 0.713 smooth_union 0.18 sphere [0.250,0.178,0] 0.442; material leaf2; pos [3.947, 3.622, -2.555]; manifold true; }
+    part "oak_r_leaf5" { mesh sdf 20 sphere [0,0,0] 0.632 smooth_union 0.18 sphere [0.221,0.158,0] 0.392; material leaf1; pos [4.982, 3.393, -2.440]; manifold true; }
+    part "oak_l_trunk" { mesh tube 0.123 [[-5.60,0,-1.80],[-5.49,0.85,-1.80],[-5.65,1.61,-1.80]]; material trunk; }
+    part "oak_l_br0" { mesh tube 0.057 [[-5.60,1.47,-1.80],[-5.20,2.24,-1.75],[-4.93,2.18,-1.70]]; material trunk; }
+    part "oak_l_br1" { mesh tube 0.057 [[-5.60,1.47,-1.80],[-6.03,2.29,-1.85],[-6.31,2.33,-1.90]]; material trunk; }
+    part "oak_l_br2" { mesh tube 0.057 [[-5.60,1.47,-1.80],[-5.51,2.44,-1.68],[-5.46,2.75,-1.55]]; material trunk; }
+    part "oak_l_leaf0" { mesh sdf 20 sphere [0,0,0] 0.997 smooth_union 0.18 sphere [0.349,0.249,0] 0.618; material leaf2; pos [-5.600, 2.612, -1.800]; manifold true; }
+    part "oak_l_leaf1" { mesh sdf 20 sphere [0,0,0] 0.684 smooth_union 0.18 sphere [0.239,0.171,0] 0.424; material leaf1; pos [-4.887, 2.232, -1.657]; manifold true; }
+    part "oak_l_leaf2" { mesh sdf 20 sphere [0,0,0] 0.741 smooth_union 0.18 sphere [0.259,0.185,0] 0.459; material leaf2; pos [-6.360, 2.375, -1.895]; manifold true; }
+    part "oak_l_leaf3" { mesh sdf 20 sphere [0,0,0] 0.665 smooth_union 0.18 sphere [0.233,0.166,0] 0.412; material leaf1; pos [-5.362, 3.087, -1.990]; manifold true; }
+    part "oak_l_leaf4" { mesh sdf 20 sphere [0,0,0] 0.589 smooth_union 0.18 sphere [0.206,0.147,0] 0.365; material leaf2; pos [-5.932, 2.992, -1.515]; manifold true; }
+    part "oak_l_leaf5" { mesh sdf 20 sphere [0,0,0] 0.522 smooth_union 0.18 sphere [0.183,0.131,0] 0.324; material leaf1; pos [-5.077, 2.803, -1.420]; manifold true; }
+    part "pine1_trunk" { mesh cylinder 0.09 1.0; material trunk; pos [-4.900, 0.625, -4.200]; scale [1.250, 1.250, 1.250]; }
+    part "pine1_tier0" { mesh cone 1.312 1.562; material pine; pos [-4.900, 1.438, -4.200]; taper 0.85; }
+    part "pine1_tier1" { mesh cone 1.038 1.562; material pine; pos [-4.900, 2.212, -4.200]; taper 0.85; }
+    part "pine1_tier2" { mesh cone 0.763 1.562; material pine; pos [-4.900, 2.987, -4.200]; taper 0.85; }
+    part "pine1_tier3" { mesh cone 0.488 1.562; material pine; pos [-4.900, 3.762, -4.200]; taper 0.85; }
+    part "pine1_tip" { mesh sphere 0.09; material star_m; pos [-4.900, 4.812, -4.200]; }
+    part "pine2_trunk" { mesh cylinder 0.09 1.0; material trunk; pos [5.900, 0.700, -4.600]; scale [1.400, 1.400, 1.400]; }
+    part "pine2_tier0" { mesh cone 1.470 1.750; material pine; pos [5.900, 1.610, -4.600]; taper 0.85; }
+    part "pine2_tier1" { mesh cone 1.162 1.750; material pine; pos [5.900, 2.478, -4.600]; taper 0.85; }
+    part "pine2_tier2" { mesh cone 0.854 1.750; material pine; pos [5.900, 3.346, -4.600]; taper 0.85; }
+    part "pine2_tier3" { mesh cone 0.546 1.750; material pine; pos [5.900, 4.214, -4.600]; taper 0.85; }
+    part "pine2_tip" { mesh sphere 0.09; material star_m; pos [5.900, 5.390, -4.600]; }
+    part "pine3_trunk" { mesh cylinder 0.09 1.0; material trunk; pos [3.400, 0.500, -5.200]; scale [1.000, 1.000, 1.000]; }
+    part "pine3_tier0" { mesh cone 1.050 1.250; material pine; pos [3.400, 1.150, -5.200]; taper 0.85; }
+    part "pine3_tier1" { mesh cone 0.830 1.250; material pine; pos [3.400, 1.770, -5.200]; taper 0.85; }
+    part "pine3_tier2" { mesh cone 0.610 1.250; material pine; pos [3.400, 2.390, -5.200]; taper 0.85; }
+    part "pine3_tier3" { mesh cone 0.390 1.250; material pine; pos [3.400, 3.010, -5.200]; taper 0.85; }
+    part "pine3_tip" { mesh sphere 0.09; material star_m; pos [3.400, 3.850, -5.200]; }
+    part "pine4_trunk" { mesh cylinder 0.09 1.0; material trunk; pos [-6.800, 0.750, -4.800]; scale [1.500, 1.500, 1.500]; }
+    part "pine4_tier0" { mesh cone 1.575 1.875; material pine; pos [-6.800, 1.725, -4.800]; taper 0.85; }
+    part "pine4_tier1" { mesh cone 1.245 1.875; material pine; pos [-6.800, 2.655, -4.800]; taper 0.85; }
+    part "pine4_tier2" { mesh cone 0.915 1.875; material pine; pos [-6.800, 3.585, -4.800]; taper 0.85; }
+    part "pine4_tier3" { mesh cone 0.585 1.875; material pine; pos [-6.800, 4.515, -4.800]; taper 0.85; }
+    part "pine4_tip" { mesh sphere 0.09; material star_m; pos [-6.800, 5.775, -4.800]; }
+    part "pine5_trunk" { mesh cylinder 0.09 1.0; material trunk; pos [7.000, 0.550, -2.600]; scale [1.100, 1.100, 1.100]; }
+    part "pine5_tier0" { mesh cone 1.155 1.375; material pine; pos [7.000, 1.265, -2.600]; taper 0.85; }
+    part "pine5_tier1" { mesh cone 0.913 1.375; material pine; pos [7.000, 1.947, -2.600]; taper 0.85; }
+    part "pine5_tier2" { mesh cone 0.671 1.375; material pine; pos [7.000, 2.629, -2.600]; taper 0.85; }
+    part "pine5_tier3" { mesh cone 0.429 1.375; material pine; pos [7.000, 3.311, -2.600]; taper 0.85; }
+    part "pine5_tip" { mesh sphere 0.09; material star_m; pos [7.000, 4.235, -2.600]; }
+    part "lamp_base" { mesh lathe 24 [0.30,0, 0.30,0.10, 0.16,0.22, 0.11,0.55, 0.15,0.68, 0.09,0.82]; material iron; pos [2.450, 0.000, -0.750]; }
+    part "lamp_pole" { mesh cylinder 0.055 1.75; material iron; pos [2.450, 1.650, -0.750]; }
+    part "lamp_collar" { mesh torus 0.10 0.035; material brass; pos [2.450, 2.180, -0.750]; rot [90.00, 0.00, 0.00]; }
+    part "lamp_globe" { mesh sphere 0.225; material lamp_glass; pos [2.450, 2.720, -0.750]; scale [1.000, 1.120, 1.000]; }
+    part "lamp_cap" { mesh cone 0.42 0.34; material iron; pos [2.450, 3.160, -0.750]; }
+    part "lamp_finial" { mesh sphere 0.07; material brass; pos [2.450, 3.400, -0.750]; }
+    part "lamp_rib0" { mesh box 0.035 0.58 0.035; material iron; pos [2.641, 2.720, -0.559]; }
+    part "lamp_rib1" { mesh box 0.035 0.58 0.035; material iron; pos [2.259, 2.720, -0.559]; }
+    part "lamp_rib2" { mesh box 0.035 0.58 0.035; material iron; pos [2.259, 2.720, -0.941]; }
+    part "lamp_rib3" { mesh box 0.035 0.58 0.035; material iron; pos [2.641, 2.720, -0.941]; }
+    part "fence_l0" { mesh box 0.11 0.78 0.045; material timber; pos [-5.200, 0.390, 1.600]; rot [0.00, 109.98, -1.49]; bevel 0.015; }
+    part "fence_l0_tip" { mesh cone 0.085 0.16; material timber; pos [-5.200, 0.860, 1.600]; rot [0.00, 109.98, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_l1" { mesh box 0.11 0.78 0.045; material timber; pos [-4.900, 0.390, 1.491]; rot [0.00, 109.98, -1.40]; bevel 0.015; }
+    part "fence_l1_tip" { mesh cone 0.085 0.16; material timber; pos [-4.900, 0.860, 1.491]; rot [0.00, 109.98, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_l2" { mesh box 0.11 0.78 0.045; material timber; pos [-4.600, 0.390, 1.382]; rot [0.00, 109.98, 1.62]; bevel 0.015; }
+    part "fence_l2_tip" { mesh cone 0.085 0.16; material timber; pos [-4.600, 0.860, 1.382]; rot [0.00, 109.98, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_l3" { mesh box 0.11 0.78 0.045; material timber; pos [-4.300, 0.390, 1.273]; rot [0.00, 109.98, 1.23]; bevel 0.015; }
+    part "fence_l3_tip" { mesh cone 0.085 0.16; material timber; pos [-4.300, 0.860, 1.273]; rot [0.00, 109.98, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_l4" { mesh box 0.11 0.78 0.045; material timber; pos [-4.000, 0.390, 1.164]; rot [0.00, 109.98, -1.42]; bevel 0.015; }
+    part "fence_l4_tip" { mesh cone 0.085 0.16; material timber; pos [-4.000, 0.860, 1.164]; rot [0.00, 109.98, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_l5" { mesh box 0.11 0.78 0.045; material timber; pos [-3.700, 0.390, 1.055]; rot [0.00, 109.98, 1.31]; bevel 0.015; }
+    part "fence_l5_tip" { mesh cone 0.085 0.16; material timber; pos [-3.700, 0.860, 1.055]; rot [0.00, 109.98, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_l6" { mesh box 0.11 0.78 0.045; material timber; pos [-3.400, 0.390, 0.945]; rot [0.00, 109.98, 1.92]; bevel 0.015; }
+    part "fence_l6_tip" { mesh cone 0.085 0.16; material timber; pos [-3.400, 0.860, 0.945]; rot [0.00, 109.98, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_l7" { mesh box 0.11 0.78 0.045; material timber; pos [-3.100, 0.390, 0.836]; rot [0.00, 109.98, 0.63]; bevel 0.015; }
+    part "fence_l7_tip" { mesh cone 0.085 0.16; material timber; pos [-3.100, 0.860, 0.836]; rot [0.00, 109.98, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_l8" { mesh box 0.11 0.78 0.045; material timber; pos [-2.800, 0.390, 0.727]; rot [0.00, 109.98, -0.60]; bevel 0.015; }
+    part "fence_l8_tip" { mesh cone 0.085 0.16; material timber; pos [-2.800, 0.860, 0.727]; rot [0.00, 109.98, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_l9" { mesh box 0.11 0.78 0.045; material timber; pos [-2.500, 0.390, 0.618]; rot [0.00, 109.98, 0.19]; bevel 0.015; }
+    part "fence_l9_tip" { mesh cone 0.085 0.16; material timber; pos [-2.500, 0.860, 0.618]; rot [0.00, 109.98, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_l10" { mesh box 0.11 0.78 0.045; material timber; pos [-2.200, 0.390, 0.509]; rot [0.00, 109.98, -1.48]; bevel 0.015; }
+    part "fence_l10_tip" { mesh cone 0.085 0.16; material timber; pos [-2.200, 0.860, 0.509]; rot [0.00, 109.98, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_l11" { mesh box 0.11 0.78 0.045; material timber; pos [-1.900, 0.390, 0.400]; rot [0.00, 109.98, -1.94]; bevel 0.015; }
+    part "fence_l11_tip" { mesh cone 0.085 0.16; material timber; pos [-1.900, 0.860, 0.400]; rot [0.00, 109.98, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_l_rail0" { mesh box 0.05 0.09 3.51; material timber; pos [-3.550, 0.280, 1.000]; rot [0.00, 109.98, 0.00]; }
+    part "fence_l_rail1" { mesh box 0.05 0.09 3.51; material timber; pos [-3.550, 0.580, 1.000]; rot [0.00, 109.98, 0.00]; }
+    part "fence_r0" { mesh box 0.11 0.78 0.045; material timber; pos [3.600, 0.390, 0.900]; rot [0.00, 67.07, 1.88]; bevel 0.015; }
+    part "fence_r0_tip" { mesh cone 0.085 0.16; material timber; pos [3.600, 0.860, 0.900]; rot [0.00, 67.07, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_r1" { mesh box 0.11 0.78 0.045; material timber; pos [3.889, 0.390, 1.022]; rot [0.00, 67.07, 0.60]; bevel 0.015; }
+    part "fence_r1_tip" { mesh cone 0.085 0.16; material timber; pos [3.889, 0.860, 1.022]; rot [0.00, 67.07, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_r2" { mesh box 0.11 0.78 0.045; material timber; pos [4.178, 0.390, 1.144]; rot [0.00, 67.07, 0.11]; bevel 0.015; }
+    part "fence_r2_tip" { mesh cone 0.085 0.16; material timber; pos [4.178, 0.860, 1.144]; rot [0.00, 67.07, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_r3" { mesh box 0.11 0.78 0.045; material timber; pos [4.467, 0.390, 1.267]; rot [0.00, 67.07, 1.73]; bevel 0.015; }
+    part "fence_r3_tip" { mesh cone 0.085 0.16; material timber; pos [4.467, 0.860, 1.267]; rot [0.00, 67.07, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_r4" { mesh box 0.11 0.78 0.045; material timber; pos [4.756, 0.390, 1.389]; rot [0.00, 67.07, -0.26]; bevel 0.015; }
+    part "fence_r4_tip" { mesh cone 0.085 0.16; material timber; pos [4.756, 0.860, 1.389]; rot [0.00, 67.07, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_r5" { mesh box 0.11 0.78 0.045; material timber; pos [5.044, 0.390, 1.511]; rot [0.00, 67.07, 1.49]; bevel 0.015; }
+    part "fence_r5_tip" { mesh cone 0.085 0.16; material timber; pos [5.044, 0.860, 1.511]; rot [0.00, 67.07, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_r6" { mesh box 0.11 0.78 0.045; material timber; pos [5.333, 0.390, 1.633]; rot [0.00, 67.07, 1.30]; bevel 0.015; }
+    part "fence_r6_tip" { mesh cone 0.085 0.16; material timber; pos [5.333, 0.860, 1.633]; rot [0.00, 67.07, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_r7" { mesh box 0.11 0.78 0.045; material timber; pos [5.622, 0.390, 1.756]; rot [0.00, 67.07, -1.16]; bevel 0.015; }
+    part "fence_r7_tip" { mesh cone 0.085 0.16; material timber; pos [5.622, 0.860, 1.756]; rot [0.00, 67.07, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_r8" { mesh box 0.11 0.78 0.045; material timber; pos [5.911, 0.390, 1.878]; rot [0.00, 67.07, -0.99]; bevel 0.015; }
+    part "fence_r8_tip" { mesh cone 0.085 0.16; material timber; pos [5.911, 0.860, 1.878]; rot [0.00, 67.07, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_r9" { mesh box 0.11 0.78 0.045; material timber; pos [6.200, 0.390, 2.000]; rot [0.00, 67.07, -0.83]; bevel 0.015; }
+    part "fence_r9_tip" { mesh cone 0.085 0.16; material timber; pos [6.200, 0.860, 2.000]; rot [0.00, 67.07, 45.00]; scale [1.000, 1.000, 0.450]; }
+    part "fence_r_rail0" { mesh box 0.05 0.09 2.82; material timber; pos [4.900, 0.280, 1.450]; rot [0.00, 67.07, 0.00]; }
+    part "fence_r_rail1" { mesh box 0.05 0.09 2.82; material timber; pos [4.900, 0.580, 1.450]; rot [0.00, 67.07, 0.00]; }
+    part "rock0" { mesh sdf 18 sphere [0,0,0] 0.42 smooth_union 0.12 sphere [0.23,0.10,0.05] 0.26 smooth_sub 0.06 box [0,0.32,0] [0.29,0.15,0.29]; material stone; pos [-1.700, 0.176, 1.900]; rot [0.00, 0.00, 0.00]; scale [1.250, 0.750, 1.000]; manifold true; }
+    part "rock1" { mesh sdf 18 sphere [0,0,0] 0.55 smooth_union 0.12 sphere [0.30,0.14,0.05] 0.34 smooth_sub 0.06 box [0,0.41,0] [0.39,0.19,0.39]; material stone; pos [3.300, 0.231, 1.500]; rot [0.00, 57.00, 0.00]; scale [1.250, 0.750, 1.000]; manifold true; }
+    part "rock2" { mesh sdf 18 sphere [0,0,0] 0.70 smooth_union 0.12 sphere [0.39,0.17,0.05] 0.43 smooth_sub 0.06 box [0,0.52,0] [0.49,0.24,0.49]; material stone; pos [-4.400, 0.294, 0.600]; rot [0.00, 114.00, 0.00]; scale [1.250, 0.750, 1.000]; manifold true; }
+    part "rock3" { mesh sdf 18 sphere [0,0,0] 0.50 smooth_union 0.12 sphere [0.28,0.12,0.05] 0.31 smooth_sub 0.06 box [0,0.38,0] [0.35,0.17,0.35]; material stone; pos [1.900, 0.210, -2.200]; rot [0.00, 171.00, 0.00]; scale [1.250, 0.750, 1.000]; manifold true; }
+    part "rock4" { mesh sdf 18 sphere [0,0,0] 0.62 smooth_union 0.12 sphere [0.34,0.15,0.05] 0.38 smooth_sub 0.06 box [0,0.46,0] [0.43,0.22,0.43]; material stone; pos [-0.600, 0.260, -3.400]; rot [0.00, 228.00, 0.00]; scale [1.250, 0.750, 1.000]; manifold true; }
+    part "bush0" { mesh sdf 18 sphere [0,0,0] 0.35 smooth_union 0.15 sphere [0.25,0.11,0] 0.25 smooth_union 0.15 sphere [-0.23,0.09,0.1] 0.23; material leaf2; pos [-2.782, 0.217, 0.036]; scale [1.200, 0.800, 1.000]; manifold true; }
+    part "bush1" { mesh sdf 18 sphere [0,0,0] 0.53 smooth_union 0.15 sphere [0.37,0.16,0] 0.37 smooth_union 0.15 sphere [-0.34,0.13,0.1] 0.34; material leaf1; pos [-0.765, 0.326, -2.787]; scale [1.200, 0.800, 1.000]; manifold true; }
+    part "bush2" { mesh sdf 18 sphere [0,0,0] 0.44 smooth_union 0.15 sphere [0.31,0.13,0] 0.31 smooth_union 0.15 sphere [-0.28,0.11,0.1] 0.28; material leaf2; pos [-1.502, 0.271, -0.759]; scale [1.200, 0.800, 1.000]; manifold true; }
+    part "bush3" { mesh sdf 18 sphere [0,0,0] 0.53 smooth_union 0.15 sphere [0.37,0.16,0] 0.37 smooth_union 0.15 sphere [-0.34,0.13,0.1] 0.34; material leaf1; pos [4.719, 0.327, -0.992]; scale [1.200, 0.800, 1.000]; manifold true; }
+    part "bush5" { mesh sdf 18 sphere [0,0,0] 0.40 smooth_union 0.15 sphere [0.28,0.12,0] 0.28 smooth_union 0.15 sphere [-0.26,0.10,0.1] 0.26; material leaf1; pos [0.416, 0.247, -3.484]; scale [1.200, 0.800, 1.000]; manifold true; }
+    part "bush6" { mesh sdf 18 sphere [0,0,0] 0.50 smooth_union 0.15 sphere [0.35,0.15,0] 0.35 smooth_union 0.15 sphere [-0.32,0.12,0.1] 0.32; material leaf2; pos [-3.431, 0.307, -3.576]; scale [1.200, 0.800, 1.000]; manifold true; }
+    part "bush7" { mesh sdf 18 sphere [0,0,0] 0.48 smooth_union 0.15 sphere [0.33,0.14,0] 0.33 smooth_union 0.15 sphere [-0.31,0.12,0.1] 0.31; material leaf1; pos [-3.552, 0.295, -0.664]; scale [1.200, 0.800, 1.000]; manifold true; }
+    part "bush8" { mesh sdf 18 sphere [0,0,0] 0.42 smooth_union 0.15 sphere [0.29,0.13,0] 0.29 smooth_union 0.15 sphere [-0.27,0.10,0.1] 0.27; material leaf2; pos [0.788, 0.260, -1.579]; scale [1.200, 0.800, 1.000]; manifold true; }
+    part "bush10" { mesh sdf 18 sphere [0,0,0] 0.35 smooth_union 0.15 sphere [0.24,0.10,0] 0.24 smooth_union 0.15 sphere [-0.23,0.09,0.1] 0.23; material leaf2; pos [-4.301, 0.215, -0.126]; scale [1.200, 0.800, 1.000]; manifold true; }
+    part "bush11" { mesh sdf 18 sphere [0,0,0] 0.42 smooth_union 0.15 sphere [0.29,0.13,0] 0.29 smooth_union 0.15 sphere [-0.27,0.10,0.1] 0.27; material leaf1; pos [-2.371, 0.259, 1.188]; scale [1.200, 0.800, 1.000]; manifold true; }
+    part "bush13" { mesh sdf 18 sphere [0,0,0] 0.45 smooth_union 0.15 sphere [0.31,0.13,0] 0.31 smooth_union 0.15 sphere [-0.29,0.11,0.1] 0.29; material leaf1; pos [4.811, 0.276, -0.852]; scale [1.200, 0.800, 1.000]; manifold true; }
+    part "grass0" { mesh cone 0.085 0.31; material leaf1; pos [0.269, 0.140, -0.112]; rot [0.60, 0.00, -0.40]; }
+    part "grass1" { mesh cone 0.094 0.41; material leaf2; pos [5.675, 0.140, 1.234]; rot [-4.33, 0.00, 1.07]; }
+    part "grass2" { mesh cone 0.057 0.24; material leaf2; pos [5.697, 0.140, 2.248]; rot [-1.04, 0.00, -7.69]; }
+    part "grass3" { mesh cone 0.083 0.38; material leaf1; pos [-3.016, 0.140, -3.274]; rot [7.15, 0.00, -6.22]; }
+    part "grass4" { mesh cone 0.057 0.40; material leaf2; pos [2.880, 0.140, 0.954]; rot [8.42, 0.00, -5.05]; }
+    part "grass5" { mesh cone 0.074 0.42; material leaf2; pos [5.811, 0.140, -0.933]; rot [5.98, 0.00, -6.09]; }
+    part "grass6" { mesh cone 0.067 0.26; material leaf1; pos [-0.649, 0.140, -0.088]; rot [-3.27, 0.00, 4.00]; }
+    part "grass7" { mesh cone 0.072 0.22; material leaf2; pos [-5.758, 0.140, 0.189]; rot [-3.03, 0.00, 2.23]; }
+    part "grass8" { mesh cone 0.099 0.38; material leaf2; pos [0.352, 0.140, -3.337]; rot [8.49, 0.00, -7.11]; }
+    part "grass9" { mesh cone 0.089 0.27; material leaf1; pos [-2.707, 0.140, -3.515]; rot [-6.67, 0.00, -1.40]; }
+    part "grass10" { mesh cone 0.063 0.25; material leaf2; pos [5.302, 0.140, 2.097]; rot [7.55, 0.00, 1.27]; }
+    part "grass11" { mesh cone 0.053 0.36; material leaf2; pos [2.685, 0.140, -3.156]; rot [-1.34, 0.00, -7.70]; }
+    part "grass12" { mesh cone 0.090 0.24; material leaf1; pos [5.636, 0.140, 0.768]; rot [6.41, 0.00, -7.80]; }
+    part "grass13" { mesh cone 0.067 0.33; material leaf2; pos [4.698, 0.140, -0.533]; rot [7.68, 0.00, -4.18]; }
+    part "grass14" { mesh cone 0.062 0.24; material leaf2; pos [-4.398, 0.140, -0.006]; rot [-6.09, 0.00, -8.09]; }
+    part "grass15" { mesh cone 0.065 0.37; material leaf1; pos [-3.498, 0.140, -1.554]; rot [-3.78, 0.00, 0.00]; }
+    part "grass16" { mesh cone 0.051 0.27; material leaf2; pos [-3.794, 0.140, -1.302]; rot [-8.72, 0.00, 4.20]; }
+    part "grass17" { mesh cone 0.074 0.41; material leaf2; pos [0.833, 0.140, -2.436]; rot [-7.09, 0.00, 5.74]; }
+    part "grass18" { mesh cone 0.092 0.30; material leaf1; pos [-0.641, 0.140, -0.236]; rot [0.12, 0.00, 3.38]; }
+    part "grass19" { mesh cone 0.092 0.36; material leaf2; pos [6.182, 0.140, -1.333]; rot [2.45, 0.00, -1.72]; }
+    part "grass20" { mesh cone 0.056 0.23; material leaf2; pos [-1.690, 0.140, -3.408]; rot [4.34, 0.00, -4.40]; }
+    part "grass21" { mesh cone 0.092 0.39; material leaf1; pos [-3.976, 0.140, -3.192]; rot [3.07, 0.00, -3.93]; }
+    part "grass22" { mesh cone 0.073 0.25; material leaf2; pos [-2.997, 0.140, -1.690]; rot [-0.98, 0.00, -4.26]; }
+    part "grass23" { mesh cone 0.077 0.27; material leaf2; pos [5.926, 0.140, 3.203]; rot [8.38, 0.00, -3.43]; }
+    part "grass24" { mesh cone 0.069 0.31; material leaf1; pos [-1.578, 0.140, -3.792]; rot [0.05, 0.00, -5.38]; }
+    part "grass25" { mesh cone 0.063 0.24; material leaf2; pos [0.259, 0.140, -3.764]; rot [-1.81, 0.00, -8.25]; }
+    part "grass26" { mesh cone 0.062 0.34; material leaf2; pos [-5.721, 0.140, -1.609]; rot [0.53, 0.00, 4.51]; }
+    part "grass27" { mesh cone 0.094 0.30; material leaf1; pos [2.154, 0.140, 1.355]; rot [-3.13, 0.00, 8.73]; }
+    part "grass28" { mesh cone 0.082 0.23; material leaf2; pos [-4.147, 0.140, 1.414]; rot [6.04, 0.00, 7.05]; }
+    part "grass29" { mesh cone 0.091 0.25; material leaf2; pos [1.779, 0.140, 1.484]; rot [0.43, 0.00, 0.08]; }
+    part "grass30" { mesh cone 0.091 0.34; material leaf1; pos [4.353, 0.140, 1.994]; rot [7.07, 0.00, 3.29]; }
+    part "grass31" { mesh cone 0.052 0.25; material leaf2; pos [2.597, 0.140, -2.144]; rot [-2.51, 0.00, -7.11]; }
+    part "grass32" { mesh cone 0.081 0.35; material leaf2; pos [4.364, 0.140, 0.221]; rot [3.25, 0.00, -0.19]; }
+    part "grass33" { mesh cone 0.087 0.32; material leaf1; pos [-5.959, 0.140, 1.943]; rot [0.63, 0.00, 2.87]; }
+    part "grass34" { mesh cone 0.063 0.23; material leaf2; pos [-5.181, 0.140, 1.505]; rot [-4.22, 0.00, 4.13]; }
+    part "grass35" { mesh cone 0.099 0.32; material leaf2; pos [-3.455, 0.140, 1.527]; rot [-2.11, 0.00, -0.38]; }
+    part "grass36" { mesh cone 0.081 0.35; material leaf1; pos [2.478, 0.140, 1.722]; rot [-7.61, 0.00, -6.35]; }
+    part "grass37" { mesh cone 0.065 0.33; material leaf2; pos [-2.851, 0.140, 1.551]; rot [-8.78, 0.00, -7.91]; }
+    part "grass38" { mesh cone 0.085 0.36; material leaf2; pos [-2.667, 0.140, 1.038]; rot [-3.76, 0.00, 0.30]; }
+    part "grass39" { mesh cone 0.056 0.40; material leaf1; pos [-0.238, 0.140, -0.442]; rot [-5.41, 0.00, 8.61]; }
+    part "grass40" { mesh cone 0.073 0.38; material leaf2; pos [5.610, 0.140, -3.674]; rot [8.43, 0.00, -0.91]; }
+    part "grass41" { mesh cone 0.097 0.26; material leaf2; pos [-2.669, 0.140, -2.289]; rot [1.47, 0.00, -6.45]; }
+    part "grass42" { mesh cone 0.057 0.38; material leaf1; pos [0.498, 0.140, 3.060]; rot [0.16, 0.00, 6.96]; }
+    part "grass43" { mesh cone 0.095 0.32; material leaf2; pos [2.721, 0.140, -2.134]; rot [-8.55, 0.00, -8.94]; }
+    part "grass44" { mesh cone 0.065 0.25; material leaf2; pos [0.097, 0.140, -0.555]; rot [-2.81, 0.00, -3.31]; }
+    part "grass45" { mesh cone 0.088 0.39; material leaf1; pos [4.419, 0.140, -3.787]; rot [-6.84, 0.00, 7.68]; }
+    part "grass46" { mesh cone 0.064 0.29; material leaf2; pos [2.841, 0.140, 2.691]; rot [-1.93, 0.00, 8.98]; }
+    part "grass47" { mesh cone 0.071 0.28; material leaf2; pos [1.306, 0.140, -1.203]; rot [-8.13, 0.00, -7.17]; }
+    part "grass48" { mesh cone 0.097 0.27; material leaf1; pos [4.350, 0.140, -1.744]; rot [-4.22, 0.00, 0.20]; }
+    part "grass49" { mesh cone 0.098 0.40; material leaf2; pos [-3.646, 0.140, -1.112]; rot [5.62, 0.00, 2.36]; }
+    part "grass50" { mesh cone 0.077 0.36; material leaf2; pos [5.326, 0.140, 2.973]; rot [-8.11, 0.00, 4.18]; }
+    part "grass51" { mesh cone 0.082 0.28; material leaf1; pos [-0.409, 0.140, 1.619]; rot [-8.12, 0.00, 7.68]; }
+    part "grass52" { mesh cone 0.067 0.28; material leaf2; pos [-4.421, 0.140, -0.400]; rot [4.30, 0.00, 8.57]; }
+    part "grass53" { mesh cone 0.065 0.33; material leaf2; pos [-2.774, 0.140, 0.923]; rot [-1.90, 0.00, -5.99]; }
+    part "grass54" { mesh cone 0.095 0.32; material leaf1; pos [-3.995, 0.140, -2.303]; rot [-5.04, 0.00, 7.31]; }
+    part "grass55" { mesh cone 0.057 0.26; material leaf2; pos [6.356, 0.140, -0.560]; rot [-7.37, 0.00, -2.84]; }
+    part "grass56" { mesh cone 0.063 0.33; material leaf2; pos [-4.870, 0.140, -2.078]; rot [6.97, 0.00, 4.49]; }
+    part "grass57" { mesh cone 0.076 0.30; material leaf1; pos [-0.882, 0.140, -0.820]; rot [-2.91, 0.00, -7.88]; }
+    part "grass58" { mesh cone 0.056 0.32; material leaf2; pos [-2.559, 0.140, 3.167]; rot [2.33, 0.00, 6.53]; }
+    part "grass59" { mesh cone 0.062 0.30; material leaf2; pos [-3.322, 0.140, -1.849]; rot [-0.97, 0.00, 8.17]; }
+    part "fl_stem0" { mesh cylinder 0.014 0.30; material leaf1; pos [4.245, 0.150, 2.187]; rot [-5.74, 0.00, -5.61]; }
+    part "fl_head0" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [4.245, 0.330, 2.187]; }
+    part "fl_stem1" { mesh cylinder 0.014 0.30; material leaf1; pos [2.630, 0.150, 2.332]; rot [-0.32, 0.00, 1.05]; }
+    part "fl_head1" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [2.630, 0.330, 2.332]; }
+    part "fl_stem2" { mesh cylinder 0.014 0.30; material leaf1; pos [-5.598, 0.150, -0.894]; rot [5.12, 0.00, 3.91]; }
+    part "fl_head2" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-5.598, 0.330, -0.894]; }
+    part "fl_stem3" { mesh cylinder 0.014 0.30; material leaf1; pos [4.323, 0.150, 2.822]; rot [-3.02, 0.00, -4.69]; }
+    part "fl_head3" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [4.323, 0.330, 2.822]; }
+    part "fl_stem4" { mesh cylinder 0.014 0.30; material leaf1; pos [-3.809, 0.150, -0.057]; rot [2.18, 0.00, 5.30]; }
+    part "fl_head4" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-3.809, 0.330, -0.057]; }
+    part "fl_stem5" { mesh cylinder 0.014 0.30; material leaf1; pos [2.772, 0.150, 0.743]; rot [3.18, 0.00, -0.51]; }
+    part "fl_head5" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [2.772, 0.330, 0.743]; }
+    part "fl_stem6" { mesh cylinder 0.014 0.30; material leaf1; pos [0.797, 0.150, -3.147]; rot [3.39, 0.00, -3.21]; }
+    part "fl_head6" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [0.797, 0.330, -3.147]; }
+    part "fl_stem7" { mesh cylinder 0.014 0.30; material leaf1; pos [5.071, 0.150, 0.731]; rot [-2.35, 0.00, -4.46]; }
+    part "fl_head7" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [5.071, 0.330, 0.731]; }
+    part "fl_stem8" { mesh cylinder 0.014 0.30; material leaf1; pos [-2.679, 0.150, 0.672]; rot [2.38, 0.00, -4.65]; }
+    part "fl_head8" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-2.679, 0.330, 0.672]; }
+    part "fl_stem9" { mesh cylinder 0.014 0.30; material leaf1; pos [-4.784, 0.150, -0.044]; rot [0.99, 0.00, -1.34]; }
+    part "fl_head9" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [-4.784, 0.330, -0.044]; }
+    part "fl_stem10" { mesh cylinder 0.014 0.30; material leaf1; pos [-3.006, 0.150, 0.447]; rot [-5.87, 0.00, -2.38]; }
+    part "fl_head10" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-3.006, 0.330, 0.447]; }
+    part "fl_stem11" { mesh cylinder 0.014 0.30; material leaf1; pos [-0.256, 0.150, 2.737]; rot [1.73, 0.00, 4.61]; }
+    part "fl_head11" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [-0.256, 0.330, 2.737]; }
+    part "fl_stem12" { mesh cylinder 0.014 0.30; material leaf1; pos [-0.086, 0.150, -1.897]; rot [-3.04, 0.00, 5.53]; }
+    part "fl_head12" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-0.086, 0.330, -1.897]; }
+    part "fl_stem13" { mesh cylinder 0.014 0.30; material leaf1; pos [2.574, 0.150, -1.433]; rot [-5.74, 0.00, -0.02]; }
+    part "fl_head13" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [2.574, 0.330, -1.433]; }
+    part "fl_stem14" { mesh cylinder 0.014 0.30; material leaf1; pos [2.224, 0.150, -0.712]; rot [-2.91, 0.00, 2.01]; }
+    part "fl_head14" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [2.224, 0.330, -0.712]; }
+    part "fl_stem15" { mesh cylinder 0.014 0.30; material leaf1; pos [5.132, 0.150, -1.949]; rot [-5.59, 0.00, -1.94]; }
+    part "fl_head15" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [5.132, 0.330, -1.949]; }
+    part "fl_stem16" { mesh cylinder 0.014 0.30; material leaf1; pos [-0.722, 0.150, 0.968]; rot [-3.62, 0.00, 3.56]; }
+    part "fl_head16" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-0.722, 0.330, 0.968]; }
+    part "fl_stem17" { mesh cylinder 0.014 0.30; material leaf1; pos [2.974, 0.150, -0.169]; rot [-3.54, 0.00, 5.64]; }
+    part "fl_head17" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [2.974, 0.330, -0.169]; }
+    part "fl_stem18" { mesh cylinder 0.014 0.30; material leaf1; pos [-1.984, 0.150, 1.848]; rot [-3.23, 0.00, -3.34]; }
+    part "fl_head18" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-1.984, 0.330, 1.848]; }
+    part "fl_stem19" { mesh cylinder 0.014 0.30; material leaf1; pos [3.221, 0.150, -1.512]; rot [5.42, 0.00, -0.05]; }
+    part "fl_head19" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [3.221, 0.330, -1.512]; }
+    part "fl_stem20" { mesh cylinder 0.014 0.30; material leaf1; pos [-3.427, 0.150, -1.971]; rot [-1.00, 0.00, 1.98]; }
+    part "fl_head20" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-3.427, 0.330, -1.971]; }
+    part "fl_stem21" { mesh cylinder 0.014 0.30; material leaf1; pos [5.406, 0.150, -2.463]; rot [-1.28, 0.00, -3.44]; }
+    part "fl_head21" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [5.406, 0.330, -2.463]; }
+    part "fl_stem22" { mesh cylinder 0.014 0.30; material leaf1; pos [5.700, 0.150, -2.492]; rot [-5.38, 0.00, -5.28]; }
+    part "fl_head22" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [5.700, 0.330, -2.492]; }
+    part "fl_stem23" { mesh cylinder 0.014 0.30; material leaf1; pos [-1.037, 0.150, 2.348]; rot [4.60, 0.00, 2.79]; }
+    part "fl_head23" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [-1.037, 0.330, 2.348]; }
+    part "fl_stem24" { mesh cylinder 0.014 0.30; material leaf1; pos [5.971, 0.150, 2.562]; rot [-2.05, 0.00, -3.77]; }
+    part "fl_head24" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [5.971, 0.330, 2.562]; }
+    part "fl_stem25" { mesh cylinder 0.014 0.30; material leaf1; pos [5.256, 0.150, 1.376]; rot [-5.62, 0.00, 1.97]; }
+    part "fl_head25" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [5.256, 0.330, 1.376]; }
+    part "fl_stem26" { mesh cylinder 0.014 0.30; material leaf1; pos [-1.208, 0.150, -1.007]; rot [-2.02, 0.00, -3.97]; }
+    part "fl_head26" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-1.208, 0.330, -1.007]; }
+    part "fl_stem27" { mesh cylinder 0.014 0.30; material leaf1; pos [-5.567, 0.150, -1.609]; rot [-1.78, 0.00, 5.47]; }
+    part "fl_head27" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [-5.567, 0.330, -1.609]; }
+    part "fl_stem28" { mesh cylinder 0.014 0.30; material leaf1; pos [-4.165, 0.150, 2.771]; rot [-3.51, 0.00, -1.72]; }
+    part "fl_head28" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-4.165, 0.330, 2.771]; }
+    part "fl_stem29" { mesh cylinder 0.014 0.30; material leaf1; pos [3.930, 0.150, 1.861]; rot [-0.81, 0.00, -5.41]; }
+    part "fl_head29" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [3.930, 0.330, 1.861]; }
+    part "fl_stem30" { mesh cylinder 0.014 0.30; material leaf1; pos [-0.108, 0.150, -1.015]; rot [5.03, 0.00, -3.68]; }
+    part "fl_head30" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-0.108, 0.330, -1.015]; }
+    part "fl_stem31" { mesh cylinder 0.014 0.30; material leaf1; pos [-1.375, 0.150, 2.341]; rot [-5.64, 0.00, -1.07]; }
+    part "fl_head31" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [-1.375, 0.330, 2.341]; }
+    part "fl_stem32" { mesh cylinder 0.014 0.30; material leaf1; pos [3.817, 0.150, 1.507]; rot [-5.51, 0.00, -5.58]; }
+    part "fl_head32" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [3.817, 0.330, 1.507]; }
+    part "fl_stem33" { mesh cylinder 0.014 0.30; material leaf1; pos [-4.874, 0.150, 2.488]; rot [-2.92, 0.00, 2.97]; }
+    part "fl_head33" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [-4.874, 0.330, 2.488]; }
+    part "fl_stem34" { mesh cylinder 0.014 0.30; material leaf1; pos [4.823, 0.150, -1.230]; rot [-2.73, 0.00, 5.49]; }
+    part "fl_head34" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [4.823, 0.330, -1.230]; }
+    part "fl_stem35" { mesh cylinder 0.014 0.30; material leaf1; pos [1.557, 0.150, -1.722]; rot [2.60, 0.00, -2.20]; }
+    part "fl_head35" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [1.557, 0.330, -1.722]; }
+    part "fl_stem36" { mesh cylinder 0.014 0.30; material leaf1; pos [-2.403, 0.150, -3.376]; rot [3.07, 0.00, 5.00]; }
+    part "fl_head36" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-2.403, 0.330, -3.376]; }
+    part "fl_stem37" { mesh cylinder 0.014 0.30; material leaf1; pos [1.754, 0.150, 2.637]; rot [-5.71, 0.00, -3.19]; }
+    part "fl_head37" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [1.754, 0.330, 2.637]; }
+    part "fl_stem38" { mesh cylinder 0.014 0.30; material leaf1; pos [-0.088, 0.150, 2.723]; rot [5.45, 0.00, -1.36]; }
+    part "fl_head38" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-0.088, 0.330, 2.723]; }
+    part "fl_stem39" { mesh cylinder 0.014 0.30; material leaf1; pos [-2.688, 0.150, -0.648]; rot [-0.08, 0.00, 5.14]; }
+    part "fl_head39" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [-2.688, 0.330, -0.648]; }
+    part "fl_stem40" { mesh cylinder 0.014 0.30; material leaf1; pos [-3.478, 0.150, 1.736]; rot [2.86, 0.00, 3.87]; }
+    part "fl_head40" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-3.478, 0.330, 1.736]; }
+    part "fl_stem41" { mesh cylinder 0.014 0.30; material leaf1; pos [3.365, 0.150, 0.486]; rot [-2.07, 0.00, -2.17]; }
+    part "fl_head41" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [3.365, 0.330, 0.486]; }
+    part "fl_stem42" { mesh cylinder 0.014 0.30; material leaf1; pos [-1.402, 0.150, 1.606]; rot [-5.05, 0.00, -3.63]; }
+    part "fl_head42" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [-1.402, 0.330, 1.606]; }
+    part "fl_stem43" { mesh cylinder 0.014 0.30; material leaf1; pos [3.133, 0.150, -1.817]; rot [-5.22, 0.00, -5.59]; }
+    part "fl_head43" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [3.133, 0.330, -1.817]; }
+    part "fl_stem44" { mesh cylinder 0.014 0.30; material leaf1; pos [0.810, 0.150, -1.315]; rot [5.76, 0.00, 4.60]; }
+    part "fl_head44" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower2; pos [0.810, 0.330, -1.315]; }
+    part "fl_stem45" { mesh cylinder 0.014 0.30; material leaf1; pos [5.859, 0.150, -1.705]; rot [-4.99, 0.00, -4.84]; }
+    part "fl_head45" { mesh lathe 8 [0.01,-0.05, 0.055,-0.02, 0.065,0.02, 0.03,0.055, 0.01,0.06]; material flower1; pos [5.859, 0.330, -1.705]; }
+    part "mush_stem0" { mesh lathe 18 [0.10,0, 0.13,0.10, 0.085,0.30, 0.11,0.42]; material mush_stem; pos [-4.150, 0.000, 1.150]; scale [1.000, 1.000, 1.000]; }
+    part "mush_cap0" { mesh lathe 22 [0.02,0.62, 0.20,0.56, 0.34,0.44, 0.36,0.38, 0.20,0.36, 0.02,0.36]; material mush_cap; pos [-4.150, 0.000, 1.150]; scale [1.000, 1.000, 1.000]; }
+    part "mush_dot0_0" { mesh disk 0.04; material cream; pos [-4.151, 0.593, 1.131]; scale [1.000, 0.400, 1.000]; }
+    part "mush_dot0_1" { mesh disk 0.04; material cream; pos [-4.246, 0.575, 1.193]; scale [1.000, 0.400, 1.000]; }
+    part "mush_dot0_2" { mesh disk 0.04; material cream; pos [-4.087, 0.595, 1.275]; scale [1.000, 0.400, 1.000]; }
+    part "mush_dot0_3" { mesh disk 0.04; material cream; pos [-4.091, 0.557, 1.273]; scale [1.000, 0.400, 1.000]; }
+    part "mush_stem1" { mesh lathe 18 [0.10,0, 0.13,0.10, 0.085,0.30, 0.11,0.42]; material mush_stem; pos [-3.850, 0.000, 1.350]; scale [0.700, 0.700, 0.700]; }
+    part "mush_cap1" { mesh lathe 22 [0.02,0.62, 0.20,0.56, 0.34,0.44, 0.36,0.38, 0.20,0.36, 0.02,0.36]; material mush_cap; pos [-3.850, 0.000, 1.350]; scale [0.700, 0.700, 0.700]; }
+    part "mush_dot1_0" { mesh disk 0.04; material cream; pos [-3.902, 0.409, 1.318]; scale [1.000, 0.400, 1.000]; }
+    part "mush_dot1_1" { mesh disk 0.04; material cream; pos [-3.790, 0.393, 1.286]; scale [1.000, 0.400, 1.000]; }
+    part "mush_dot1_2" { mesh disk 0.04; material cream; pos [-3.914, 0.391, 1.447]; scale [1.000, 0.400, 1.000]; }
+    part "mush_dot1_3" { mesh disk 0.04; material cream; pos [-3.830, 0.399, 1.324]; scale [1.000, 0.400, 1.000]; }
+    part "mush_stem2" { mesh lathe 18 [0.10,0, 0.13,0.10, 0.085,0.30, 0.11,0.42]; material mush_stem; pos [3.050, 0.000, 0.550]; scale [0.850, 0.850, 0.850]; }
+    part "mush_cap2" { mesh lathe 22 [0.02,0.62, 0.20,0.56, 0.34,0.44, 0.36,0.38, 0.20,0.36, 0.02,0.36]; material mush_cap; pos [3.050, 0.000, 0.550]; scale [0.850, 0.850, 0.850]; }
+    part "mush_dot2_0" { mesh disk 0.04; material cream; pos [3.201, 0.493, 0.468]; scale [1.000, 0.400, 1.000]; }
+    part "mush_dot2_1" { mesh disk 0.04; material cream; pos [3.144, 0.501, 0.700]; scale [1.000, 0.400, 1.000]; }
+    part "mush_dot2_2" { mesh disk 0.04; material cream; pos [2.928, 0.492, 0.648]; scale [1.000, 0.400, 1.000]; }
+    part "mush_dot2_3" { mesh disk 0.04; material cream; pos [3.154, 0.514, 0.409]; scale [1.000, 0.400, 1.000]; }
+    part "fg_bush0" { mesh sdf 18 sphere [0,0,0] 0.85 smooth_union 0.18 sphere [0.64,0.30,0] 0.61 smooth_union 0.18 sphere [-0.59,0.26,0.15] 0.56; material pine; pos [-3.900, 0.357, 3.600]; scale [1.250, 0.780, 1.000]; manifold true; }
+    part "fg_bush1" { mesh sdf 18 sphere [0,0,0] 1.00 smooth_union 0.18 sphere [0.75,0.35,0] 0.72 smooth_union 0.18 sphere [-0.70,0.30,0.15] 0.66; material pine; pos [4.300, 0.420, 3.900]; scale [1.250, 0.780, 1.000]; manifold true; }
+    part "fg_bush2" { mesh sdf 18 sphere [0,0,0] 0.60 smooth_union 0.18 sphere [0.45,0.21,0] 0.43 smooth_union 0.18 sphere [-0.42,0.18,0.15] 0.40; material pine; pos [-4.600, 0.252, 2.600]; scale [1.250, 0.780, 1.000]; manifold true; }
+    part "fg_branch" { mesh tube 0.07 [[-4.8,3.9,3.2],[-3.4,3.55,3.5],[-2.1,3.75,3.8]]; material trunk; }
+    part "fg_leaf0" { mesh sdf 18 sphere [0,0,0] 0.42 smooth_union 0.15 sphere [0.3,0.18,0] 0.3; material pine; pos [-3.900, 3.750, 3.400]; scale [1.300, 0.750, 1.000]; manifold true; }
+    part "fg_leaf1" { mesh sdf 18 sphere [0,0,0] 0.42 smooth_union 0.15 sphere [0.3,0.18,0] 0.3; material pine; pos [-3.000, 3.600, 3.650]; scale [1.300, 0.750, 1.000]; manifold true; }
+    part "fg_leaf2" { mesh sdf 18 sphere [0,0,0] 0.42 smooth_union 0.15 sphere [0.3,0.18,0] 0.3; material pine; pos [-2.300, 3.850, 3.850]; scale [1.300, 0.750, 1.000]; manifold true; }
+    part "spark_core" { mesh sphere 0.14; material star_m; pos [2.450, 4.600, -0.750]; }
+    character "hero" { height 1.78; leg 0.78; arm 0.68; shoulder_width 0.86; hip_width 0.34; pos [-1.65, 0, -1.65]; rot [0, 39, 0]; }
+    part "pelvis" { mesh sdf 24 capsule [-0.17,0.02,0] [0.17,0.02,0] 0.20 smooth_union 0.10 sphere [0,0.13,0] 0.24; material teal; attach "hero.hips"; pos [0.000, 0.060, 0.000]; manifold true; }
+    part "belt" { mesh torus 0.30 0.045; material brass; attach "hero.hips"; pos [0.000, 0.200, 0.000]; rot [90.00, 0.00, 0.00]; scale [1.120, 1.000, 0.880]; }
+    part "torso" { mesh sdf 28 capsule [0,-0.10,0] [0,0.34,0] 0.335 smooth_union 0.12 sphere [0,0.42,0] 0.30; material paint; attach "hero.spine"; pos [0.000, 0.300, 0.000]; scale [1.120, 1.000, 0.860]; manifold true; }
+    part "belly" { mesh box 0.46 0.52 0.10; material cream; attach "hero.spine"; pos [0.000, 0.340, 0.270]; subdiv 2; bevel 0.03; }
+    part "chest_ring" { mesh torus 0.145 0.028; material brass; attach "hero.chest"; pos [0.000, 0.160, 0.300]; }
+    part "chest_light" { mesh sphere 0.115; material heart; attach "hero.chest"; pos [0.000, 0.160, 0.310]; scale [1.000, 1.000, 0.550]; }
+    part "vent0" { mesh box 0.26 0.035 0.03; material darkmetal; attach "hero.spine"; pos [-0.000, 0.060, 0.325]; }
+    part "vent1" { mesh box 0.26 0.035 0.03; material darkmetal; attach "hero.spine"; pos [-0.000, 0.150, 0.325]; }
+    part "vent2" { mesh box 0.26 0.035 0.03; material darkmetal; attach "hero.spine"; pos [-0.000, 0.240, 0.325]; }
+    part "backpack" { mesh box 0.52 0.62 0.24; material teal; attach "hero.spine"; pos [0.000, 0.360, -0.380]; subdiv 1; bevel 0.04; }
+    part "tank_l" { mesh cylinder 0.09 0.5; material brass; attach "hero.spine"; pos [-0.160, 0.420, -0.550]; }
+    part "tank_r" { mesh cylinder 0.09 0.5; material brass; attach "hero.spine"; pos [0.160, 0.420, -0.550]; }
+    part "neck" { mesh cylinder 0.11 0.20; material darkmetal; attach "hero.neck"; pos [0.000, 0.020, 0.000]; }
+    part "collar" { mesh torus 0.20 0.05; material cream; attach "hero.neck"; pos [0.000, -0.060, 0.000]; rot [90.00, 0.00, 0.00]; }
+    part "head" { mesh sdf 30 sphere [0,0.10,0] 0.335 smooth_union 0.10 box [0,-0.08,0.02] [0.24,0.16,0.24]; material cream; attach "hero.head"; pos [0.000, 0.140, 0.000]; scale [1.050, 1.000, 0.950]; manifold true; }
+    part "faceplate" { mesh box 0.52 0.40 0.12; material face; attach "hero.head"; pos [0.000, 0.160, 0.240]; subdiv 2; bevel 0.04; }
+    part "eye_l" { mesh sphere 0.075; material eye; attach "hero.head"; pos [-0.130, 0.220, 0.310]; scale [1.000, 1.350, 0.500]; }
+    part "eye_r" { mesh sphere 0.075; material eye; attach "hero.head"; pos [0.130, 0.220, 0.310]; scale [1.000, 1.350, 0.500]; }
+    part "cheek_l" { mesh sphere 0.045; material heart; attach "hero.head"; pos [-0.230, 0.050, 0.290]; scale [1.000, 0.700, 0.400]; }
+    part "cheek_r" { mesh sphere 0.045; material heart; attach "hero.head"; pos [0.230, 0.050, 0.290]; scale [1.000, 0.700, 0.400]; }
+    part "mouth" { mesh torus 0.07 0.016; material eye; attach "hero.head"; pos [0.000, 0.020, 0.315]; scale [1.150, 0.620, 1.000]; }
+    part "ear_l" { mesh cylinder 0.11 0.07; material paint; attach "hero.head"; pos [-0.360, 0.160, 0.000]; rot [0.00, 0.00, 90.00]; }
+    part "ear_r" { mesh cylinder 0.11 0.07; material paint; attach "hero.head"; pos [0.360, 0.160, 0.000]; rot [0.00, 0.00, 90.00]; }
+    part "earcap_l" { mesh sphere 0.05; material heart; attach "hero.head"; pos [-0.410, 0.160, 0.000]; }
+    part "earcap_r" { mesh sphere 0.05; material heart; attach "hero.head"; pos [0.410, 0.160, 0.000]; }
+    part "antenna" { mesh tube 0.022 [[0,0.42,0],[0.10,0.62,-0.03],[0.24,0.72,0.02]]; material darkmetal; attach "hero.head"; pos [0.000, 0.100, 0.000]; }
+    part "antenna_star" { mesh sphere 0.085; material star_m; attach "hero.head"; pos [0.260, 0.860, 0.020]; scale [1.000, 1.250, 1.000]; }
+    part "shoulder_pad_l" { mesh sphere 0.17; material paint; attach "hero.shoulder_l"; pos [-0.050, 0.030, 0.000]; scale [1.000, 0.820, 1.000]; }
+    part "upper_arm_l" { mesh sdf 20 capsule [0,0.02,0] [0,-0.30,0] 0.105; material cream; attach "hero.shoulder_l"; pos [-0.030, -0.050, 0.000]; manifold true; }
+    part "elbow_l" { mesh sphere 0.095; material darkmetal; attach "hero.elbow_l"; pos [0.000, 0.000, 0.000]; }
+    part "forearm_l" { mesh sdf 20 capsule [0,0.0,0] [0,-0.27,0] 0.125 smooth_union 0.06 sphere [0,-0.27,0] 0.13; material paint; attach "hero.elbow_l"; pos [0.000, -0.030, 0.000]; manifold true; }
+    part "hand_l" { mesh sphere 0.11; material darkmetal; attach "hero.wrist_l"; pos [0.000, -0.060, 0.000]; scale [0.900, 1.100, 0.900]; }
+    part "finger_l0" { mesh cylinder 0.028 0.13; material darkmetal; attach "hero.wrist_l"; pos [-0.070, -0.190, 0.020]; rot [12.00, 0.00, -10.00]; }
+    part "finger_l1" { mesh cylinder 0.028 0.13; material darkmetal; attach "hero.wrist_l"; pos [0.000, -0.190, 0.020]; rot [12.00, 0.00, 0.00]; }
+    part "finger_l2" { mesh cylinder 0.028 0.13; material darkmetal; attach "hero.wrist_l"; pos [0.070, -0.190, 0.020]; rot [12.00, 0.00, 10.00]; }
+    part "thigh_l" { mesh sdf 20 capsule [0,0.0,0] [0,-0.32,0] 0.145; material teal; attach "hero.hip_l"; pos [0.000, -0.040, 0.000]; manifold true; }
+    part "knee_l" { mesh sphere 0.115; material brass; attach "hero.knee_l"; pos [0.000, 0.000, 0.030]; }
+    part "shin_l" { mesh sdf 20 capsule [0,0.0,0] [0,-0.30,0] 0.12; material cream; attach "hero.knee_l"; pos [0.000, -0.030, 0.000]; manifold true; }
+    part "foot_l" { mesh box 0.20 0.11 0.36; material paint; attach "hero.ankle_l"; pos [0.000, -0.050, 0.070]; subdiv 1; bevel 0.03; }
+    part "toe_l" { mesh sphere 0.10; material cream; attach "hero.ankle_l"; pos [0.000, -0.060, 0.250]; scale [1.000, 0.550, 1.000]; }
+    part "shoulder_pad_r" { mesh sphere 0.17; material paint; attach "hero.shoulder_r"; pos [0.050, 0.030, 0.000]; scale [1.000, 0.820, 1.000]; }
+    part "upper_arm_r" { mesh sdf 20 capsule [0,0.02,0] [0,-0.30,0] 0.105; material cream; attach "hero.shoulder_r"; pos [0.030, -0.050, 0.000]; manifold true; }
+    part "elbow_r" { mesh sphere 0.095; material darkmetal; attach "hero.elbow_r"; pos [0.000, 0.000, 0.000]; }
+    part "forearm_r" { mesh sdf 20 capsule [0,0.0,0] [0,-0.27,0] 0.125 smooth_union 0.06 sphere [0,-0.27,0] 0.13; material paint; attach "hero.elbow_r"; pos [0.000, -0.030, 0.000]; manifold true; }
+    part "hand_r" { mesh sphere 0.11; material darkmetal; attach "hero.wrist_r"; pos [0.000, -0.060, 0.000]; scale [0.900, 1.100, 0.900]; }
+    part "finger_r0" { mesh cylinder 0.028 0.13; material darkmetal; attach "hero.wrist_r"; pos [-0.070, -0.190, 0.020]; rot [12.00, 0.00, -10.00]; }
+    part "finger_r1" { mesh cylinder 0.028 0.13; material darkmetal; attach "hero.wrist_r"; pos [0.000, -0.190, 0.020]; rot [12.00, 0.00, 0.00]; }
+    part "finger_r2" { mesh cylinder 0.028 0.13; material darkmetal; attach "hero.wrist_r"; pos [0.070, -0.190, 0.020]; rot [12.00, 0.00, 10.00]; }
+    part "thigh_r" { mesh sdf 20 capsule [0,0.0,0] [0,-0.32,0] 0.145; material teal; attach "hero.hip_r"; pos [0.000, -0.040, 0.000]; manifold true; }
+    part "knee_r" { mesh sphere 0.115; material brass; attach "hero.knee_r"; pos [0.000, 0.000, 0.030]; }
+    part "shin_r" { mesh sdf 20 capsule [0,0.0,0] [0,-0.30,0] 0.12; material cream; attach "hero.knee_r"; pos [0.000, -0.030, 0.000]; manifold true; }
+    part "foot_r" { mesh box 0.20 0.11 0.36; material paint; attach "hero.ankle_r"; pos [0.000, -0.050, 0.070]; subdiv 1; bevel 0.03; }
+    part "toe_r" { mesh sphere 0.10; material cream; attach "hero.ankle_r"; pos [0.000, -0.060, 0.250]; scale [1.000, 0.550, 1.000]; }
+    light moon { type directional; direction [0.55, -1.0, -0.35]; color [0.62, 0.74, 1.0]; power 3.4; }
+    light key_warm { type area; shape rect [4.5, 3.0]; pos [-4.5, 4.2, 5.5]; rot [-38, -32, 0]; color [1.0, 0.72, 0.45]; power 150; }
+    light lamp_glow { type point; pos [2.45, 2.72, -0.75]; color [1.0, 0.66, 0.30]; power 26; }
+    light window_glow { type point; pos [-2.6, 1.8, -1.2]; color [1.0, 0.62, 0.28]; power 15; }
+    light rim { type point; pos [3.8, 3.4, -4.2]; color [0.45, 0.65, 1.0]; power 55; }
+    light fill { type area; shape rect [6, 3]; pos [4.5, 2.2, 6.5]; rot [-18, 30, 0]; color [0.55, 0.68, 0.95]; power 30; }
+    environment { color [0.010, 0.022, 0.055]; strength 1.0; fog_density 0.006; }
+    emitter fireflies { shape sphere; size 0.035; material firefly; pos [0.2, 1.1, 0.6]; dir [0.25, 0.55, 0.1]; spread 72; speed 0.55; rate 7; count 42; lifetime 55; seed 5; }
+    emitter lamp_sparks { shape sphere; size 0.022; material firefly; pos [2.45, 2.75, -0.75]; dir [0, 1, 0]; spread 40; speed 0.8; rate 5; count 26; lifetime 34; seed 9; }
+    play "hero" { clip walk; from 0; to 47; speed 0.92; move [1.55, 0, 1.95]; }
+    play "hero" { clip idle; from 48; to 63; crossfade 8; }
+    play "hero" { clip wave; from 64; to 95; crossfade 8; }
+    animate "spark_core" { interpolation smooth; pos 0 [3.6, 5.0, -2.2]; pos 40 [2.9, 3.9, -1.2]; pos 62 [2.45, 2.78, -0.75]; pos 72 [2.45, 2.72, -0.75]; pos 95 [2.45, 2.72, -0.75]; scale 62 [1,1,1]; scale 72 [0.25,0.25,0.25]; scale 95 [0.2,0.2,0.2]; }
+    animate "lamp_glow" { interpolation smooth; power 0 14; power 58 18; power 72 52; power 95 40; }
+    animate "smoke" { interpolation linear; pos 0 [-2.05, 4.35, -3.35]; pos 95 [-1.75, 4.75, -3.45]; }
+    animate "main" { interpolation smooth; pos 0 [1.15, 2.35, 10.6]; pos 47 [0.45, 2.0, 9.2]; pos 95 [-0.35, 1.72, 7.1]; target 0 [-0.7, 1.25, -1.0]; target 47 [0.1, 1.18, -0.6]; target 95 [0.35, 1.22, -0.2]; }
+}

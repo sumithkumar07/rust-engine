@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="120" viewBox="0 0 480 120" role="img" aria-label="Umbra">
+  <defs><radialGradient id="g" cx="50%" cy="50%" r="50%">
+    <stop offset="55%" stop-color="#0b1020"/><stop offset="78%" stop-color="#f5b942"/><stop offset="100%" stop-color="#f5b942" stop-opacity="0"/>
+  </radialGradient></defs>
+  <circle cx="60" cy="60" r="52" fill="url(#g)"/>
+  <circle cx="60" cy="60" r="30" fill="#0b1020"/>
+  <text x="130" y="74" font-family="Georgia, 'Times New Roman', serif" font-size="52" letter-spacing="6" fill="#f2ead8">UMBRA</text>
+</svg>

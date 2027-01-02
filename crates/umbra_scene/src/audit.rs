@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use umbra_geom::repair::triangles_intersect;
-use umbra_math::{Aabb, Ray, Vec3};
+use umbra_math::{obb_overlap, Aabb, Obb, Ray, Vec3};
 
 use crate::{CompiledScene, Triangle};
 
@@ -305,7 +305,9 @@ pub fn audit_scene(scene: &CompiledScene, aspect: f32) -> SpatialAudit {
             let ta = world_tri_cache[i].as_deref().unwrap_or(&[]);
             let tb = world_tri_cache[j].as_deref().unwrap_or(&[]);
             if narrowphase_pierce(ta, tb, inter) {
-                let (depth, mtv) = min_overlap_mtv(a, b, ov_x, ov_y, ov_z);
+                // Rotation-aware OBB MTV; AABB MTV only as degenerate fallback.
+                let (depth, mtv) =
+                    obb_mtv(scene, i, j).unwrap_or_else(|| min_overlap_mtv(a, b, ov_x, ov_y, ov_z));
                 issues.push(SpatialIssue {
                     kind: "penetration",
                     severity: "warning",
@@ -636,5 +638,218 @@ fn min_overlap_mtv(a: Aabb, b: Aabb, ov_x: f32, ov_y: f32, ov_z: f32) -> (f32, [
     } else {
         let s = if ca.z < cb.z { -ov_z } else { ov_z };
         (ov_z, [0.0, 0.0, s])
+    }
+}
+
+/// OBB for an instance from its world transform + local mesh bounds.
+/// Columns carry rotation*scale, so axis length scales the half extents.
+fn instance_obb(scene: &CompiledScene, idx: usize) -> Option<Obb> {
+    let inst = &scene.tlas.instances[idx];
+    let blas = &scene.blases[inst.blas_id as usize];
+    let lb = blas.bounds;
+    if lb.min.x > lb.max.x {
+        return None;
+    }
+    let local_center = (lb.min + lb.max) * 0.5;
+    let local_half = (lb.max - lb.min) * 0.5;
+    let m = inst.transform.m;
+    let cols = [
+        Vec3::new(m[0], m[1], m[2]),
+        Vec3::new(m[4], m[5], m[6]),
+        Vec3::new(m[8], m[9], m[10]),
+    ];
+    let mut axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let mut half = [0.0f32; 3];
+    let lh = [local_half.x, local_half.y, local_half.z];
+    for k in 0..3 {
+        let len = cols[k].length();
+        if len < 1e-8 {
+            return None;
+        }
+        axes[k] = cols[k] / len;
+        half[k] = lh[k] * len;
+    }
+    Some(Obb {
+        center: inst.transform.transform_point(local_center),
+        axes,
+        half: Vec3::new(half[0], half[1], half[2]),
+    })
+}
+
+/// Penetration depth + MTV (move part `i` by MTV to separate) from OBB SAT.
+fn obb_mtv(scene: &CompiledScene, i: usize, j: usize) -> Option<(f32, [f32; 3])> {
+    let a = instance_obb(scene, i)?;
+    let b = instance_obb(scene, j)?;
+    let (normal, pen) = obb_overlap(&a, &b)?;
+    // normal points i -> j; MTV moves i away from j.
+    let mtv = normal * -pen;
+    Some((pen, [mtv.x, mtv.y, mtv.z]))
+}
+
+/// Structured image description for text-only / no-vision agents: what a
+/// vision model would report at a glance, computed deterministically from
+/// pixels + the spatial audit (no ML, no guessing at semantics).
+#[derive(Clone, Debug)]
+pub struct ImageDescription {
+    /// One-line summary, e.g. "balanced exposure; brightest center;
+    /// dominant #3a5f8a; hero 'robot' center, 18.2% of frame".
+    pub summary: String,
+    /// nearly_black | dark | balanced | bright | blown_out
+    pub exposure: &'static str,
+    pub mean_luminance: f32,
+    /// Mean luminance of each cell of a 3x3 grid, row-major from top-left.
+    pub brightness_grid: [f32; 9],
+    /// Brightest grid cell: top-left|top|...|bottom-right.
+    pub brightest_region: &'static str,
+    /// Up to 5 dominant colors as (hex, pct of pixels), quantized 4 bits/ch.
+    pub dominant_colors: Vec<(String, f32)>,
+    /// Visible parts by coverage: (name, screen region, coverage_pct).
+    pub layout: Vec<(String, &'static str, f32)>,
+}
+
+const REGION_NAMES: [&str; 9] = [
+    "top-left",
+    "top",
+    "top-right",
+    "left",
+    "center",
+    "right",
+    "bottom-left",
+    "bottom",
+    "bottom-right",
+];
+
+pub fn describe_frame(
+    scene: &CompiledScene,
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    spatial: &SpatialAudit,
+) -> ImageDescription {
+    let (w, h) = (width.max(1) as usize, height.max(1) as usize);
+    let mut grid_sum = [0.0f64; 9];
+    let mut grid_n = [0usize; 9];
+    let mut buckets = std::collections::BTreeMap::<(u8, u8, u8), (usize, [u64; 3])>::new();
+    let mut total_luma = 0.0f64;
+    let mut n = 0usize;
+    for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        if i >= w * h {
+            break;
+        }
+        let (x, y) = (i % w, i / w);
+        let cell = (y * 3 / h).min(2) * 3 + (x * 3 / w).min(2);
+        let luma =
+            0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]);
+        grid_sum[cell] += luma / 255.0;
+        grid_n[cell] += 1;
+        total_luma += luma / 255.0;
+        n += 1;
+        let key = (px[0] >> 4, px[1] >> 4, px[2] >> 4);
+        let e = buckets.entry(key).or_default();
+        e.0 += 1;
+        for c in 0..3 {
+            e.1[c] += u64::from(px[c]);
+        }
+    }
+    let mean = if n > 0 {
+        (total_luma / n as f64) as f32
+    } else {
+        0.0
+    };
+    let mut grid = [0.0f32; 9];
+    for c in 0..9 {
+        if grid_n[c] > 0 {
+            grid[c] = (grid_sum[c] / grid_n[c] as f64) as f32;
+        }
+    }
+    let brightest = (0..9)
+        .max_by(|&a, &b| grid[a].total_cmp(&grid[b]).then(b.cmp(&a)))
+        .unwrap_or(4);
+    let exposure = if mean < 0.02 {
+        "nearly_black"
+    } else if mean < 0.18 {
+        "dark"
+    } else if mean > 0.92 {
+        "blown_out"
+    } else if mean > 0.65 {
+        "bright"
+    } else {
+        "balanced"
+    };
+    let mut colors: Vec<(usize, String)> = buckets
+        .values()
+        .map(|(count, sum)| {
+            let avg = |c: usize| (sum[c] / (*count).max(1) as u64) as u8;
+            (
+                *count,
+                format!("#{:02x}{:02x}{:02x}", avg(0), avg(1), avg(2)),
+            )
+        })
+        .collect();
+    colors.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let dominant_colors: Vec<(String, f32)> = colors
+        .into_iter()
+        .take(5)
+        .map(|(count, hex)| (hex, count as f32 * 100.0 / n.max(1) as f32))
+        .collect();
+
+    // Layout: project each visible part's bbox center into screen thirds.
+    let cam = &scene.camera;
+    let aspect = width.max(1) as f32 / height.max(1) as f32;
+    let tan_hy = (cam.fov_y.to_radians() * 0.5).tan().max(1e-4);
+    let mut layout: Vec<(String, &'static str, f32)> = spatial
+        .parts
+        .iter()
+        .filter(|p| p.visible_rays > 0 && !p.is_ground)
+        .map(|p| {
+            let center = Vec3::new(
+                (p.bbox_min[0] + p.bbox_max[0]) * 0.5,
+                (p.bbox_min[1] + p.bbox_max[1]) * 0.5,
+                (p.bbox_min[2] + p.bbox_max[2]) * 0.5,
+            );
+            let d = center - cam.pos;
+            let fwd = d.dot(cam.forward).max(1e-4);
+            let nx = d.dot(cam.right) / (fwd * tan_hy * aspect);
+            let ny = d.dot(cam.up) / (fwd * tan_hy);
+            let col = if nx < -0.33 {
+                0
+            } else if nx > 0.33 {
+                2
+            } else {
+                1
+            };
+            let row = if ny > 0.33 {
+                0
+            } else if ny < -0.33 {
+                2
+            } else {
+                1
+            };
+            (p.name.clone(), REGION_NAMES[row * 3 + col], p.coverage_pct)
+        })
+        .collect();
+    layout.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+    layout.truncate(12);
+
+    let hero = layout
+        .first()
+        .map(|(name, region, cov)| format!("; hero '{name}' {region}, {cov:.1}% of frame"))
+        .unwrap_or_else(|| "; no hero part visible".to_string());
+    let dom = dominant_colors
+        .first()
+        .map(|(hex, pct)| format!("; dominant {hex} ({pct:.0}%)"))
+        .unwrap_or_default();
+    let summary = format!(
+        "{exposure} exposure (mean luma {mean:.2}); brightest {}{dom}{hero}",
+        REGION_NAMES[brightest]
+    );
+    ImageDescription {
+        summary,
+        exposure,
+        mean_luminance: mean,
+        brightness_grid: grid,
+        brightest_region: REGION_NAMES[brightest],
+        dominant_colors,
+        layout,
     }
 }
