@@ -2304,3 +2304,100 @@ fn limit_fixes_single_wav_movie_progress_resume_and_report_caps() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn json_contract_holds_on_cli_misuse() {
+    // No command + --json: exactly one report object, exit 5.
+    let (code, v) = run_cli(&["--json"]);
+    assert_eq!(code, 5);
+    assert_eq!(v["schema"], "umbra/report/v1");
+    assert_eq!(v["status"], "error");
+    // Bad flag + --json: one report object, clap exit 2.
+    let (code, v) = run_cli(&["check", EXAMPLE, "--bogus-flag", "--json"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["schema"], "umbra/report/v1");
+    // --help + --json stays machine-readable.
+    let (code, v) = run_cli(&["--help", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["schema"], "umbra/report/v1");
+    // Non-JSON misuse still prints human help on stdout.
+    let out = Command::new(env!("CARGO_BIN_EXE_umbra")).output().unwrap();
+    assert_eq!(out.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage"));
+}
+
+#[test]
+fn mcp_and_worker_reject_truncated_numbers_and_unify_errors() {
+    use std::io::Write;
+    use std::process::Stdio;
+    // MCP: width 2^32+64 must error (not become 64), bare {"error"} gone,
+    // invalid JSON-RPC envelope rejected, valid ping still answered.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_umbra"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let script = "scene \"t\" { camera main { pos [0,1,4]; target [0,0,0]; } part \"b\" { mesh box 1 1 1; } }";
+    let lines = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"umbra_render","arguments":{"script":script,"width":4294967360u64}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nope","arguments":{}}}),
+        serde_json::json!({"id":3,"method":"ping"}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"ping"}),
+    ];
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for l in &lines {
+            writeln!(stdin, "{l}").unwrap();
+        }
+    }
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let msgs: Vec<Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert_eq!(msgs.len(), 4, "{text}");
+    let by_id = |id: u64| msgs.iter().find(|m| m["id"] == id).unwrap().clone();
+    let r1 = by_id(1);
+    assert_eq!(r1["result"]["isError"], true, "{r1}");
+    let payload: Value =
+        serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["schema"], "umbra/report/v1", "{payload}");
+    assert!(payload.get("error").is_none(), "{payload}");
+    let r2 = by_id(2);
+    let payload2: Value =
+        serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload2["schema"], "umbra/report/v1", "{payload2}");
+    assert_eq!(by_id(3)["error"]["code"], -32600);
+    assert!(by_id(4)["result"].is_object());
+
+    // Worker: same truncation rejected with report shape.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_umbra"))
+        .arg("worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"cmd":"render","script":script,"width":4294967360u64})
+        )
+        .unwrap();
+        writeln!(stdin, "{}", serde_json::json!({"cmd":"quit"})).unwrap();
+    }
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    let first = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let v: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(v["schema"], "umbra/report/v1", "{v}");
+    assert_eq!(v["status"], "error", "{v}");
+}

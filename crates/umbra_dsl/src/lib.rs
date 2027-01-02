@@ -766,9 +766,33 @@ impl Parser {
                 Some(Statement {
                     kind: StatementKind::Scene,
                     name,
+                    entries,
                     children,
                     ..
                 }) => {
+                    // `scene` is a container only: entries directly inside it
+                    // (e.g. a typo'd `widht 640;`) must not be silently
+                    // discarded. Suggest the closest known key anywhere.
+                    let all_keys: Vec<&str> = StatementKind::ALL
+                        .iter()
+                        .flat_map(|k| k.allowed_keys().iter().copied())
+                        .collect();
+                    for entry in &entries {
+                        let hint = match suggest(&entry.key, &all_keys).first() {
+                            Some(best) => format!(
+                                "did you mean '{best}'? move it into the block that owns '{best}' (e.g. render {{ {best} ...; }})"
+                            ),
+                            None => "scene takes no entries; put settings in render/camera/material/part/light/environment blocks".to_string(),
+                        };
+                        self.errors.push(
+                            Diagnostic::error(
+                                "DSL002",
+                                format!("unknown key '{}' in 'scene'", entry.key),
+                                entry.span,
+                            )
+                            .with_hint(hint),
+                        );
+                    }
                     doc.title = name;
                     doc.statements.extend(children);
                 }
@@ -1350,6 +1374,20 @@ mod tests {
         assert_eq!(err[0].code, "DSL002");
         assert!(err[0].hint.as_deref().unwrap().contains("roughness"));
         assert_eq!(err[0].span.line, 1);
+    }
+
+    #[test]
+    fn scene_level_typo_is_not_silent() {
+        let err = parse("scene \"t\" { widht 640; }").unwrap_err();
+        assert_eq!(err[0].code, "DSL002");
+        assert!(err[0].message.contains("widht"), "{err:?}");
+        assert!(
+            err[0].hint.as_deref().unwrap_or("").contains("width"),
+            "{err:?}"
+        );
+        // Known key in wrong block is also rejected, not discarded.
+        let err = parse("scene \"t\" { width 640; }").unwrap_err();
+        assert_eq!(err[0].code, "DSL002");
     }
 
     #[test]

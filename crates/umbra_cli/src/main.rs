@@ -195,8 +195,40 @@ impl Cli {
     }
 }
 
+fn print_json_misuse(message: &str, exit_code: i32) -> ! {
+    let d = Diagnostic::error("SCN005", message.to_string(), Span::default())
+        .with_hint("run `umbra --help` for usage, or `umbra spec --json` for the agent spec");
+    println!("{}", report("-", "-", "error", exit_code, &[d], None, None));
+    std::process::exit(exit_code);
+}
+
 fn main() {
-    let cli = Cli::parse();
+    // `--json` contract: stdout is exactly one JSON report object, even
+    // for CLI misuse (bad flags, missing command, --help/--version).
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let json_requested = argv.iter().any(|a| a == "--json");
+    let cli = match Cli::try_parse_from(&argv) {
+        Ok(cli) => cli,
+        Err(err) => {
+            use clap::error::ErrorKind;
+            let exit_code = match err.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => 0,
+                _ => 2,
+            };
+            if json_requested {
+                // Strip ANSI / keep first line summary for the diagnostic.
+                let rendered = err.render().to_string();
+                let summary = rendered
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("invalid command line")
+                    .trim()
+                    .to_string();
+                print_json_misuse(&summary, exit_code);
+            }
+            err.exit();
+        }
+    };
     if cli.schema {
         if cli.json {
             println!("{}", json!({ "schema": SCHEMA }));
@@ -206,6 +238,9 @@ fn main() {
         std::process::exit(0);
     }
     if cli.command.is_none() {
+        if cli.json {
+            print_json_misuse("no command given", 5);
+        }
         use clap::CommandFactory;
         Cli::command().print_help().ok();
         eprintln!();

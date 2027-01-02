@@ -866,7 +866,7 @@ fn read_accessor_vec3(doc: &Value, buffers: &[Vec<u8>], idx: u32) -> Result<Vec<
     }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let base = offset + i * stride;
+        let base = offset + i * stride; // bounded by accessor_layout checked math
         let x = read_component(data, base, comp)?;
         let y = read_component(data, base + 4, comp)?;
         let z = read_component(data, base + 8, comp)?;
@@ -884,7 +884,7 @@ fn read_accessor_vec2(doc: &Value, buffers: &[Vec<u8>], idx: u32) -> Result<Vec<
     }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let base = offset + i * stride;
+        let base = offset + i * stride; // bounded by accessor_layout checked math
         let x = read_component(data, base, comp)?;
         let y = read_component(data, base + 4, comp)?;
         out.push(Vec2::new(x, y));
@@ -896,7 +896,7 @@ fn read_accessor_scalar(doc: &Value, buffers: &[Vec<u8>], idx: u32) -> Result<Ve
     let (data, count, comp, stride, offset) = accessor_layout(doc, buffers, idx, "SCALAR")?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        out.push(read_component(data, offset + i * stride, comp)? as u32);
+        out.push(read_component(data, offset + i * stride, comp)? as u32); // bounded by accessor_layout
     }
     Ok(out)
 }
@@ -912,7 +912,8 @@ fn accessor_layout<'a>(
         .and_then(Value::as_array)
         .and_then(|a| a.get(idx as usize))
         .ok_or_else(|| IoError(format!("glTF accessor {idx} missing")))?;
-    let count = acc.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let count = usize::try_from(acc.get("count").and_then(Value::as_u64).unwrap_or(0))
+        .map_err(|_| IoError(format!("glTF accessor {idx} count overflow")))?;
     if count > 16_000_000 {
         return Err(IoError(format!(
             "glTF accessor {idx} count exceeds safety limit"
@@ -928,28 +929,34 @@ fn accessor_layout<'a>(
             "glTF accessor {idx} has type {ty}, expected {expected_type}"
         )));
     }
-    let view_idx = acc.get("bufferView").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let view_idx = usize::try_from(acc.get("bufferView").and_then(Value::as_u64).unwrap_or(0))
+        .map_err(|_| IoError("glTF bufferView index overflow".into()))?;
     let view = doc
         .get("bufferViews")
         .and_then(Value::as_array)
         .and_then(|a| a.get(view_idx))
         .ok_or_else(|| IoError(format!("glTF bufferView {view_idx} missing")))?;
-    let buf_idx = view.get("buffer").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let buf_idx = usize::try_from(view.get("buffer").and_then(Value::as_u64).unwrap_or(0))
+        .map_err(|_| IoError("glTF buffer index overflow".into()))?;
     let bin = buffers
         .get(buf_idx)
         .ok_or_else(|| IoError(format!("glTF buffer {buf_idx} missing")))?;
-    let view_off = view.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let view_len = view
-        .get("byteLength")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or_else(|| bin.len().saturating_sub(view_off));
+    let view_off = usize::try_from(view.get("byteOffset").and_then(Value::as_u64).unwrap_or(0))
+        .map_err(|_| IoError("glTF bufferView byteOffset overflow".into()))?;
+    let view_len = match view.get("byteLength").and_then(Value::as_u64) {
+        Some(n) => {
+            usize::try_from(n).map_err(|_| IoError("glTF bufferView byteLength overflow".into()))?
+        }
+        None => bin.len().saturating_sub(view_off),
+    };
     let view_end = view_off
         .checked_add(view_len)
         .filter(|&end| end <= bin.len())
         .ok_or_else(|| IoError(format!("glTF bufferView {view_idx} out of bounds")))?;
-    let acc_off = acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let stride = view.get("byteStride").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let acc_off = usize::try_from(acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0))
+        .map_err(|_| IoError("glTF accessor byteOffset overflow".into()))?;
+    let stride = usize::try_from(view.get("byteStride").and_then(Value::as_u64).unwrap_or(0))
+        .map_err(|_| IoError("glTF byteStride overflow".into()))?;
     let elem_size = match comp {
         5120 | 5121 => 1,
         5122 | 5123 => 2,
@@ -974,8 +981,12 @@ fn accessor_layout<'a>(
         .checked_add(acc_off)
         .ok_or_else(|| IoError("glTF accessor offset overflow".into()))?;
     if count > 0 {
-        let last_end = offset
-            .checked_add((count - 1) * stride + default_stride)
+        // Checked throughout: a crafted byteStride near usize::MAX must
+        // be a typed error, never an overflow panic / wrapped bound.
+        let last_end = (count - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(default_stride))
+            .and_then(|n| offset.checked_add(n))
             .ok_or_else(|| IoError("glTF accessor size overflow".into()))?;
         if last_end > view_end {
             return Err(IoError(format!(
@@ -1155,6 +1166,28 @@ fn decode_base64(s: &str) -> Result<Vec<u8>, IoError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crafted_byte_stride_overflow_is_typed_error() {
+        // count 3, byteStride near u64::MAX: (count-1)*stride must not
+        // overflow-panic or wrap into a small in-bounds end.
+        let doc = json!({
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36, "byteStride": u64::MAX - 3 }],
+        });
+        let buffers = vec![vec![0u8; 36]];
+        let err = read_accessor_vec3(&doc, &buffers, 0).unwrap_err();
+        assert!(
+            err.0.contains("overflow") || err.0.contains("exceeds"),
+            "{err:?}"
+        );
+        // Huge byteOffset likewise.
+        let doc = json!({
+            "accessors": [{ "bufferView": 0, "byteOffset": u64::MAX - 1, "componentType": 5126, "count": 1, "type": "VEC3" }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+        });
+        assert!(read_accessor_vec3(&doc, &buffers, 0).is_err());
+    }
 
     fn parse_glb_json(bytes: &[u8]) -> Value {
         assert!(bytes.len() >= 20 && &bytes[0..4] == b"glTF");

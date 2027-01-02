@@ -6,11 +6,53 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use serde_json::{json, Value};
-use umbra::{Backend, ExportFormat, QualityPreset, RenderOptions, SceneOptions, SeedMode};
+use umbra::{
+    Backend, Diagnostic, ExportFormat, QualityPreset, RenderOptions, SceneOptions, SeedMode, Span,
+};
 
-use crate::report::{check_report_scene_json, diagnostics_json, err_to_report, quality_json};
+use crate::report::{
+    check_report_scene_json, diagnostics_json, err_to_report, quality_json, report,
+};
 
 type SharedStdout = Arc<Mutex<io::Stdout>>;
+
+/// Every tool-level error uses the same `umbra/report/v1` shape as
+/// engine errors (schema/status/exit_code/diagnostics), never a bare
+/// `{"error": ...}` object, so agents have one error contract.
+fn tool_error(command: &str, code: &'static str, message: impl Into<String>) -> (bool, Value) {
+    let d = Diagnostic::error(code, message, Span::default());
+    (true, report(command, "-", "error", 5, &[d], None, None))
+}
+
+/// Optional u32 argument with range validation: values above u32::MAX
+/// (or negative / fractional) are errors, never silently truncated.
+fn opt_u32(args: &Value, key: &str) -> Result<Option<u32>, (bool, Value)> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => Ok(Some(n)),
+            None => Err(tool_error(
+                "render",
+                "SCN005",
+                format!("'{key}' must be an integer in 0..={}", u32::MAX),
+            )),
+        },
+    }
+}
+
+fn opt_finite_f32(args: &Value, key: &str) -> Result<Option<f32>, (bool, Value)> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => match v.as_f64().filter(|n| n.is_finite()) {
+            Some(n) => Ok(Some(n as f32)),
+            None => Err(tool_error(
+                "render",
+                "SCN005",
+                format!("'{key}' must be a finite number"),
+            )),
+        },
+    }
+}
 
 enum ServerEvent {
     Input(String),
@@ -157,8 +199,68 @@ fn handle_message(
             return;
         }
     };
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    // JSON-RPC 2.0 validation: object envelope, "jsonrpc":"2.0",
+    // string method, id string/integer/null, params object/array.
+    let rpc_error = |id: Value, code: i64, message: &str| {
+        write_message(
+            stdout,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message }
+            }),
+        );
+    };
+    let Some(obj) = req.as_object() else {
+        rpc_error(
+            Value::Null,
+            -32600,
+            "invalid request: expected a JSON object",
+        );
+        return;
+    };
+    let raw_id = obj.get("id").cloned();
+    let id_valid = match &raw_id {
+        None | Some(Value::Null) | Some(Value::String(_)) => true,
+        Some(v) => v.as_i64().is_some() || v.as_u64().is_some(),
+    };
+    if !id_valid {
+        rpc_error(
+            Value::Null,
+            -32600,
+            "invalid request: id must be string, integer, or null",
+        );
+        return;
+    }
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        rpc_error(
+            raw_id.clone().unwrap_or(Value::Null),
+            -32600,
+            "invalid request: jsonrpc must be \"2.0\"",
+        );
+        return;
+    }
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        rpc_error(
+            raw_id.clone().unwrap_or(Value::Null),
+            -32600,
+            "invalid request: method must be a string",
+        );
+        return;
+    };
+    let method = method.to_string();
+    let method = method.as_str();
+    if let Some(params) = obj.get("params") {
+        if !params.is_object() && !params.is_array() {
+            rpc_error(
+                raw_id.clone().unwrap_or(Value::Null),
+                -32602,
+                "invalid params: expected object",
+            );
+            return;
+        }
+    }
+    let id = raw_id;
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
     if method == "notifications/cancelled" {
@@ -188,15 +290,23 @@ fn handle_message(
             );
             return;
         }
-        let name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            rpc_error(
+                id,
+                -32602,
+                "invalid params: tools/call requires string 'name'",
+            );
+            return;
+        };
+        let name = name.to_string();
         let args = params
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        if !args.is_object() {
+            rpc_error(id, -32602, "invalid params: 'arguments' must be an object");
+            return;
+        }
         let progress_token = params
             .get("_meta")
             .and_then(|meta| meta.get("progressToken"))
@@ -222,16 +332,10 @@ fn handle_message(
             }));
             let (is_err, payload) = match dispatched {
                 Ok(result) => result,
-                Err(_) => (
-                    true,
-                    json!({
-                        "status": "error",
-                        "diagnostics": [{
-                            "code": "RND008",
-                            "severity": "error",
-                            "message": format!("tool {name} panicked; server remains available"),
-                        }],
-                    }),
+                Err(_) => tool_error(
+                    "mcp",
+                    "RND008",
+                    format!("tool {name} panicked; server remains available"),
                 ),
             };
             let was_cancelled = payload["cancelled"].as_bool() == Some(true)
@@ -404,9 +508,10 @@ fn tool_defs() -> Value {
                     "out_path": { "type": "string" },
                     "base_dir": { "type": "string" },
                     "frame": { "type": "number" },
-                    "width": { "type": "integer" },
-                    "height": { "type": "integer" },
-                    "samples": { "type": "integer" },
+                    "width": { "type": "integer", "minimum": 0 },
+                    "height": { "type": "integer", "minimum": 0 },
+                    "samples": { "type": "integer", "minimum": 0 },
+                    "seed": { "type": "integer", "minimum": 0 },
                     "backend": { "type": "string", "enum": ["cpu", "gpu", "raster", "gpu-raster"] },
                     "exposure": { "type": "number" },
                     "shutter": { "type": "number" },
@@ -429,21 +534,23 @@ fn tool_defs() -> Value {
                     "script": { "type": "string" },
                     "file": { "type": "string" },
                     "base_dir": { "type": "string" },
-                    "start_frame": { "type": "integer" },
-                    "end_frame": { "type": "integer" },
+                    "start_frame": { "type": "integer", "minimum": 0 },
+                    "end_frame": { "type": "integer", "minimum": 0 },
                     "out_path": { "type": "string" },
-                    "width": { "type": "integer" },
-                    "height": { "type": "integer" },
-                    "samples": { "type": "integer" },
+                    "width": { "type": "integer", "minimum": 0 },
+                    "height": { "type": "integer", "minimum": 0 },
+                    "samples": { "type": "integer", "minimum": 0 },
+                    "seed": { "type": "integer", "minimum": 0 },
                     "backend": { "type": "string", "enum": ["cpu", "gpu", "raster", "gpu-raster"] },
                     "exposure": { "type": "number" },
                     "shutter": { "type": "number" },
-                    "fps": { "type": "integer" },
+                    "fps": { "type": "integer", "minimum": 0 },
                     "denoise": { "type": "boolean" },
                     "neural": { "type": "boolean" },
                     "upscale": { "type": "integer", "enum": [1, 2] },
                     "quality": { "type": "string", "enum": ["preview", "draft", "final"] },
-                    "seed_mode": { "type": "string", "enum": ["temporal", "stable"] }
+                    "seed_mode": { "type": "string", "enum": ["temporal", "stable"] },
+                    "strict": { "type": "boolean" }
                 }
             }
         },
@@ -457,13 +564,14 @@ fn tool_defs() -> Value {
                     "script": { "type": "string" },
                     "file": { "type": "string" },
                     "base_dir": { "type": "string" },
-                    "start_frame": { "type": "integer" },
-                    "end_frame": { "type": "integer" },
-                    "count": { "type": "integer" },
+                    "start_frame": { "type": "integer", "minimum": 0 },
+                    "end_frame": { "type": "integer", "minimum": 0 },
+                    "count": { "type": "integer", "minimum": 0 },
                     "out_path": { "type": "string" },
-                    "width": { "type": "integer" },
-                    "height": { "type": "integer" },
-                    "samples": { "type": "integer" },
+                    "width": { "type": "integer", "minimum": 0 },
+                    "height": { "type": "integer", "minimum": 0 },
+                    "samples": { "type": "integer", "minimum": 0 },
+                    "seed": { "type": "integer", "minimum": 0 },
                     "backend": { "type": "string", "enum": ["cpu", "gpu", "raster", "gpu-raster"] },
                     "exposure": { "type": "number" },
                     "shutter": { "type": "number" },
@@ -485,15 +593,17 @@ fn tool_defs() -> Value {
                 "properties": {
                     "file": { "type": "string" },
                     "out_path": { "type": "string" },
-                    "width": { "type": "integer" },
-                    "height": { "type": "integer" },
-                    "samples": { "type": "integer" },
+                    "width": { "type": "integer", "minimum": 0 },
+                    "height": { "type": "integer", "minimum": 0 },
+                    "samples": { "type": "integer", "minimum": 0 },
+                    "seed": { "type": "integer", "minimum": 0 },
                     "backend": { "type": "string", "enum": ["cpu", "gpu", "raster", "gpu-raster"] },
                     "neural": { "type": "boolean" },
                     "upscale": { "type": "integer", "enum": [1, 2] },
                     "quality": { "type": "string", "enum": ["preview", "draft", "final"] },
                     "seed_mode": { "type": "string", "enum": ["temporal", "stable"] },
                     "strict": { "type": "boolean" },
+                    "fps": { "type": "integer", "minimum": 0 },
                     "resume": { "type": "boolean", "description": "Reuse completed frame PNGs left by an interrupted render." }
                 }
             }
@@ -508,7 +618,7 @@ fn tool_defs() -> Value {
                     "script": { "type": "string" },
                     "file": { "type": "string" },
                     "base_dir": { "type": "string" },
-                    "format": { "type": "string" },
+                    "format": { "type": "string", "enum": ["glb", "obj", "stl", "3mf", "usda", "usdc", "ply", "fbx", "abc"] },
                     "out_path": { "type": "string" }
                 }
             }
@@ -537,9 +647,10 @@ fn load_source(args: &Value) -> Result<(String, String, Option<PathBuf>), (bool,
             }
         }
     }
-    Err((
-        true,
-        json!({ "error": "expected either 'script' or 'file' parameter" }),
+    Err(tool_error(
+        "check",
+        "SCN005",
+        "expected either 'script' or 'file' parameter",
     ))
 }
 
@@ -570,7 +681,10 @@ fn dispatch_tool_with_context(name: &str, args: &Value, context: &RequestContext
             };
             let opts = SceneOptions {
                 base_dir,
-                frame: args.get("frame").and_then(Value::as_f64).map(|v| v as f32),
+                frame: match opt_finite_f32(args, "frame") {
+                    Ok(f) => f,
+                    Err(e) => return e,
+                },
                 strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
                 ..Default::default()
             };
@@ -596,7 +710,10 @@ fn dispatch_tool_with_context(name: &str, args: &Value, context: &RequestContext
             };
             let opts = SceneOptions {
                 base_dir,
-                frame: args.get("frame").and_then(Value::as_f64).map(|v| v as f32),
+                frame: match opt_finite_f32(args, "frame") {
+                    Ok(f) => f,
+                    Err(e) => return e,
+                },
                 strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
                 ..Default::default()
             };
@@ -608,8 +725,20 @@ fn dispatch_tool_with_context(name: &str, args: &Value, context: &RequestContext
             let out_path = match args.get("out_path").and_then(Value::as_str) {
                 Some(p) => Some(p),
                 None => {
+                    // Unique per request: concurrent renders without
+                    // out_path must not race on one fixed temp PNG.
+                    static PREVIEW_SEQ: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let seq = PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
                     owned_out = std::env::temp_dir()
-                        .join("umbra_mcp_preview.png")
+                        .join(format!(
+                            "umbra_mcp_preview_{}_{seq}_{nanos}.png",
+                            std::process::id()
+                        ))
                         .to_string_lossy()
                         .to_string();
                     Some(owned_out.as_str())
@@ -671,17 +800,19 @@ fn dispatch_tool_with_context(name: &str, args: &Value, context: &RequestContext
                 Ok(x) => x,
                 Err(e) => return e,
             };
-            let fmt_str = args.get("format").and_then(Value::as_str).unwrap_or("glb");
+            let Some(fmt_str) = args.get("format").and_then(Value::as_str) else {
+                return tool_error("export", "SCN005", "missing string 'format'");
+            };
             let Some(fmt) = ExportFormat::from_name(fmt_str) else {
-                return (
-                    true,
-                    json!({ "error": format!("unsupported export format '{fmt_str}'") }),
+                return tool_error(
+                    "export",
+                    "IO004",
+                    format!("unsupported export format '{fmt_str}'"),
                 );
             };
-            let out_path = args
-                .get("out_path")
-                .and_then(Value::as_str)
-                .unwrap_or("export.glb");
+            let Some(out_path) = args.get("out_path").and_then(Value::as_str) else {
+                return tool_error("export", "SCN005", "missing string 'out_path'");
+            };
             let opts = SceneOptions {
                 base_dir,
                 ..Default::default()
@@ -716,10 +847,9 @@ fn dispatch_tool_with_context(name: &str, args: &Value, context: &RequestContext
                 Ok(r) => r,
                 Err(e) => return e,
             };
-            let out_path = args
-                .get("out_path")
-                .and_then(Value::as_str)
-                .unwrap_or("frame.png");
+            let Some(out_path) = args.get("out_path").and_then(Value::as_str) else {
+                return tool_error("render", "SCN005", "missing string 'out_path'");
+            };
             let opts = SceneOptions {
                 base_dir,
                 strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
@@ -799,19 +929,17 @@ fn dispatch_tool_with_context(name: &str, args: &Value, context: &RequestContext
                 Ok(r) => r,
                 Err(e) => return e,
             };
-            let count = args
-                .get("count")
-                .and_then(Value::as_u64)
-                .unwrap_or(6)
-                .min(u32::MAX as u64) as u32;
+            let count = match opt_u32(args, "count") {
+                Ok(c) => c.unwrap_or(6),
+                Err(e) => return e,
+            };
             let ropts = match parse_render_args(args) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
-            let out_path = args
-                .get("out_path")
-                .and_then(Value::as_str)
-                .unwrap_or("storyboard.png");
+            let Some(out_path) = args.get("out_path").and_then(Value::as_str) else {
+                return tool_error("render", "SCN005", "missing string 'out_path'");
+            };
             let opts = SceneOptions {
                 base_dir,
                 strict: args.get("strict").and_then(Value::as_bool).unwrap_or(false),
@@ -869,15 +997,11 @@ fn dispatch_tool_with_context(name: &str, args: &Value, context: &RequestContext
         }
         "umbra_movie" => {
             let Some(file) = args.get("file").and_then(Value::as_str) else {
-                return (
-                    true,
-                    json!({ "error": "missing string 'file' (.movie path)" }),
-                );
+                return tool_error("movie", "SCN005", "missing string 'file' (.movie path)");
             };
-            let out_path = args
-                .get("out_path")
-                .and_then(Value::as_str)
-                .unwrap_or("movie.mp4");
+            let Some(out_path) = args.get("out_path").and_then(Value::as_str) else {
+                return tool_error("movie", "SCN005", "missing string 'out_path'");
+            };
             let ropts = match parse_render_args(args) {
                 Ok(r) => r,
                 Err(e) => return e,
@@ -937,7 +1061,7 @@ fn dispatch_tool_with_context(name: &str, args: &Value, context: &RequestContext
                 }
             }
         }
-        other => (true, json!({ "error": format!("unknown tool '{other}'") })),
+        other => tool_error("mcp", "SCN005", format!("unknown tool '{other}'")),
     }
 }
 
@@ -946,7 +1070,11 @@ fn parse_render_args(args: &Value) -> Result<RenderOptions, (bool, Value)> {
         Some(b) => match Backend::from_name(b) {
             Some(bk) => Some(bk),
             None => {
-                return Err((true, json!({ "error": format!("unknown backend '{b}'") })));
+                return Err(tool_error(
+                    "render",
+                    "RND001",
+                    format!("unknown backend '{b}'"),
+                ));
             }
         },
         None => None,
@@ -955,9 +1083,10 @@ fn parse_render_args(args: &Value) -> Result<RenderOptions, (bool, Value)> {
         Some(q) => match QualityPreset::from_name(q) {
             Some(p) => Some(p),
             None => {
-                return Err((
-                    true,
-                    json!({ "error": format!("unknown quality preset '{q}' (preview, draft, final)") }),
+                return Err(tool_error(
+                    "render",
+                    "SCN005",
+                    format!("unknown quality preset '{q}' (preview, draft, final)"),
                 ));
             }
         },
@@ -967,9 +1096,10 @@ fn parse_render_args(args: &Value) -> Result<RenderOptions, (bool, Value)> {
         Some(m) => match SeedMode::from_name(m) {
             Some(v) => v,
             None => {
-                return Err((
-                    true,
-                    json!({ "error": format!("unknown seed_mode '{m}' (temporal, stable)") }),
+                return Err(tool_error(
+                    "render",
+                    "SCN005",
+                    format!("unknown seed_mode '{m}' (temporal, stable)"),
                 ));
             }
         },
@@ -978,36 +1108,42 @@ fn parse_render_args(args: &Value) -> Result<RenderOptions, (bool, Value)> {
     Ok(RenderOptions {
         quality,
         seed_mode,
-        width: args.get("width").and_then(Value::as_u64).map(|v| v as u32),
-        height: args.get("height").and_then(Value::as_u64).map(|v| v as u32),
-        samples: args
-            .get("samples")
-            .and_then(Value::as_u64)
-            .map(|v| v as u32),
+        width: opt_u32(args, "width")?,
+        height: opt_u32(args, "height")?,
+        samples: opt_u32(args, "samples")?,
+        seed: match args.get("seed") {
+            None => None,
+            Some(v) => match v.as_u64() {
+                Some(n) => Some(n),
+                None => {
+                    return Err(tool_error(
+                        "render",
+                        "SCN005",
+                        "'seed' must be a non-negative integer",
+                    ))
+                }
+            },
+        },
         backend,
-        exposure: args
-            .get("exposure")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32),
-        shutter: args
-            .get("shutter")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32),
-        fps: args.get("fps").and_then(Value::as_u64).map(|v| v as u32),
+        exposure: opt_finite_f32(args, "exposure")?,
+        shutter: opt_finite_f32(args, "shutter")?,
+        fps: opt_u32(args, "fps")?,
         denoise: args
             .get("denoise")
             .and_then(Value::as_bool)
             .unwrap_or(false),
         neural: args.get("neural").and_then(Value::as_bool).unwrap_or(false)
             || args.get("upscale").and_then(Value::as_u64) == Some(2),
-        upscale: match args.get("upscale").and_then(Value::as_u64) {
+        upscale: match args.get("upscale") {
             None => None,
-            Some(1) => Some(1),
-            Some(2) => Some(2),
-            Some(other) => {
-                return Err((
-                    true,
-                    json!({ "error": format!("upscale {other} must be 1 or 2") }),
+            Some(v) if v.as_u64() == Some(1) => Some(1),
+            Some(v) if v.as_u64() == Some(2) => Some(2),
+            Some(v) => {
+                let other = v.to_string();
+                return Err(tool_error(
+                    "render",
+                    "SCN005",
+                    format!("upscale {other} must be 1 or 2"),
                 ));
             }
         },
@@ -1017,15 +1153,24 @@ fn parse_render_args(args: &Value) -> Result<RenderOptions, (bool, Value)> {
 
 fn parse_mcp_frame_range(args: &Value) -> Result<(u32, u32), (bool, Value)> {
     let Some(start) = args.get("start_frame").and_then(Value::as_u64) else {
-        return Err((true, json!({ "error": "missing integer 'start_frame'" })));
+        return Err(tool_error(
+            "render",
+            "SCN005",
+            "missing integer 'start_frame'",
+        ));
     };
     let Some(end) = args.get("end_frame").and_then(Value::as_u64) else {
-        return Err((true, json!({ "error": "missing integer 'end_frame'" })));
+        return Err(tool_error(
+            "render",
+            "SCN005",
+            "missing integer 'end_frame'",
+        ));
     };
-    if start > end || end - start + 1 > 1000 {
-        return Err((
-            true,
-            json!({ "error": format!("invalid frame range {start}:{end} (expected start<=end and <=1000 frames)") }),
+    if start > end || end > u32::MAX as u64 || end - start + 1 > 1000 {
+        return Err(tool_error(
+            "render",
+            "SCN005",
+            format!("invalid frame range {start}:{end} (expected start<=end and <=1000 frames)"),
         ));
     }
     Ok((start as u32, end as u32))
@@ -1042,6 +1187,20 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn concurrent_preview_temp_paths_are_unique_and_errors_unified() {
+        let scene = "scene \"t\" { render { width 16; height 9; samples 1; } camera main { pos [0,1,4]; target [0,0,0]; } part \"b\" { mesh box 1 1 1; } }";
+        let args = json!({ "script": scene });
+        let (e1, p1) = dispatch_tool("umbra_render", &args);
+        let (e2, p2) = dispatch_tool("umbra_render", &args);
+        assert!(!e1 && !e2, "{p1} {p2}");
+        assert_ne!(p1["output"], p2["output"]);
+        let (is_err, payload) = dispatch_tool("umbra_render", &json!({}));
+        assert!(is_err);
+        assert_eq!(payload["schema"], "umbra/report/v1");
+        assert!(payload.get("error").is_none());
     }
 
     #[test]
@@ -1067,6 +1226,17 @@ mod tests {
         assert_eq!(blocks[1]["type"], "image");
         assert_eq!(blocks[1]["mimeType"], "image/png");
         assert!(blocks[1]["data"].as_str().unwrap().len() > 100);
+        // Schema/dispatch alignment: seed + strict advertised where read.
+        let defs_text = tool_defs().to_string();
+        assert!(defs_text.contains("\"seed\""), "{defs_text}");
+        let seq = tool_defs()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == "umbra_render_sequence")
+            .unwrap()
+            .clone();
+        assert!(seq["inputSchema"]["properties"].get("strict").is_some());
         // Movie tool is advertised.
         let defs = tool_defs();
         assert!(defs

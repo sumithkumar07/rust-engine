@@ -253,11 +253,10 @@ fn handle_worker_req(cmd: &str, req: &Value) -> (i32, Value) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
-            let count = req
-                .get("count")
-                .and_then(Value::as_u64)
-                .unwrap_or(6)
-                .min(u32::MAX as u64) as u32;
+            let count = match worker_opt_u32(cmd, &label, req, "count") {
+                Ok(c) => c.unwrap_or(6),
+                Err(e) => return e,
+            };
             let out_path = req
                 .get("out")
                 .or_else(|| req.get("output"))
@@ -320,6 +319,28 @@ fn handle_worker_req(cmd: &str, req: &Value) -> (i32, Value) {
     }
 }
 
+fn worker_opt_u32(
+    cmd: &str,
+    label: &str,
+    req: &Value,
+    key: &str,
+) -> Result<Option<u32>, (i32, Value)> {
+    match req.get(key) {
+        None => Ok(None),
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => Ok(Some(n)),
+            None => {
+                let d = Diagnostic::error(
+                    "SCN005",
+                    format!("'{key}' must be an integer in 0..={}", u32::MAX),
+                    Span::default(),
+                );
+                Err((5, report(cmd, label, "error", 5, &[d], None, None)))
+            }
+        },
+    }
+}
+
 fn parse_worker_render_opts(
     cmd: &str,
     label: &str,
@@ -364,10 +385,23 @@ fn parse_worker_render_opts(
         None => None,
     };
     Ok(RenderOptions {
-        width: req.get("width").and_then(Value::as_u64).map(|v| v as u32),
-        height: req.get("height").and_then(Value::as_u64).map(|v| v as u32),
-        samples: req.get("samples").and_then(Value::as_u64).map(|v| v as u32),
-        seed: req.get("seed").and_then(Value::as_u64),
+        width: worker_opt_u32(cmd, label, req, "width")?,
+        height: worker_opt_u32(cmd, label, req, "height")?,
+        samples: worker_opt_u32(cmd, label, req, "samples")?,
+        seed: match req.get("seed") {
+            None => None,
+            Some(v) => match v.as_u64() {
+                Some(n) => Some(n),
+                None => {
+                    let d = Diagnostic::error(
+                        "SCN005",
+                        "'seed' must be a non-negative integer",
+                        Span::default(),
+                    );
+                    return Err((5, report(cmd, label, "error", 5, &[d], None, None)));
+                }
+            },
+        },
         backend,
         tonemap,
         exposure: req
@@ -375,7 +409,7 @@ fn parse_worker_render_opts(
             .and_then(Value::as_f64)
             .map(|v| v as f32),
         shutter: req.get("shutter").and_then(Value::as_f64).map(|v| v as f32),
-        fps: req.get("fps").and_then(Value::as_u64).map(|v| v as u32),
+        fps: worker_opt_u32(cmd, label, req, "fps")?,
         preview: req.get("preview").and_then(Value::as_bool).unwrap_or(false),
         denoise: req.get("denoise").and_then(Value::as_bool).unwrap_or(false),
         neural: req.get("neural").and_then(Value::as_bool).unwrap_or(false)
@@ -419,7 +453,7 @@ fn parse_worker_frame_range(
         );
         return Err((5, report(cmd, label, "error", 5, &[d], None, None)));
     };
-    if s > e || e - s + 1 > 1000 {
+    if s > e || e > u32::MAX as u64 || e - s + 1 > 1000 {
         let d = Diagnostic::error(
             "SCN005",
             format!("invalid frame range {s}:{e} (expected start<=end and <=1000 frames)"),
