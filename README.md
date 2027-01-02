@@ -6,7 +6,11 @@
 
 **The AI movie engine: an agent makes short 3D animated films by prompt — modeling, animation, and rendering done natively in code.**
 
-[Quickstart](#quickstart) · [Example films](#example-films) · [Make a film](skills/umbra-movie/SKILL.md) · [Docs](docs/) · [Feature status](docs/FEATURES.md)
+[Quickstart](#quickstart) · [Gallery](#gallery) · [Example films](#example-films) · [Make a film](skills/umbra-movie/SKILL.md) · [Docs](docs/) · [Feature status](docs/FEATURES.md)
+
+![The Lamplighter — art-directed showcase scene rendered in Umbra](docs/images/lamplighter-hero.svg)
+
+*"The Lamplighter" — every mesh, material, light, and camera move written in code. CPU path tracer, final preset 1280×720 / 128 spp, denoised. Scene: [`examples/showcase/`](examples/showcase/).*
 
 </div>
 
@@ -50,6 +54,41 @@ pixels.
   (render/storyboard return PNG image blocks; progress + cancellation),
   persistent worker mode, and a live `umbra spec` generated from the
   parser tables.
+
+## Gallery
+
+Every frame below was rendered by Umbra itself — no external renderer,
+no AI image generation. Settings are stated per image; full notes in
+[docs/GALLERY.md](docs/GALLERY.md).
+
+![Lamplighter wave keyframe](docs/images/lamplighter-wave.svg)
+
+*Showcase keyframe, draft preset 960×540 / 32 spp, CPU path tracer +
+denoise. SDF-sculpted robot, subdivision cottage, fog, DOF, bloom.*
+
+![The Lost Lamp close-up with burned subtitle](docs/images/lost-lamp-closeup.svg)
+
+*"The Lost Lamp" dialogue close-up from the 30 s example short —
+asset presets, rigged characters, burned subtitles. Preview
+480×270 / 8 spp, CPU (shown 2× nearest-neighbor).*
+
+![Limit-test film contact sheet](docs/images/limit-test-contact.svg)
+
+*Limit-test film contact sheet: every system combined (assets, SDF,
+physics, particles, IK, dialogue, overlays). Traced 480×270 / 6 spp +
+neural CPU 2× upscale — deliberately beyond the quality budget, grain
+and lifted blacks included.*
+
+![Neural denoiser before and after retraining](docs/images/neural-before-after.svg)
+
+*Embedded neural denoiser at 4 spp, before vs after dense/dark-scene
+retraining (+1.13 dB held-out at 4 spp). CPU inference, same weights
+as the GPU WGSL path.*
+
+![GPU neural Lost Lamp close-up](docs/images/gpu-neural-lamp.svg)
+
+*GPU neural 2× on an RTX 3050: 640×360 output at 8 spp in 98 ms
+(verified; see [docs/GPU.md](docs/GPU.md) evidence matrix).*
 
 ## Quickstart
 
