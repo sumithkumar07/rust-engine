@@ -135,29 +135,89 @@ static GPU_STATE: OnceLock<Result<GpuState, String>> = OnceLock::new();
 
 fn get_gpu_state() -> Result<&'static GpuState, RenderError> {
     GPU_STATE
-        .get_or_init(|| init_gpu_state().map_err(|e| e.0))
+        .get_or_init(|| {
+            // Native driver failures during adapter/device/pipeline creation
+            // must surface as a typed RND003, never take the process down
+            // without a report (seen on GPU-less Windows CI runners).
+            match std::panic::catch_unwind(init_gpu_state) {
+                Ok(r) => r.map_err(|e| e.0),
+                Err(_) => Err(
+                    "no headless wgpu GPU/fallback adapter available (driver panicked during GPU init)"
+                        .to_string(),
+                ),
+            }
+        })
         .as_ref()
         .map_err(|msg| RenderError(msg.clone()))
 }
 
+/// Software rasterizers (WARP / Microsoft Basic Render Driver on GPU-less
+/// Windows runners, llvmpipe, SwiftShader) can abort the process natively
+/// during compute dispatch instead of returning an error, which breaks the
+/// JSON report contract. Reject them unless explicitly opted in.
+fn is_software_adapter(name: &str, device_type: wgpu::DeviceType) -> bool {
+    if device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let n = name.to_ascii_lowercase();
+    [
+        "microsoft basic render",
+        "warp",
+        "llvmpipe",
+        "swiftshader",
+        "software rasterizer",
+    ]
+    .iter()
+    .any(|m| n.contains(m))
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v != "0" && !v.is_empty())
+}
+
 fn init_gpu_state() -> Result<GpuState, RenderError> {
+    if env_flag("UMBRA_DISABLE_GPU") {
+        return Err(RenderError(
+            "no headless wgpu GPU/fallback adapter available (UMBRA_DISABLE_GPU set)".into(),
+        ));
+    }
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::all(),
         ..Default::default()
     });
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .or_else(|| {
-        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-        }))
-    })
-    .ok_or_else(|| RenderError("no headless wgpu GPU/fallback adapter available".into()))?;
+    let allow_software = env_flag("UMBRA_GPU_ALLOW_SOFTWARE");
+    // Enumerate so a real GPU is preferred over a software fallback that
+    // request_adapter might return first on GPU-less machines.
+    let mut adapters = instance.enumerate_adapters(wgpu::Backends::all());
+    adapters.sort_by_key(|a| match a.get_info().device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Other => 3,
+        wgpu::DeviceType::Cpu => 4,
+    });
+    let mut rejected_software: Option<String> = None;
+    let mut chosen = None;
+    for adapter in adapters {
+        let info = adapter.get_info();
+        if !allow_software && is_software_adapter(&info.name, info.device_type) {
+            rejected_software = Some(info.name);
+            continue;
+        }
+        chosen = Some(adapter);
+        break;
+    }
+    let adapter = match chosen {
+        Some(a) => a,
+        None => {
+            return Err(RenderError(match rejected_software {
+                Some(name) => format!(
+                    "no headless wgpu GPU/fallback adapter available (only software adapter '{name}'; set UMBRA_GPU_ALLOW_SOFTWARE=1 to use it)"
+                ),
+                None => "no headless wgpu GPU/fallback adapter available".into(),
+            }))
+        }
+    };
 
     let adapter_limits = adapter.limits();
     let min_ubo_align = adapter_limits.min_uniform_buffer_offset_alignment;
@@ -2265,6 +2325,36 @@ mod tests {
             Err(e) if e.0.contains("no headless wgpu") => false,
             Err(e) => panic!("GPU init/shader validation failed despite adapter: {e}"),
         }
+    }
+
+    #[test]
+    fn software_adapters_are_gated() {
+        // GPU-less Windows CI runners expose WARP; dispatching compute on it
+        // aborted the CLI with empty stdout/stderr instead of RND003.
+        assert!(is_software_adapter(
+            "Microsoft Basic Render Driver",
+            wgpu::DeviceType::Cpu
+        ));
+        assert!(is_software_adapter(
+            "Microsoft Basic Render Driver",
+            wgpu::DeviceType::Other
+        ));
+        assert!(is_software_adapter(
+            "llvmpipe (LLVM 17)",
+            wgpu::DeviceType::Cpu
+        ));
+        assert!(is_software_adapter(
+            "SwiftShader Device",
+            wgpu::DeviceType::VirtualGpu
+        ));
+        assert!(!is_software_adapter(
+            "NVIDIA GeForce RTX 3050",
+            wgpu::DeviceType::DiscreteGpu
+        ));
+        assert!(!is_software_adapter(
+            "Intel(R) UHD Graphics",
+            wgpu::DeviceType::IntegratedGpu
+        ));
     }
 
     #[test]

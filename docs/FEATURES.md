@@ -52,6 +52,13 @@ Publish performance numbers only with the full hardware/driver/backend
 metadata and workload settings. The current verified-hardware matrix is
 empty; software adapters and unverified author measurements do not count.
 
+Software adapters (WARP/Microsoft Basic Render Driver, llvmpipe,
+SwiftShader) are rejected by default with a typed `RND003` error: on
+GPU-less Windows CI runners, compute dispatch on WARP aborted the process
+with empty stdout/stderr instead of returning a report. Set
+`UMBRA_GPU_ALLOW_SOFTWARE=1` to opt in, or `UMBRA_DISABLE_GPU=1` to force
+the no-GPU path.
+
 ## v1 maintenance boundary
 
 The v1 reliability target is the deterministic CPU engine and its agent loop:
