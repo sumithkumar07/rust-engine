@@ -54,6 +54,7 @@ pub struct PhysInputBody {
     pub props: PhysicsProps,
 }
 
+#[derive(Clone, Debug)]
 struct SimBody {
     node_idx: usize,
     mode: PhysicsMode,
@@ -99,23 +100,8 @@ pub fn compute_physics_collider(
     (scaled_half, r)
 }
 
-pub fn simulate_physics_at_frame(
-    inputs: &[PhysInputBody],
-    gravity: Vec3,
-    fps: u32,
-    frame: f32,
-) -> Vec<(usize, BodyPose)> {
-    if !inputs.iter().any(|b| b.props.mode == PhysicsMode::Dynamic) {
-        return Vec::new();
-    }
-    let substeps_per_frame = 4usize;
-    let fps_f = fps.clamp(1, 120) as f32;
-    let dt = 1.0 / (fps_f * substeps_per_frame as f32);
-    let steps = (frame.max(0.0) * substeps_per_frame as f32)
-        .round()
-        .clamp(0.0, 20_000.0) as usize;
-
-    let mut bodies: Vec<SimBody> = inputs
+fn bodies_from_inputs(inputs: &[PhysInputBody]) -> Vec<SimBody> {
+    inputs
         .iter()
         .map(|b| SimBody {
             node_idx: b.node_idx,
@@ -136,105 +122,11 @@ pub fn simulate_physics_at_frame(
             is_plane: b.props.is_plane,
             is_sphere: b.props.is_sphere,
         })
-        .collect();
-
-    let linear_damp = (1.0 - 0.015 * dt).clamp(0.95, 1.0);
-    let ang_damp = (1.0 - 0.04 * dt).clamp(0.92, 1.0);
-
-    for _step in 0..steps {
-        for b in &mut bodies {
-            if b.mode != PhysicsMode::Dynamic {
-                continue;
-            }
-            b.vel = (b.vel + gravity * dt) * linear_damp;
-            b.ang_vel *= ang_damp;
-            b.pos += b.vel * dt;
-            let w_len = b.ang_vel.length();
-            if w_len > 1e-5 {
-                let dq = Quat::from_axis_angle(b.ang_vel / w_len, w_len * dt);
-                b.rot = dq.mul_quat(b.rot).normalize();
-            }
-        }
-
-        // 1. Dynamic vs Static colliders (planes + boxes)
-        for i in 0..bodies.len() {
-            if bodies[i].mode != PhysicsMode::Dynamic {
-                continue;
-            }
-            for j in 0..bodies.len() {
-                if i == j || bodies[j].mode != PhysicsMode::Static {
-                    continue;
-                }
-                if bodies[j].is_plane {
-                    let top_y = bodies[j].pos.y;
-                    let half_x = bodies[j].half.x;
-                    let half_z = bodies[j].half.z;
-                    let dyn_half_y = if bodies[i].is_sphere {
-                        bodies[i].radius
-                    } else {
-                        bodies[i].half.y
-                    };
-                    let inside_xz = (bodies[i].pos.x - bodies[j].pos.x).abs()
-                        <= half_x + bodies[i].half.x
-                        && (bodies[i].pos.z - bodies[j].pos.z).abs() <= half_z + bodies[i].half.z;
-                    if inside_xz
-                        && bodies[i].pos.y - dyn_half_y < top_y
-                        && bodies[i].pos.y >= top_y - 2.0
-                    {
-                        bodies[i].pos.y = top_y + dyn_half_y;
-                        if bodies[i].vel.y < 0.0 {
-                            let e = bodies[i].restitution.min(bodies[j].restitution);
-                            if bodies[i].vel.y.abs() > 0.25 {
-                                bodies[i].vel.y = -bodies[i].vel.y * e;
-                            } else {
-                                bodies[i].vel.y = 0.0;
-                            }
-                            let mu = 0.5 * (bodies[i].friction + bodies[j].friction);
-                            let slip = (1.0 - mu * 0.35).clamp(0.0, 1.0);
-                            bodies[i].vel.x *= slip;
-                            bodies[i].vel.z *= slip;
-                            if bodies[i].is_sphere {
-                                let r = bodies[i].radius;
-                                bodies[i].ang_vel =
-                                    Vec3::new(bodies[i].vel.z / r, 0.0, -bodies[i].vel.x / r);
-                            }
-                        } else if bodies[i].is_sphere {
-                            let mu = 0.5 * (bodies[i].friction + bodies[j].friction);
-                            let roll_drag = (1.0 - mu * 0.2 * dt).clamp(0.9, 1.0);
-                            bodies[i].vel.x *= roll_drag;
-                            bodies[i].vel.z *= roll_drag;
-                            let r = bodies[i].radius;
-                            bodies[i].ang_vel =
-                                Vec3::new(bodies[i].vel.z / r, 0.0, -bodies[i].vel.x / r);
-                        }
-                    }
-                } else {
-                    let s_pos = bodies[j].pos;
-                    let s_half = bodies[j].half;
-                    let s_rest = bodies[j].restitution;
-                    let s_fric = bodies[j].friction;
-                    resolve_pair_static(&mut bodies[i], s_pos, s_half, s_rest, s_fric);
-                }
-            }
-        }
-
-        // 2. Dynamic vs Dynamic collisions
-        for i in 0..bodies.len() {
-            if bodies[i].mode != PhysicsMode::Dynamic {
-                continue;
-            }
-            for j in (i + 1)..bodies.len() {
-                if bodies[j].mode != PhysicsMode::Dynamic {
-                    continue;
-                }
-                let (left, right) = bodies.split_at_mut(j);
-                resolve_pair_dynamic(&mut left[i], &mut right[0]);
-            }
-        }
-    }
-
+        .collect()
+}
+fn poses_of(bodies: &[SimBody]) -> Vec<(usize, BodyPose)> {
     bodies
-        .into_iter()
+        .iter()
         .filter(|b| b.mode == PhysicsMode::Dynamic)
         .map(|b| {
             (
@@ -246,6 +138,189 @@ pub fn simulate_physics_at_frame(
             )
         })
         .collect()
+}
+fn step_bodies(bodies: &mut [SimBody], gravity: Vec3, dt: f32) {
+    let linear_damp = (1.0 - 0.015 * dt).clamp(0.95, 1.0);
+    let ang_damp = (1.0 - 0.04 * dt).clamp(0.92, 1.0);
+    for b in bodies.iter_mut() {
+        if b.mode != PhysicsMode::Dynamic {
+            continue;
+        }
+        b.vel = (b.vel + gravity * dt) * linear_damp;
+        b.ang_vel *= ang_damp;
+        b.pos += b.vel * dt;
+        let w_len = b.ang_vel.length();
+        if w_len > 1e-5 {
+            let dq = Quat::from_axis_angle(b.ang_vel / w_len, w_len * dt);
+            b.rot = dq.mul_quat(b.rot).normalize();
+        }
+    }
+
+    // 1. Dynamic vs Static colliders (planes + boxes)
+    for i in 0..bodies.len() {
+        if bodies[i].mode != PhysicsMode::Dynamic {
+            continue;
+        }
+        for j in 0..bodies.len() {
+            if i == j || bodies[j].mode != PhysicsMode::Static {
+                continue;
+            }
+            if bodies[j].is_plane {
+                let top_y = bodies[j].pos.y;
+                let half_x = bodies[j].half.x;
+                let half_z = bodies[j].half.z;
+                let dyn_half_y = if bodies[i].is_sphere {
+                    bodies[i].radius
+                } else {
+                    bodies[i].half.y
+                };
+                let inside_xz = (bodies[i].pos.x - bodies[j].pos.x).abs()
+                    <= half_x + bodies[i].half.x
+                    && (bodies[i].pos.z - bodies[j].pos.z).abs() <= half_z + bodies[i].half.z;
+                if inside_xz
+                    && bodies[i].pos.y - dyn_half_y < top_y
+                    && bodies[i].pos.y >= top_y - 2.0
+                {
+                    bodies[i].pos.y = top_y + dyn_half_y;
+                    if bodies[i].vel.y < 0.0 {
+                        let e = bodies[i].restitution.min(bodies[j].restitution);
+                        if bodies[i].vel.y.abs() > 0.25 {
+                            bodies[i].vel.y = -bodies[i].vel.y * e;
+                        } else {
+                            bodies[i].vel.y = 0.0;
+                        }
+                        let mu = 0.5 * (bodies[i].friction + bodies[j].friction);
+                        let slip = (1.0 - mu * 0.35).clamp(0.0, 1.0);
+                        bodies[i].vel.x *= slip;
+                        bodies[i].vel.z *= slip;
+                        if bodies[i].is_sphere {
+                            let r = bodies[i].radius;
+                            bodies[i].ang_vel =
+                                Vec3::new(bodies[i].vel.z / r, 0.0, -bodies[i].vel.x / r);
+                        }
+                    } else if bodies[i].is_sphere {
+                        let mu = 0.5 * (bodies[i].friction + bodies[j].friction);
+                        let roll_drag = (1.0 - mu * 0.2 * dt).clamp(0.9, 1.0);
+                        bodies[i].vel.x *= roll_drag;
+                        bodies[i].vel.z *= roll_drag;
+                        let r = bodies[i].radius;
+                        bodies[i].ang_vel =
+                            Vec3::new(bodies[i].vel.z / r, 0.0, -bodies[i].vel.x / r);
+                    }
+                }
+            } else {
+                let s_pos = bodies[j].pos;
+                let s_half = bodies[j].half;
+                let s_rest = bodies[j].restitution;
+                let s_fric = bodies[j].friction;
+                resolve_pair_static(&mut bodies[i], s_pos, s_half, s_rest, s_fric);
+            }
+        }
+    }
+
+    // 2. Dynamic vs Dynamic collisions
+    for i in 0..bodies.len() {
+        if bodies[i].mode != PhysicsMode::Dynamic {
+            continue;
+        }
+        for j in (i + 1)..bodies.len() {
+            if bodies[j].mode != PhysicsMode::Dynamic {
+                continue;
+            }
+            let (left, right) = bodies.split_at_mut(j);
+            resolve_pair_dynamic(&mut left[i], &mut right[0]);
+        }
+    }
+}
+
+/// Incremental trajectory cache: stepping forward reuses simulated state
+/// instead of replaying from frame 0 (O(frames^2) -> O(frames) per sequence).
+/// Keyed by a hash of the initial inputs/gravity/fps; a changed key or a
+/// backwards frame resets deterministically to the initial state.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicsCache {
+    key: u64,
+    step: usize,
+    bodies: Vec<SimBody>,
+}
+impl PhysicsCache {
+    pub fn poses_at(
+        &mut self,
+        inputs: &[PhysInputBody],
+        gravity: Vec3,
+        fps: u32,
+        frame: f32,
+    ) -> Vec<(usize, BodyPose)> {
+        if !inputs.iter().any(|b| b.props.mode == PhysicsMode::Dynamic) {
+            return Vec::new();
+        }
+        let key = physics_key(inputs, gravity, fps);
+        let target = target_steps(frame);
+        if key != self.key || target < self.step || self.bodies.is_empty() {
+            self.key = key;
+            self.step = 0;
+            self.bodies = bodies_from_inputs(inputs);
+        }
+        let dt = 1.0 / (fps.clamp(1, 120) as f32 * 4.0);
+        while self.step < target {
+            step_bodies(&mut self.bodies, gravity, dt);
+            self.step += 1;
+        }
+        poses_of(&self.bodies)
+    }
+}
+fn target_steps(frame: f32) -> usize {
+    (frame.max(0.0) * 4.0).round().clamp(0.0, 20_000.0) as usize
+}
+fn physics_key(inputs: &[PhysInputBody], gravity: Vec3, fps: u32) -> u64 {
+    // FNV-1a over bit patterns; deterministic across runs/platforms.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(fps as u64);
+    for v in [gravity.x, gravity.y, gravity.z] {
+        mix(v.to_bits() as u64);
+    }
+    for b in inputs {
+        mix(b.node_idx as u64);
+        mix(b.props.mode as u64);
+        for v in [
+            b.pos.x,
+            b.pos.y,
+            b.pos.z,
+            b.rot_deg.x,
+            b.rot_deg.y,
+            b.rot_deg.z,
+            b.scale.x,
+            b.scale.y,
+            b.scale.z,
+            b.props.mass,
+            b.props.restitution,
+            b.props.friction,
+            b.props.init_velocity.x,
+            b.props.init_velocity.y,
+            b.props.init_velocity.z,
+            b.props.half_extents.x,
+            b.props.half_extents.y,
+            b.props.half_extents.z,
+            b.props.radius,
+        ] {
+            mix(v.to_bits() as u64);
+        }
+        mix(b.props.is_plane as u64);
+        mix(b.props.is_sphere as u64);
+    }
+    h
+}
+pub fn simulate_physics_at_frame(
+    inputs: &[PhysInputBody],
+    gravity: Vec3,
+    fps: u32,
+    frame: f32,
+) -> Vec<(usize, BodyPose)> {
+    PhysicsCache::default().poses_at(inputs, gravity, fps, frame)
 }
 
 fn resolve_pair_static(d: &mut SimBody, s_pos: Vec3, s_half: Vec3, s_rest: f32, s_fric: f32) {
@@ -447,4 +522,46 @@ fn hash01(seed: u64, idx: u64, channel: u64) -> f32 {
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
     ((x >> 40) as f32) / 16_777_215.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn body(idx: usize, mode: PhysicsMode, pos: Vec3) -> PhysInputBody {
+        PhysInputBody {
+            node_idx: idx,
+            pos,
+            rot_deg: Vec3::ZERO,
+            scale: Vec3::ONE,
+            props: PhysicsProps {
+                mode,
+                is_plane: mode == PhysicsMode::Static,
+                is_sphere: mode == PhysicsMode::Dynamic,
+                ..Default::default()
+            },
+        }
+    }
+    #[test]
+    fn cache_matches_replay_and_resets_backwards() {
+        let inputs = vec![
+            body(0, PhysicsMode::Static, Vec3::ZERO),
+            body(1, PhysicsMode::Dynamic, Vec3::new(0.0, 3.0, 0.0)),
+        ];
+        let g = Vec3::new(0.0, -9.8, 0.0);
+        let mut cache = PhysicsCache::default();
+        for f in [0.0, 10.0, 25.0, 60.0] {
+            let cached = cache.poses_at(&inputs, g, 24, f);
+            let replay = simulate_physics_at_frame(&inputs, g, 24, f);
+            assert_eq!(cached.len(), replay.len());
+            assert_eq!(cached[0].1.translation, replay[0].1.translation);
+        }
+        // Backwards seek resets and still matches replay exactly.
+        let back = cache.poses_at(&inputs, g, 24, 10.0);
+        assert_eq!(
+            back[0].1.translation,
+            simulate_physics_at_frame(&inputs, g, 24, 10.0)[0]
+                .1
+                .translation
+        );
+    }
 }

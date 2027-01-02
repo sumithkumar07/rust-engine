@@ -286,9 +286,7 @@ impl RenderBackend for CpuPathTracer {
     ) -> Result<(Vec<PixelAccum>, u64), RenderError> {
         let w = settings.width as usize;
         let h = settings.height as usize;
-        if w == 0 || h == 0 || w > 8192 || h > 8192 {
-            return Err(RenderError("invalid render resolution".into()));
-        }
+        validate_render_budget(settings)?;
         let aspect = w as f32 / h as f32;
         let samples = settings.samples.max(1);
         let env_cdf = scene
@@ -370,6 +368,30 @@ impl RenderBackend for CpuPathTracer {
         let rays = (w as u64) * (h as u64) * (samples as u64);
         Ok((accum, rays))
     }
+}
+
+/// Backend-level work caps, aligned with DSL/facade limits so direct
+/// library callers cannot request unbounded work (4096 spp x 33M px).
+pub fn validate_render_budget(settings: &RenderSettings) -> Result<(), RenderError> {
+    let (w, h) = (settings.width as u64, settings.height as u64);
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || w * h > 33_177_600 {
+        return Err(RenderError(
+            "invalid render resolution (1..=8192 per side, <=33,177,600 pixels)".into(),
+        ));
+    }
+    if settings.samples == 0 || settings.samples > 4096 {
+        return Err(RenderError("samples must be in 1..=4096".into()));
+    }
+    if settings.max_bounces > 64 {
+        return Err(RenderError("max_bounces must be <= 64".into()));
+    }
+    if w * h * settings.samples as u64 > (1u64 << 31) {
+        return Err(RenderError(
+            "render work budget exceeded: pixels*samples > 2^31; reduce resolution or samples"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn atrous_denoise(buf: &[PixelAccum], w: usize, h: usize) -> Vec<Vec3> {

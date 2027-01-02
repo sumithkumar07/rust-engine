@@ -455,7 +455,7 @@ pub fn render_movie_with_options(
                                 Span::default(),
                             )
                             .with_hint(
-                                "call umbra_movie again with resume=true to reuse completed frames",
+                                "re-run with --resume (CLI) or resume=true (umbra_movie) to reuse completed frames",
                             )],
                             scene: None,
                         });
@@ -508,7 +508,7 @@ pub fn render_movie_with_options(
                             ),
                             Span::default(),
                         )
-                        .with_hint("call umbra_movie again with resume=true to reuse completed frames")],
+                        .with_hint("re-run with --resume (CLI) or resume=true (umbra_movie) to reuse completed frames")],
                         scene: None,
                     });
                 }

@@ -624,6 +624,7 @@ pub struct SceneGraph {
     pub emitters: Vec<EmitterSpec>,
     pub particle_instances: Vec<ParticleInstance>,
     pub cached_blases: Vec<Option<Blas>>,
+    pub physics_cache: crate::physics::PhysicsCache,
     pub environment: Environment,
     pub render: RenderSettings,
     pub active_camera: Option<usize>,

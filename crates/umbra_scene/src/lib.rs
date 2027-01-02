@@ -56,8 +56,8 @@ pub(crate) use std::sync::Arc;
 
 pub(crate) use material_nodes::{ColorStop, MaterialGraph, NodeSlot, NoiseKind, ShaderNodeOp};
 pub(crate) use physics::{
-    compute_physics_collider, evaluate_emitter_instances, simulate_physics_at_frame, EmitterSpec,
-    ParticleInstance, PhysInputBody, PhysicsMode, PhysicsProps,
+    compute_physics_collider, evaluate_emitter_instances, EmitterSpec, ParticleInstance,
+    PhysInputBody, PhysicsMode, PhysicsProps,
 };
 pub(crate) use rigging::{
     compute_auto_skin_weights, deform_skinned_morph_mesh, mat3_to_quat, solve_two_bone_ik, Bone,

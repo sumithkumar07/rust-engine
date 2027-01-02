@@ -152,15 +152,22 @@ pub fn evaluate_at_frame(graph: &mut SceneGraph, frame: f32) {
             if n.physics.mode != PhysicsMode::None && matches!(n.kind, NodeKind::Mesh(_, _)) {
                 inputs.push(PhysInputBody {
                     node_idx: i,
-                    pos: n.local_trs.translation,
-                    rot_deg: n.local_trs.rotation_deg,
-                    scale: n.local_trs.scale,
+                    // Bake from the authored base pose, not the keyframed
+                    // pose at this frame: otherwise the initial conditions
+                    // (and thus the whole trajectory) change per frame.
+                    pos: n.base_trs.translation,
+                    rot_deg: n.base_trs.rotation_deg,
+                    scale: n.base_trs.scale,
                     props: n.physics,
                 });
             }
         }
-        let poses =
-            simulate_physics_at_frame(&inputs, graph.environment.gravity, graph.render.fps, frame);
+        let poses = graph.physics_cache.poses_at(
+            &inputs,
+            graph.environment.gravity,
+            graph.render.fps,
+            frame,
+        );
         for (idx, pose) in poses {
             if let Some(n) = graph.nodes.get_mut(idx) {
                 n.local_trs.translation = pose.translation;

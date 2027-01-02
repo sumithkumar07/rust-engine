@@ -55,9 +55,7 @@ impl RenderBackend for SoftRasterBackend {
     ) -> Result<Framebuffer, RenderError> {
         let w = settings.width as usize;
         let h = settings.height as usize;
-        if w == 0 || h == 0 || w > 8192 || h > 8192 {
-            return Err(RenderError("invalid render resolution".into()));
-        }
+        crate::validate_render_budget(settings)?;
 
         let world_tris = collect_world_tris(scene);
         let shadow = build_shadow_map(scene, &world_tris);

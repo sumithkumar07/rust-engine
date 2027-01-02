@@ -1,195 +1,82 @@
-# Umbra — Declarative Scene Language (`.umbra`)
+# Umbra DSL (`.umbra`) and Movie Files (`.movie`)
 
-Design goals: small, unambiguous, deterministic, easy for an LLM to generate correctly, easy for a human to read. No control flow, no undefined behavior, no implicit globals. Every value is an explicit literal or a named reference.
+Generated from the live parser tables: the block below is verbatim
+`umbra spec` output. If this file and `umbra spec` disagree, `umbra spec`
+wins and this file is stale (a docs-consistency test guards the statement
+list). Unknown keys are errors (DSL002) with did-you-mean hints, including
+inside `scene { ... }`.
 
 ## Lexical rules
-- Comments: `//` to end of line.
-- Whitespace: spaces/tabs/newlines; statements end with `;`.
-- Identifiers: `[A-Za-z_][A-Za-z0-9_]*` (case-sensitive for keywords; names are quoted strings where spaces are allowed).
-- Literals: `f32`/`i32` numbers, quoted strings `"..."`, booleans `true`/`false`, vectors `[x, y, z]` and `[x, y, z, w]`.
-- Blocks: `{ ... }` with optional trailing `;` after closing brace.
-- Spans: every token carries `(line, column, byte_offset)` for diagnostics.
+- Comments: `//` to end of line. Statements/entries end with `;`.
+- Names are quoted strings or identifiers; vectors are `[x, y, z]`.
+- `let name = expr;` variables with arithmetic are supported.
+- Every token carries a span; diagnostics report file/line/column + hint.
 
-## Top-level structure
+## Live spec
 
+```text
+# Umbra DSL Spec (Y-up, meters, degrees RHS, `;` terminates every entry)
+Statements & live allowed keys:
+- scene "title" { ... }
+- render { width height samples seed tonemap exposure max_bounces output backend denoise restir neural upscale shutter fps bpm }
+- camera <name> { type pos target up fov size aperture focus_distance exposure track }
+- material <name> { base metallic roughness emission emission_strength opacity ior transmission dispersion clearcoat clearcoat_roughness base_texture roughness_texture metallic_texture normal_texture emission_texture node }
+- part <name> { mesh material pos rot scale on ground subdiv bevel taper bend array radial_array mirror union subtract intersect weld repair manifold visible check_self_intersection min_wall_thickness skeleton skin morph physics mass restitution friction velocity track attach }
+- group <name> { pos rot scale on ground track attach }
+- instance <name> { mesh material pos rot scale on ground visible track }
+- light <name> { type shape pos rot direction angle color power radius track }
+- environment { color strength hdri sky sun_direction turbidity fog_density ground_fade gravity }
+- import "<path>" as <alias>;
+- animate <name> { pos rot scale target fov morph power color base emission emission_strength roughness metallic opacity interpolation }
+- skeleton <name> { bone ik }
+- audio <name> { type path synth freq frame beat duration gain pan fade_in fade_out }
+- overlay <name> { type text color bg start_frame end_frame start_beat end_beat fade size pos align }
+- emitter <name> { shape size material pos dir spread speed gravity rate count lifetime start_frame seed }
+- character <name> { height leg arm shoulder_width hip_width pos rot }
+- play <name> { clip from to speed amplitude crossfade move yaw pitch }
+Vars/Math: let w = 1.5; pos [w*0.5, (w+0.2)/2, -0.5];
+Shapes (`mesh`): plane W [D] | box W H D | sphere R | cylinder R H | cone R H | torus R r | disk R | cyclorama W [H] [R]
+extrude H [x0,z0,...] | lathe SEGS [r0,y0,...] [DEG] | tube R [SEGS] [x0,y0,z0,...] | sdf [RES] sphere|box|capsule|torus ... (smooth_union|smooth_sub|union|sub|intersect)
+Part ops (in order): pos [x,y,z]; rot [rx,ry,rz]; scale s|[sx,sy,sz]; physics dynamic|static;
+ground true|y; on "earlier_part.top|bottom|left|right|front|back|center" [gap];
+subdiv 1..3; bevel w; taper k; bend deg; array N [dx,dy,dz]; radial_array N deg [ax,ay,az] ([ox,oy,oz]); mirror [nx,ny,nz];
+union|subtract|intersect "earlier"; weld [eps]; repair true; manifold true|false; visible false;
+skeleton <skel>; skin auto; morph <name> [dx,dy,dz] ([cx,cy,cz] r | squash);
+Skeleton: bone <n> <parent|none> [p] [r]; ik <name> <u_b> <l_b> <e_b> ([pole]);
+Animate <target>: interpolation linear|step|ease_in|ease_out|smooth|bounce; pos|rot|scale|target|fov|power|color|base|emission|emission_strength|roughness|metallic|opacity;
+Lights: type area|directional|point; shape rect [w,h] | disk r | sphere r; direction [x,y,z]; angle deg; power W; track <node>;
+Environment: ground_fade true|dist; sky true|false; sun_direction [x,y,z]; fog_density d;
+Audio: type clip|synth; path "rel.wav"; synth boom|whoosh|chime|pad|kick|click; frame F | beat B;
+Overlay: type title|subtitle|fade|bars; text "..."; start_frame A | start_beat B; end_frame C; align top|center|bottom;
+Nodes: node base|emission|roughness|metallic|bump checker|noise|marble|voronoi|ramp|fresnel ...; clearcoat 0..1; hdri "f.exr";
+Imports: import "rel.glb|gltf|obj|stl|usda|usdc|ply|fbx|abc" as <alias>; instance <alias> { pos ...; };
+Character: character "robot" { height leg arm shoulder_width hip_width pos rot } biped joints root hips spine chest neck head shoulder/elbow/wrist_l/r hip/knee/ankle_l/r; attach "<character>.<joint>" on part/group;
+Play: play "robot" { clip idle|walk|wave|point|lift|look_at; from F; to F; speed amplitude crossfade move [dx,dy,dz] yaw pitch };
+Assets: use robot|alien|star|tree|cottage|lamp|rock|signpost|set_day|set_night as <name> { pos [x,y,z]; rot yaw; scale s; color [r,g,b]; } (characters: play "<name>" clips);
+Movie file (.movie): movie "T" { fps 12; quality preview|draft|final; seed_mode temporal|stable; width 480; height 270; samples 8; shot "s" { scene "s.umbra"; frames 0..59; camera "wide"; dialogue "Hero" at 1.0 for 2.5 "Hi!"; } } -> umbra movie file.movie -o out.mp4;
+CLI/MCP: umbra spec | check|render|export|pack|batch FILE [--json --quality preview|draft|final --seed-mode temporal|stable --preview --strict --exposure EV --shutter 0..1 --fps N --frames A:B --storyboard N --backend cpu|gpu|raster|gpu-raster --denoise --neural --upscale 1|2] [-o out.png|out.mp4|mix.wav] | mcp | worker | movie FILE -o out.mp4
 ```
-import "assets/chair.glb" as chair;   // Phase 1; Phase 0 parses and reports as unsupported
-scene "Cornell Box" { ... }           // optional wrapper; top-level statements also allowed
-```
 
-Inside a `scene` block (or at top level), statements:
+## .movie format
 
-| Statement | Meaning |
-|---|---|
-| `render { ... }` | Output resolution, samples, seed, tonemap, backend, output path |
-| `camera <name> { ... }` | Camera definition; first camera is active unless `active_camera` set |
-| `material <name> { ... }` | PBR material definition |
-| `part "<name>" { ... }` | Mesh + transform + material |
-| `group "<name>" { ... }` | Transform hierarchy containing parts/groups/instances |
-| `instance <source> { ... }` | Instance of an imported asset or named mesh (Phase 0: named primitives) |
-| `light <name> { ... }` | Light source |
-| `environment { ... }` | World background / HDRI |
-| `animate <target> { ... }` | Keyframe tracks for a part, group, or camera (Phase 1.5) |
-
-### `animate` (Phase 1.5)
-```
-animate "tallbox" {
-    interpolation linear;       // linear (default) | step
-    pos 0 [-0.5, 0.6, -0.6];
-    pos 24 [0.2, 0.6, -0.6];
-    rot 0 [0, 18, 0];
-    rot 24 [0, 108, 0];
-}
-```
-Cameras can animate `pos`, `target`, and `fov` using the same `<key> <frame> <value>;` syntax.
-
-## Statement fields
-
-### `render`
-```
-render {
-    width 960; height 540; samples 64; seed 42;
-    tonemap "agx";          // agx | aces | none (Phase 0)
-    max_bounces 8;
-    output "render.png";
-    // preview defaults applied with --preview: width 480, height 270, samples 16
-}
-```
-All fields optional; CLI flags override script values.
-
-### `camera`
-```
-camera main {
-    type perspective;       // perspective | orthographic
-    pos [0, 1.0, 4.0];
-    target [0, 1.0, 0];
-    up [0, 1, 0];           // default [0, 1, 0]
-    fov 40;                 // vertical degrees, perspective only
-    aperture 0.0;           // thin-lens radius (Phase 1)
-    focus_distance 4.0;     // Phase 1
-}
-```
-An orthographic camera uses `size` instead of `fov`.
-
-### `material`
-```
-material gold {
-    base [1.0, 0.77, 0.34];     // linear RGB or RGBA
-    metallic 1.0;               // 0..1, default 0
-    roughness 0.15;             // 0..1, default 0.5
-    emission [0, 0, 0];         // linear RGB, default [0,0,0]
-    emission_strength 1.0;      // default 1
-    opacity 1.0;                // default 1
-    ior 1.5;                    // default 1.5
-    transmission 0.0;           // 0..1 dielectric transmission (Phase 1.4)
-    clearcoat 0.0;              // 0..1 clearcoat layer (Phase 1.4)
-    clearcoat_roughness 0.03;   // 0..1 clearcoat roughness (Phase 1.4)
-    base_texture "albedo.png";          // Phase 1.2 (sRGB PNG/JPG or linear EXR/HDR)
-    roughness_texture "rough.png";      // Phase 1.2 (linear G channel)
-    metallic_texture "metal.png";       // Phase 1.2 (linear B channel)
-    normal_texture "normal.png";        // Phase 1.2 (tangent-space normal map)
-    emission_texture "emit.png";        // Phase 1.2 (sRGB/HDR multiplier)
-}
-```
-Reserved for later phases: `subsurface`. Unknown keys are **parse errors** with a hint listing valid keys — critical for agent self-correction.
-
-### `part` / `instance`
-```
-part "sphere" {
-    mesh sphere 0.6;            // see primitives below
-    material gold;
-    pos [0, 0.6, 0];
-    rot [0, 30, 0];             // Euler degrees, XYZ intrinsic
-    scale [1, 1, 1];
-}
-```
-Primitive syntax `mesh <primitive> <args...>`:
-- `plane <size>` (XZ plane centered at origin, normal +Y)
-- `box <width> <height> <depth>` or `box [w, h, d]`
-- `sphere <radius>`
-- `cylinder <radius> <height>`
-- `cone <radius> <height>`
-- `torus <major_radius> <minor_radius>`
-- `disk <radius>`
-
-`instance <name>` references an imported asset name or a `part` template; Phase 0 supports named primitive parts only.
-
-### `group`
-```
-group "assembly" {
-    pos [1, 0, 0];
-    rot [0, 0, 15];
-    part "bolt" { mesh cylinder 0.1 0.4; material steel; pos [0, 0.2, 0]; }
-    part "head" { mesh box 0.3 0.1 0.3; material steel; pos [0, 0.45, 0]; }
-}
-```
-Child transforms compose with the parent transform.
-
-### `light`
-```
-light ceiling {
-    type area;                  // area | directional | point | environment
-    shape rect [2.0, 2.0];      // rect | disk | sphere (area only)
-    pos [0, 3.4, 0];
-    rot [90, 0, 0];             // area lights emit along local -Z
-    color [1.0, 0.95, 0.9];
-    power 120.0;                // watts
-}
-```
-- `directional`: `direction [x, y, z]`, `angle <deg>`, `power <W/m²>`.
-- `point`: `pos`, `radius`, `color`, `power`.
-- `environment` block sets constant world radiance (`color`, `strength`) or an HDRI path (Phase 1).
-- Phase 2 modeling & CSG inside `part`:
-  - `mesh extrude <depth> [x0, y0, ...];` and `mesh lathe <segments> [r0, y0, ...];`
-  - `bevel <amount>;`, `array <count> [dx, dy, dz];`, `radial_array <count> <angle> [ax, ay, az];`, `mirror [nx, ny, nz];`
-  - `union <part>;`, `subtract <part>;`, `intersect <part>;`, `visible false;` (cutter geometry)
-  - `weld <tol>;`, `repair true;`, `manifold true|false;`, `check_self_intersection true;`, `min_wall_thickness <val>;`
-- Phase 2 material node graph inside `material`:
-  - `node <base|roughness|metallic|emission|bump> <checker|noise|marble|voronoi|fresnel|ramp> ...;`
-- Phase 3 skeletal rigging & morph targets:
-  - `skeleton <name> { bone <bname> <parent|none> [px, py, pz] [rx, ry, rz]; ... }`
-  - `part` keys: `skeleton <name>;`, `skin auto;`, `morph <mname> [dx, dy, dz];`
-  - `animate "<skel>.<bone>" { rot <f> [rx, ry, rz]; }` and `animate "<part>" { morph <mname> <f> <weight>; }`
-- Phase 4 stylised analytic sky (Rayleigh/Mie-inspired, not a physical atmosphere), participating media, dispersion & RIS:
-  - `environment`: `sky true;`, `sun_direction [x, y, z];`, `turbidity 2.5;`, `fog_density 0.02;`
-  - `material`: `dispersion 0.6;` (chromatic refractive dispersion on `transmission > 0`)
-  - `render`: `restir true;`
-- Step 4 neural rendering (experimental): `render { neural true; upscale 1|2; }` — embedded neural denoiser / 2x super-resolution (GPU WGSL, or CPU inference with the same weights; `--upscale 2` implies neural). See docs/CLI.md.
-
-## Complete Phase 0 example
-
-```
-scene "Cornell Box" {
-    render { width 640; height 480; samples 64; seed 42; tonemap "agx"; }
-
-    camera main { pos [0, 1.0, 3.6]; target [0, 1.0, 0]; fov 42; }
-
-    material white  { base [0.80, 0.80, 0.80]; roughness 0.9; }
-    material red    { base [0.75, 0.12, 0.10]; roughness 0.8; }
-    material green  { base [0.12, 0.65, 0.18]; roughness 0.8; }
-    material gold   { base [1.00, 0.77, 0.34]; metallic 1.0; roughness 0.15; }
-    material lamp   { emission [14.0, 12.5, 10.0]; }
-
-    part "floor"   { mesh plane 8; material white; }
-    part "wall_l"  { mesh box 0.1 3.0 3.0; material red;  pos [-1.2, 1.5, 0]; }
-    part "wall_r"  { mesh box 0.1 3.0 3.0; material green; pos [ 1.2, 1.5, 0]; }
-    part "back"    { mesh box 2.5 3.0 0.1; material white; pos [0, 1.5, -1.5]; }
-    part "tallbox" { mesh box 0.6 1.2 0.6; material white; pos [-0.5, 0.6, -0.6]; rot [0, 18, 0]; }
-    part "sphere"  { mesh sphere 0.45; material gold; pos [0.45, 0.45, -0.3]; }
-    part "bulb"    { mesh box 1.0 0.05 1.0; material lamp; pos [0, 2.9, 0]; }
-
-    light ceiling {
-        type area; shape rect [1.0, 1.0]; pos [0, 2.87, 0];
-        rot [90, 0, 0]; color [1.0, 0.95, 0.9]; power 60;
-    }
-    environment { color [0.02, 0.02, 0.025]; strength 1.0; }
+```text
+movie "Title" {
+  fps 12; quality preview|draft|final; seed_mode temporal|stable;
+  width 480; height 270; samples 8;
+  shot "opening" {
+    scene "shot1.umbra"; frames 0..59; camera "wide";
+    dialogue "Hero" at 1.0 for 2.5 "Hi!" audio "hero.wav";
+  }
 }
 ```
 
-## Error semantics
-- Unknown statement, field, or primitive → `DSL002` with line/column, the bad token, and a list of valid options (fuzzy suggestion by edit distance).
-- Missing required field (e.g. camera without `pos`/`target`) → `DSL003` with the statement span.
-- Invalid literal (negative radius, out-of-range roughness) → `DSL004`.
-- Duplicate names in the same scope → `DSL005`.
-- Undefined material/light/camera reference → `SCN001` during scene evaluation.
-- Every diagnostic is emitted in both human and `--json` form with a stable code.
+Render with `umbra movie film.movie -o film.mp4 [--resume] [--json]`.
+Dialogue timing is shot-relative seconds; subtitles are burned in and an
+`.srt` sidecar written. Scene `audio` tracks mix with dialogue.
+`--resume` reuses completed frames after an interruption/cancellation.
+
+## Notes
+- The first camera defined is the active camera.
+- Imports: `import "rel.glb" as alias;` then `instance alias { ... }`.
+- Physics bodies bake trajectories from their authored base pose;
+  keyframing a dynamic body does not change its initial conditions.

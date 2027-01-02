@@ -35,6 +35,23 @@ pub struct Diagnostic {
     pub hint: Option<String>,
 }
 
+/// Fallback hint per diagnostic family, so no error reaches an agent
+/// without a next step. Specific call sites override via `with_hint`.
+fn default_hint(code: &str) -> &'static str {
+    match &code[..code.len().min(3)] {
+        "DSL" => "run `umbra spec` for valid syntax and keys",
+        "SCN" => "inspect scene.audit in the JSON report, then adjust the scene",
+        "GEO" => "check the mesh/part geometry named in the message",
+        "MAT" => "check the material definition named in the message",
+        "IO0" | "IO" => "check the path exists and is writable/readable",
+        "RND" => "check render settings (resolution/samples/backend) and retry",
+        "MOV" => "see docs/DSL.md (.movie format) or `umbra spec`",
+        "CHR" => "check the character/play block named in the message",
+        "AST" => "run `umbra spec` for the asset library list",
+        _ => "run `umbra check --json` for structured diagnostics",
+    }
+}
+
 impl Diagnostic {
     pub fn error(code: &'static str, message: impl Into<String>, span: Span) -> Self {
         Self {
@@ -42,7 +59,7 @@ impl Diagnostic {
             severity: Severity::Error,
             message: message.into(),
             span,
-            hint: None,
+            hint: Some(default_hint(code).to_string()),
         }
     }
 
@@ -52,7 +69,7 @@ impl Diagnostic {
             severity: Severity::Warning,
             message: message.into(),
             span,
-            hint: None,
+            hint: Some(default_hint(code).to_string()),
         }
     }
 

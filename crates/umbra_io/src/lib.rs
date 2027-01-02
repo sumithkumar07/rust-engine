@@ -2,7 +2,8 @@
 
 use std::fmt;
 
-use image::{ImageBuffer, Rgb};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder};
 
 pub mod audio;
 pub mod fbx;
@@ -54,9 +55,16 @@ pub fn write_png_rgb(path: &str, width: u32, height: u32, pixels: &[u8]) -> Resu
             pixels.len()
         )));
     }
-    let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, pixels.to_vec())
-        .ok_or_else(|| IoError("failed to construct image buffer".into()))?;
-    img.save(path)
+    // Fast compression + borrowed pixels: PNG encode was the dominant
+    // short-sequence cost; pixels are identical, only file bytes differ.
+    let file = std::fs::File::create(path)
+        .map_err(|e| IoError(format!("failed to write '{path}': {e}")))?;
+    let enc = PngEncoder::new_with_quality(
+        std::io::BufWriter::new(file),
+        CompressionType::Fast,
+        FilterType::Adaptive,
+    );
+    enc.write_image(pixels, width, height, ExtendedColorType::Rgb8)
         .map_err(|e| IoError(format!("failed to write '{path}': {e}")))
 }
 
