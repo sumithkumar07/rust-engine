@@ -66,18 +66,7 @@ no AI image generation. Settings are stated per image; full notes in
 *Showcase keyframe, draft preset 960×540 / 32 spp, CPU path tracer +
 denoise. SDF-sculpted robot, subdivision cottage, fog, DOF, bloom.*
 
-![The Lost Lamp close-up with burned subtitle](docs/images/lost-lamp-closeup.svg)
 
-*"The Lost Lamp" dialogue close-up from the 30 s example short —
-asset presets, rigged characters, burned subtitles. Preview
-480×270 / 8 spp, CPU (shown 2× nearest-neighbor).*
-
-![Limit-test film contact sheet](docs/images/limit-test-contact.svg)
-
-*Limit-test film contact sheet: every system combined (assets, SDF,
-physics, particles, IK, dialogue, overlays). Traced 480×270 / 6 spp +
-neural CPU 2× upscale — deliberately beyond the quality budget, grain
-and lifted blacks included.*
 
 ![Neural denoiser before and after retraining](docs/images/neural-before-after.svg)
 
@@ -85,10 +74,6 @@ and lifted blacks included.*
 retraining (+1.13 dB held-out at 4 spp). CPU inference, same weights
 as the GPU WGSL path.*
 
-![GPU neural Lost Lamp close-up](docs/images/gpu-neural-lamp.svg)
-
-*GPU neural 2× on an RTX 3050: 640×360 output at 8 spp in 98 ms
-(verified; see [docs/GPU.md](docs/GPU.md) evidence matrix).*
 
 ## Quickstart
 
